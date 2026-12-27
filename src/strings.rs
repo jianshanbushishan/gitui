@@ -1909,6 +1909,19 @@ pub mod commands {
 			group_log(),
 		)
 	}
+	pub fn log_interactive_rebase(
+		key_config: &SharedKeyConfig,
+	) -> CommandText {
+		cmd(
+			"Rebase -i",
+			"交互变基",
+			&key_config
+				.get_hint(key_config.keys.log_interactive_rebase),
+			"interactive rebase from selected commit to HEAD",
+			"从当前选中提交到 HEAD 执行轻量交互式变基",
+			group_log(),
+		)
+	}
 	pub fn log_find_commit(
 		key_config: &SharedKeyConfig,
 	) -> CommandText {

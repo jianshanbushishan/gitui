@@ -134,6 +134,15 @@ impl Revlog {
 		self.list.copy_commit_hash()
 	}
 
+	/// Returns the selected commit in HEAD history (used as oldest commit
+	/// for interactive rebase), or `None` if viewing another branch or empty.
+	pub fn selected_commit_for_rebase(&self) -> Option<CommitId> {
+		if self.viewing_branch.is_some() {
+			return None;
+		}
+		self.selected_commit()
+	}
+
 	///
 	pub fn any_work_pending(&self) -> bool {
 		self.git_log.is_pending()
@@ -682,6 +691,7 @@ impl Component for Revlog {
 						self.key_config.keys.status_reset_item,
 						self.key_config.keys.log_reset_commit,
 						self.key_config.keys.log_reword_commit,
+						self.key_config.keys.log_interactive_rebase,
 					]
 					.iter()
 					.any(|binding| key_match(k, *binding))
@@ -820,6 +830,22 @@ impl Component for Revlog {
 							Ok(EventState::Consumed)
 						},
 					);
+				} else if key_match(
+					k,
+					self.key_config.keys.log_interactive_rebase,
+				) && !self.is_search_pending()
+				{
+					return self.selected_commit().map_or(
+						Ok(EventState::NotConsumed),
+						|id| {
+							self.queue.push(
+								InternalEvent::OpenInteractiveRebase(
+									id,
+								),
+							);
+							Ok(EventState::Consumed)
+						},
+					);
 				} else if key_match(k, self.key_config.keys.log_find)
 					&& self.can_start_search()
 				{
@@ -863,6 +889,7 @@ impl Component for Revlog {
 		Ok(EventState::NotConsumed)
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn commands(
 		&self,
 		out: &mut Vec<CommandInfo>,
@@ -966,6 +993,14 @@ impl Component for Revlog {
 		));
 		out.push(CommandInfo::new(
 			strings::commands::log_reword_commit(&self.key_config),
+			self.selected_commit().is_some()
+				&& self.viewing_branch.is_none(),
+			(self.visible && !self.is_search_pending()) || force_all,
+		));
+		out.push(CommandInfo::new(
+			strings::commands::log_interactive_rebase(
+				&self.key_config,
+			),
 			self.selected_commit().is_some()
 				&& self.viewing_branch.is_none(),
 			(self.visible && !self.is_search_pending()) || force_all,
@@ -1194,6 +1229,7 @@ mod tests {
 			env.key_config.keys.log_checkout_commit,
 			env.key_config.keys.log_reset_commit,
 			env.key_config.keys.log_reword_commit,
+			env.key_config.keys.log_interactive_rebase,
 			env.key_config.keys.status_reset_item,
 			env.key_config.keys.log_tag_commit,
 			env.key_config.keys.push,
@@ -1211,6 +1247,7 @@ mod tests {
 			strings::commands::log_checkout_commit(&env.key_config),
 			strings::commands::log_reset_commit(&env.key_config),
 			strings::commands::log_reword_commit(&env.key_config),
+			strings::commands::log_interactive_rebase(&env.key_config),
 			strings::commands::revert_commit(&env.key_config),
 			strings::commands::log_tag_commit(&env.key_config),
 			strings::commands::push_tags(&env.key_config),

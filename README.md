@@ -23,7 +23,7 @@
 
 > [!NOTE]
 > **This is a personal fork** of [gitui](https://github.com/gitui-org/gitui) (maintained by [@jianshanbushishan](https://github.com/jianshanbushishan), regularly merged with upstream `master`).
-> On top of upstream it adds native in-process side-by-side & unified diffs with syntect highlighting and word-diff, built-in conflict resolver, global Go-to-Line, live theme switching, inline raster image previews, in-file content search, unified `config.ron`, large-repo performance work, and many UX refinements — see [Fork Enhancements](#fork-enhancements) for the full list.
+> On top of upstream it adds native in-process side-by-side & unified diffs with syntect highlighting and word-diff, built-in conflict resolver, lightweight Interactive Rebase, global Go-to-Line, live theme switching, inline raster image previews, in-file content search, unified `config.ron`, large-repo performance work, and many UX refinements — see [Fork Enhancements](#fork-enhancements) for the full list.
 
 ![](demo.gif)
 
@@ -106,8 +106,9 @@ Everything in this section is added or changed on top of upstream gitui (the for
 
 #### Revlog & commit details
 
+- **Lightweight Interactive Rebase (`i`)**: select an ancestor commit on `HEAD` in **History** and press `i` to open the fullscreen rebase planner for `selected..=HEAD` supporting `[p]`ick, `[r]`eword (with inline multiline message editor), `[s]`quash, `[f]`ixup, `[d]`rop, `Space` cycle, and `[Shift+↑/↓]` / `[K/J]` reordering. Backed by an atomic in-memory `git2` replay engine (SHA-preserving fast-forward prefix, reflog entry, and zero repository corruption on conflict with exact conflicting file paths reported).
 - In **Logs**, press `b` to open the branch popup, then `v` (**View history**) to browse a selected local or remote branch without checking it out; `Enter` still checks out the branch. Remote history uses the remote-tracking refs already available locally.
-- The log title shows `viewing` while browsing another branch. `Esc` clears an active search first, then returns to `HEAD` history. Navigation, commit details, diffs, copying and search remain available; reset, reword, revert, checkout, tag and push actions in the log are disabled in this mode.
+- The log title shows `viewing` while browsing another branch. `Esc` clears an active search first, then returns to `HEAD` history. Navigation, commit details, diffs, copying and search remain available; reset, reword, revert, interactive rebase, checkout, tag and push actions in the log are disabled in this mode.
 - Commit details has a 3-way focus cycle `Info → Message → Files`; `y` copies the commit hash, the full commit message, or the whole author/date/sha/tags block, depending on which pane is focused.
 - The Info pane is focusable with its own scrollbar and shows tags inline on one line; the author column keeps a stable fixed width; focused Files/Message panes show scrollbars when content overflows.
 - Log search filters the commit list to matches by default. Uncheck **filter results** in the search popup to keep the full history visible with matching commits highlighted; `Ctrl+N`/`Ctrl+P` jump between matches with viewport centering, and `j`/`k`/`g`/`G` navigate the visible list. `Esc` clears the search and restores the full history. Filename search is disabled by default for speed, and per-thread mailmap caching speeds up huge/NFS repositories.

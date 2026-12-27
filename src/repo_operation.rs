@@ -3,7 +3,7 @@ use anyhow::Result;
 use asyncgit::sync::{
 	self, lfs,
 	status::{self, StatusType},
-	BranchInfo, CommitId, RepoPath, ResetType,
+	BranchInfo, CommitId, InteractiveRebasePlan, RepoPath, ResetType,
 	ShowUntrackedFilesConfig,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -44,6 +44,7 @@ pub enum RepoOperation {
 		id: CommitId,
 		kind: ResetType,
 	},
+	InteractiveRebase(InteractiveRebasePlan),
 	FinishPull(String),
 	InitializeLfs,
 	DownloadLfs(Option<String>),
@@ -64,6 +65,9 @@ pub enum OperationOutcome {
 	LfsDone {
 		title: &'static str,
 		message: &'static str,
+	},
+	InteractiveRebaseDone {
+		new_head: CommitId,
 	},
 	Cancelled,
 }
@@ -88,6 +92,7 @@ impl RepoOperation {
 				"Checking out"
 			}
 			Self::ResetRepo { .. } => "Resetting repository",
+			Self::InteractiveRebase(_) => "Interactive rebase",
 			Self::FinishPull(_) => "Pull",
 			Self::InitializeLfs => "Initializing Git LFS",
 			Self::DownloadLfs(_) => "Downloading LFS objects",
@@ -95,6 +100,7 @@ impl RepoOperation {
 		}
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn run(
 		self,
 		repo: &RepoPath,
@@ -165,6 +171,13 @@ impl RepoOperation {
 			Self::ResetRepo { id, kind } => {
 				sync::reset_repo(repo, id, kind)?;
 				false
+			}
+			Self::InteractiveRebase(plan) => {
+				let new_head =
+					sync::execute_interactive_rebase(repo, &plan)?;
+				return Ok(OperationOutcome::InteractiveRebaseDone {
+					new_head,
+				});
 			}
 			Self::FinishPull(branch) => {
 				return finish_pull(repo, &branch)

@@ -1,6 +1,7 @@
+#[cfg(not(test))]
+use crate::args::get_app_config_path;
 use crate::{
-	args::get_app_config_path, components::DiffMode,
-	i18n::UiLanguage, ui::style::ThemePreset,
+	components::DiffMode, i18n::UiLanguage, ui::style::ThemePreset,
 };
 use anyhow::{bail, Result};
 use asyncgit::sync::{
@@ -231,7 +232,11 @@ pub type SharedOptions = Rc<RefCell<Options>>;
 
 impl Options {
 	pub fn new(repo: RepoPathRef) -> SharedOptions {
-		Self::with_config_dir(repo, get_app_config_path().ok())
+		#[cfg(test)]
+		let config_dir = None;
+		#[cfg(not(test))]
+		let config_dir = get_app_config_path().ok();
+		Self::with_config_dir(repo, config_dir)
 	}
 
 	fn with_config_dir(
@@ -679,7 +684,10 @@ impl Options {
 	}
 
 	fn read_config(&self) -> Result<GlobalConfig> {
-		match fs::read(self.global_file("config.ron")?) {
+		let Some(dir) = &self.config_dir else {
+			return Ok(GlobalConfig::default());
+		};
+		match fs::read(dir.join("config.ron")) {
 			Ok(buffer) => Ok(from_bytes(&buffer)?),
 			Err(error)
 				if error.kind() == std::io::ErrorKind::NotFound =>

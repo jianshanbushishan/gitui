@@ -292,8 +292,14 @@ mod tests {
 		}
 	}
 
+	static I18N_TEST_LOCK: std::sync::Mutex<()> =
+		std::sync::Mutex::new(());
+
 	#[test]
 	fn gitui_starts() {
+		let _guard = I18N_TEST_LOCK
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
 		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
 		apply_common_filters!();
 
@@ -424,6 +430,9 @@ mod tests {
 
 	#[test]
 	fn key_five_alias_and_bilingual_switch_work_end_to_end() {
+		let _guard = I18N_TEST_LOCK
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
 		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
 		let (temp_dir, _repo) = repo_init_suffix(Some("-bilingual"));
 		let path: RepoPath = temp_dir.path().to_str().unwrap().into();

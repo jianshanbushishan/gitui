@@ -191,6 +191,8 @@ pub enum InternalEvent {
 	OpenResetPopup(CommitId),
 	///
 	RewordCommit(CommitId),
+	/// Open lightweight interactive rebase editor starting at `CommitId` up to HEAD.
+	OpenInteractiveRebase(CommitId),
 	///
 	CommitSearch(LogFilterSearchOptions),
 	FileHistorySearch(LogFilterSearchOptions),

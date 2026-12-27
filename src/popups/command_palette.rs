@@ -67,6 +67,7 @@ pub enum PaletteAction {
 	Pull,
 	Push,
 	SearchLog,
+	InteractiveRebase,
 	ToggleMouse,
 	SplitWider,
 	SplitNarrower,
@@ -393,6 +394,18 @@ impl CommandPalettePopup {
 				"search log commit filter",
 				format!("[{}]", kc.get_hint(kc.keys.log_find)),
 				PaletteAction::SearchLog,
+			),
+			PaletteItem::new(
+				"Interactive rebase (pick / reword / squash / fixup / drop)",
+				"轻量交互式变基（保留/改说明/压缩/合并/丢弃）",
+				"History",
+				"历史",
+				"rebase interactive squash fixup reword drop reorder 变基 交互 压缩 重排",
+				format!(
+					"[{}]",
+					kc.get_hint(kc.keys.log_interactive_rebase)
+				),
+				PaletteAction::InteractiveRebase,
 			),
 			PaletteItem::new(
 				"Copy selected commit hash",

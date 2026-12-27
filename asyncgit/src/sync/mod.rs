@@ -18,6 +18,7 @@ mod git_cli;
 mod hooks;
 mod hunks;
 mod ignore;
+mod interactive_rebase;
 pub mod lfs;
 mod logwalker;
 mod merge;
@@ -76,6 +77,12 @@ pub use hooks::{
 };
 pub use hunks::{reset_hunk, stage_hunk, unstage_hunk};
 pub use ignore::add_to_ignore;
+pub use interactive_rebase::{
+	execute_interactive_rebase, prepare_interactive_rebase,
+	validate_interactive_rebase_plan, InteractiveRebasePlan,
+	PlanValidationError, PreparedInteractiveRebase, RebaseAction,
+	RebaseCommitSummary, RebaseStep, MAX_INTERACTIVE_REBASE_COMMITS,
+};
 pub use logwalker::{LogWalker, LogWalkerWithoutFilter};
 pub use merge::{
 	abort_pending_rebase, abort_pending_state,

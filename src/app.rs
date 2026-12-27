@@ -21,7 +21,7 @@ use crate::{
 		CreateRemotePopup,
 		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
 		FuzzyFindPopup, GotoLinePopup, HelpPopup, InspectCommitPopup,
-		LfsPopup, LogSearchPopup, MsgPopup, OptionsPopup,
+		InteractiveRebasePopup, LfsPopup, LogSearchPopup, MsgPopup, OptionsPopup,
 		PaletteAction, PaletteContext, PullPopup, PushPopup,
 		PushTagsPopup, RemoteListPopup, RenameBranchPopup,
 		RenameRemotePopup, ResetPopup, RevisionFilesPopup,
@@ -88,6 +88,7 @@ pub struct App {
 	msg_popup: MsgPopup,
 	confirm_popup: ConfirmPopup,
 	conflict_resolver_popup: ConflictResolverPopup,
+	interactive_rebase_popup: InteractiveRebasePopup,
 	commit_popup: CommitPopup,
 	blame_file_popup: BlameFilePopup,
 	file_revlog_popup: FileRevlogPopup,
@@ -245,6 +246,7 @@ impl App {
 			input,
 			confirm_popup: ConfirmPopup::new(&env),
 			conflict_resolver_popup: ConflictResolverPopup::new(&env),
+			interactive_rebase_popup: InteractiveRebasePopup::new(&env),
 			commit_popup: CommitPopup::new(&env),
 			blame_file_popup: BlameFilePopup::new(
 				&env,
@@ -889,6 +891,7 @@ impl App {
 			file_revlog_popup,
 			revision_files_popup,
 			conflict_resolver_popup,
+			interactive_rebase_popup,
 		],
 		modal: [
 			command_palette_popup,
@@ -1310,6 +1313,22 @@ impl App {
 			}
 			InternalEvent::RewordCommit(id) => {
 				self.commit_popup.open(Some(id))?;
+			}
+			InternalEvent::OpenInteractiveRebase(id) => {
+				if let Err(err) = self.interactive_rebase_popup.open(id)
+				{
+					self.queue.push(InternalEvent::ShowErrorMsg(
+						format!(
+							"{}:\n{err}",
+							tr(
+								"Cannot start interactive rebase",
+								"无法启动交互式变基"
+							)
+						),
+					));
+				}
+				flags
+					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::PopupStashing(opts) => {
 				self.stashmsg_popup.options(opts);
@@ -1993,6 +2012,23 @@ impl App {
 				self.set_tab(1)?;
 				self.log_search_popup.open()?;
 			}
+			PaletteAction::InteractiveRebase => {
+				if self.tab != 1 {
+					self.set_tab(1)?;
+				}
+				if let Some(id) =
+					self.revlog.selected_commit_for_rebase()
+				{
+					self.queue.push(
+						InternalEvent::OpenInteractiveRebase(id),
+					);
+				} else {
+					self.toast.show_warning(tr(
+						"Select a commit on HEAD in History to start interactive rebase",
+						"请在「历史」页选中当前分支的提交以启动交互式变基",
+					));
+				}
+			}
 			PaletteAction::ToggleMouse => {
 				let enabled =
 					self.options.borrow_mut().toggle_mouse_support();
@@ -2086,6 +2122,7 @@ impl App {
 		}
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn finish_repo_operation(&mut self, completed_id: u64) -> Result<()> {
 		if self
 			.repo_operation
@@ -2136,6 +2173,20 @@ impl App {
 			}
 			Ok(OperationOutcome::LfsDone { title, message }) => {
 				self.msg_popup.show_success(title, message)?;
+			}
+			Ok(OperationOutcome::InteractiveRebaseDone {
+				new_head,
+			}) => {
+				let short = new_head.get_short_string();
+				let msg = match current_language() {
+					UiLanguage::En => format!(
+						"Interactive rebase finished (HEAD {short})"
+					),
+					UiLanguage::Zh => {
+						format!("交互式变基已完成（HEAD {short}）")
+					}
+				};
+				self.toast.show(msg);
 			}
 			Err(error) => {
 				self.queue.push(InternalEvent::ShowErrorMsg(
