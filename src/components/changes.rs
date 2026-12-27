@@ -80,8 +80,20 @@ impl ChangesComponent {
 		self.files.file_count()
 	}
 
+	pub const fn total_file_count(&self) -> usize {
+		self.files.total_file_count()
+	}
+
+	pub fn set_filter(&mut self, query: &str) -> Result<()> {
+		self.files.set_filter(query)
+	}
+
 	pub fn set_empty_hint(&mut self, hint: impl Into<String>) {
 		self.files.set_empty_hint(hint);
+	}
+
+	pub fn set_title(&mut self, title: String) {
+		self.files.set_title(title);
 	}
 
 	pub fn select_adjacent_file(&mut self, forward: bool) -> bool {

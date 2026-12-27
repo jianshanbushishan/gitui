@@ -1942,18 +1942,21 @@ impl DrawableComponent for DiffComponent {
 			""
 		};
 
-		let title = format!(
-			"{}{}{}{}{}{}{}",
-			strings::title_diff(&self.key_config),
-			self.current.path,
-			file_pos_info,
-			line_stats,
-			hunk_info,
-			auto_unified_info,
-			search_info,
-		);
+		let base_title = strings::title_diff(&self.key_config);
+		let focus_dot = if self.focused() { "● " } else { "" };
+		let title = if self.current.path.is_empty() {
+			format!("{focus_dot}{base_title}")
+		} else {
+			let max_path_w =
+				usize::from(r.width.saturating_sub(24)).clamp(12, 56);
+			let path_disp =
+				ui::truncate_middle_display(&self.current.path, max_path_w);
+			format!(
+				"{focus_dot}{base_title}: {path_disp}{file_pos_info}{line_stats}{hunk_info}{auto_unified_info}{search_info}"
+			)
+		};
 
-		// Show "Loading..." only when we have no delta output at all
+		// Show loading skeleton only when we have no delta output at all
 		// (first render for this file). While a background re-render is
 		// in flight, keep showing the previous output to avoid flicker
 		// and cursor loss.
@@ -1969,17 +1972,31 @@ impl DrawableComponent for DiffComponent {
 			self.draw_delta(f, r, &title, current_height);
 		} else {
 			let txt = if self.pending || delta_pending {
-				vec![Line::from(vec![Span::styled(
-					Cow::from(strings::loading_text(
-						&self.key_config,
-					)),
-					self.theme.text(false, false),
-				)])]
+				let bar = "─".repeat(
+					usize::from(r.width.saturating_sub(6)).clamp(6, 28),
+				);
+				vec![
+					Line::from(vec![Span::styled(
+						Cow::Owned(format!(
+							"⠋ {}",
+							strings::loading_text(&self.key_config)
+						)),
+						self.theme.toast_info(),
+					)]),
+					Line::from(vec![Span::styled(
+						Cow::Owned(bar),
+						self.theme.text(false, false),
+					)]),
+				]
 			} else if self.diff.is_none()
 				&& self.current.path.is_empty()
 			{
+				let hint = crate::i18n::tr(
+					"Select a file to view diff.",
+					"选中变更文件以查看差异。",
+				);
 				vec![Line::from(vec![Span::styled(
-					Cow::from("Select a file to view diff."),
+					Cow::Borrowed(hint),
 					self.theme.text(false, false),
 				)])]
 			} else {

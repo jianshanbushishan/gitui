@@ -21,8 +21,12 @@ pub fn draw_lfs_progress(
 		ui::Size::new(56, 4),
 		f.area(),
 	);
+	let header = format!(
+		" {title} · [Esc] {} ",
+		crate::i18n::tr("Cancel", "取消")
+	);
 	let block = Block::default()
-		.title(Span::styled(title, theme.title(true)))
+		.title(Span::styled(header, theme.title(true)))
 		.borders(Borders::ALL)
 		.border_type(BorderType::Rounded)
 		.border_style(theme.block(true));

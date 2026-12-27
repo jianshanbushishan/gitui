@@ -6,12 +6,16 @@ use crate::strings::order;
 use crate::{
 	app::Environment,
 	clipboard::copy_string,
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
+	popups::PaletteAction,
 	queue::{InternalEvent, Queue},
 	strings, ui,
 };
 use anyhow::Result;
-use crossterm::event::{Event, MouseButton, MouseEventKind};
+use crossterm::event::{
+	Event, KeyCode, MouseButton, MouseEventKind,
+};
 use ratatui::text::Line;
 use ratatui::{
 	layout::{Position, Rect},
@@ -29,6 +33,84 @@ struct WrappedMsgCache {
 	line_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorCategory {
+	NonFastForward,
+	AuthFailed,
+	NetworkOffline,
+	RepoLocked,
+	HookRejected,
+	Generic,
+}
+
+impl ErrorCategory {
+	fn classify(msg: &str) -> Self {
+		let lower = msg.to_ascii_lowercase();
+		if lower.contains("non-fast-forward")
+			|| lower.contains("fetch first")
+			|| lower.contains("updates were rejected")
+		{
+			Self::NonFastForward
+		} else if lower.contains("authentication")
+			|| lower.contains("permission denied")
+			|| lower.contains("publickey")
+			|| lower.contains("401")
+			|| lower.contains("403")
+			|| lower.contains("credentials")
+		{
+			Self::AuthFailed
+		} else if lower.contains("failed to resolve")
+			|| lower.contains("could not resolve")
+			|| lower.contains("timed out")
+			|| lower.contains("connection refused")
+			|| lower.contains("network")
+		{
+			Self::NetworkOffline
+		} else if lower.contains("index.lock")
+			|| lower.contains("lock file")
+		{
+			Self::RepoLocked
+		} else if lower.contains("pre-commit hook")
+			|| lower.contains("commit-msg hook")
+			|| lower.contains("post-commit hook")
+		{
+			Self::HookRejected
+		} else {
+			Self::Generic
+		}
+	}
+
+	fn diagnosis(self) -> Option<&'static str> {
+		match self {
+			Self::NonFastForward => Some(tr(
+				"Remote contains newer commits. Pull & integrate before pushing again.",
+				"远端包含更新的提交，直接推送会覆盖历史；请先按 [p] 拉取后再推送。",
+			)),
+			Self::AuthFailed => Some(tr(
+				"Authentication failed. Check your SSH key, credential helper, or token.",
+				"认证失败，请检查 SSH 密钥、凭据助手或访问令牌权限。",
+			)),
+			Self::NetworkOffline => Some(tr(
+				"Network unavailable or timed out. Local commits & history remain usable offline.",
+				"网络连接失败或超时；本地提交与历史浏览不受影响，恢复后可重试。",
+			)),
+			Self::RepoLocked => Some(tr(
+				"Repository is locked (.git/index.lock). Wait for other Git processes to finish.",
+				"仓库已被锁定（.git/index.lock），请等待其他 Git 进程结束。",
+			)),
+			Self::HookRejected => Some(tr(
+				"A Git hook rejected this operation. Fix the reported issue or bypass if intentional.",
+				"Git Hook 校验未通过，请查看下方日志修复问题，或按需跳过。",
+			)),
+			Self::Generic => None,
+		}
+	}
+
+	const fn supports_pull_recovery(self) -> bool {
+		matches!(self, Self::NonFastForward)
+	}
+}
+
 pub struct MsgPopup {
 	title: String,
 	msg: String,
@@ -39,6 +121,7 @@ pub struct MsgPopup {
 	label: Option<String>,
 	compact: bool,
 	is_error: bool,
+	error_category: ErrorCategory,
 	visible: bool,
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
@@ -74,16 +157,31 @@ impl DrawableComponent for MsgPopup {
 
 		let mut scrolled_lines: Vec<Line<'_>> = Vec::new();
 
-		// The label (if any) is the first line; render it green.
+		// The label (if any) or structured error diagnosis is rendered above raw output.
+		let diag = if self.is_error {
+			self.error_category.diagnosis()
+		} else {
+			None
+		};
 		let has_label = self.label.is_some();
+		let header_lines =
+			usize::from(has_label) + usize::from(diag.is_some());
 		if top == 0 && has_label {
 			scrolled_lines.push(Line::from(vec![Span::styled(
 				self.label.as_deref().unwrap_or_default(),
 				self.theme.commit_author(false),
 			)]));
 		}
+		if top == 0 {
+			if let Some(summary) = diag {
+				scrolled_lines.push(Line::from(vec![Span::styled(
+					summary,
+					self.theme.warning(),
+				)]));
+			}
+		}
 
-		let body_skip = top.saturating_sub(usize::from(has_label));
+		let body_skip = top.saturating_sub(header_lines);
 		let remaining = (usize::from(height))
 			.saturating_sub(scrolled_lines.len());
 		let cache_borrow = self.wrapped_cache.borrow();
@@ -184,6 +282,17 @@ impl Component for MsgPopup {
 				return Ok(EventState::Consumed);
 			}
 			if let Event::Key(e) = ev {
+				if self.is_error
+					&& self.error_category.supports_pull_recovery()
+					&& e.modifiers.is_empty()
+					&& e.code == KeyCode::Char('p')
+				{
+					self.hide();
+					self.queue.push(InternalEvent::PaletteAction(
+						PaletteAction::Pull,
+					));
+					return Ok(EventState::Consumed);
+				}
 				if key_match(e, self.key_config.keys.exit_popup)
 					|| key_match(e, self.key_config.keys.enter)
 				{
@@ -255,6 +364,7 @@ impl MsgPopup {
 			label: None,
 			compact: false,
 			is_error: false,
+			error_category: ErrorCategory::Generic,
 			visible: false,
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
@@ -265,12 +375,28 @@ impl MsgPopup {
 	}
 
 	fn compact_close_hint(&self) -> String {
-		let exit = self.key_config.get_hint(self.key_config.keys.exit_popup);
-		if self.msg.is_empty() {
-			format!("{exit} Close")
+		let exit =
+			self.key_config.get_hint(self.key_config.keys.exit_popup);
+		let pull_hint = if self.is_error
+			&& self.error_category.supports_pull_recovery()
+		{
+			format!(
+				"[p] {} · ",
+				tr("Pull Branch", "拉取远端更新")
+			)
 		} else {
-			let copy = self.key_config.get_hint(self.key_config.keys.copy);
-			format!("{exit} Close · {copy} Copy")
+			String::new()
+		};
+		if self.msg.is_empty() {
+			format!("{pull_hint}{exit} {}", tr("Close", "关闭"))
+		} else {
+			let copy =
+				self.key_config.get_hint(self.key_config.keys.copy);
+			format!(
+				"{pull_hint}{exit} {} · {copy} {}",
+				tr("Close", "关闭"),
+				tr("Copy", "复制诊断")
+			)
 		}
 	}
 
@@ -381,6 +507,11 @@ impl MsgPopup {
 		self.wrapped_cache.get_mut().take();
 		self.label = None;
 		self.is_error = is_error;
+		self.error_category = if is_error {
+			ErrorCategory::classify(msg)
+		} else {
+			ErrorCategory::Generic
+		};
 		self.compact = compact;
 		self.scroll.reset();
 		self.show()
@@ -508,5 +639,33 @@ mod tests {
 			"│",
 			"right border must not be stomped by CJK content"
 		);
+	}
+
+	#[test]
+	fn non_fast_forward_error_offers_pull_recovery_shortcut() {
+		let env = Environment::test_env();
+		let mut popup = MsgPopup::new(&env);
+		popup
+			.show_error(
+				"push failed:\n! [rejected] main -> main (non-fast-forward)",
+			)
+			.unwrap();
+		assert_eq!(
+			popup.error_category,
+			ErrorCategory::NonFastForward
+		);
+		assert!(popup.compact_close_hint().contains("[p]"));
+
+		popup
+			.event(&Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Char('p'),
+				crossterm::event::KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert!(!popup.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::PaletteAction(PaletteAction::Pull))
+		));
 	}
 }

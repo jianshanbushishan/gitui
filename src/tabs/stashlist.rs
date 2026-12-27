@@ -5,11 +5,13 @@ use crate::{
 		CommitDetailsComponent, CommitList, Component,
 		DrawableComponent, EventState,
 	},
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
 	popups::InspectCommitOpen,
 	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
 	strings,
+	tabs::StashingOptions,
 };
 use anyhow::Result;
 use asyncgit::{
@@ -49,7 +51,14 @@ impl StashList {
 			env,
 			&strings::stashlist_title(&env.key_config),
 		);
-		list.set_empty_hint("No stashes");
+		list.set_empty_hint(format!(
+			"{} [{}]",
+			tr(
+				"No stashes · save working changes with",
+				"暂无储藏 · 按以下键保存当前变更："
+			),
+			env.key_config.get_hint(env.key_config.keys.stashing_save),
+		));
 		Self {
 			visible: false,
 			list,
@@ -66,6 +75,22 @@ impl StashList {
 			hover_split: false,
 			details_zoomed: false,
 		}
+	}
+
+	pub fn stash_count(&self) -> usize {
+		self.list.len()
+	}
+
+	pub fn refresh_locale(&mut self) {
+		self.list.set_empty_hint(format!(
+			"{} [{}]",
+			tr(
+				"No stashes · save working changes with",
+				"暂无储藏 · 按以下键保存当前变更："
+			),
+			self.key_config
+				.get_hint(self.key_config.keys.stashing_save),
+		));
 	}
 
 	///
@@ -265,6 +290,11 @@ impl Component for StashList {
 			let selection_valid =
 				self.list.selected_entry().is_some();
 			out.push(CommandInfo::new(
+				strings::commands::stashing_save(&self.key_config),
+				true,
+				true,
+			));
+			out.push(CommandInfo::new(
 				strings::commands::stashlist_pop(&self.key_config),
 				selection_valid,
 				true,
@@ -413,6 +443,17 @@ impl Component for StashList {
 						self.details_zoomed = false;
 					}
 					self.update_commit_details()?;
+					return Ok(EventState::Consumed);
+				} else if key_match(
+					k,
+					self.key_config.keys.stashing_save,
+				) {
+					self.queue.push(InternalEvent::PopupStashing(
+						StashingOptions {
+							stash_untracked: true,
+							keep_index: false,
+						},
+					));
 					return Ok(EventState::Consumed);
 				} else if key_match(k, self.key_config.keys.stash_pop)
 				{

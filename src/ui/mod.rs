@@ -182,30 +182,74 @@ pub fn draw_split_handle(
 	active: bool,
 	theme: &style::Theme,
 ) {
-	if split_x == 0 || height < 5 {
+	// Only show a clean single-column drag grip while hovering/dragging so
+	// idle pane borders stay crisp without double-bar visual noise.
+	if !active || split_x == 0 || height < 5 {
 		return;
 	}
 	let mid_y = top.saturating_add(height / 2);
-	let style = if active {
-		theme.commandbar_key()
-	} else {
-		theme.block(true)
-	};
+	let style = theme.commandbar_key();
 	let start_y = mid_y.saturating_sub(1).max(top.saturating_add(1));
 	let end_y = mid_y
 		.saturating_add(1)
 		.min(top.saturating_add(height.saturating_sub(2)));
 	for y in start_y..=end_y {
-		let glyph = if y == mid_y && active { "╋" } else { "┃" };
-		for x in [split_x.saturating_sub(1), split_x] {
-			if let Some(cell) = buf.cell_mut((x, y)) {
-				if cell.symbol() == "│" {
-					cell.set_symbol(glyph);
-					cell.set_style(style);
-				}
+		let glyph = if y == mid_y { "╋" } else { "┆" };
+		if let Some(cell) = buf.cell_mut((split_x, y)) {
+			if cell.symbol() == "│" {
+				cell.set_symbol(glyph);
+				cell.set_style(style);
 			}
 		}
 	}
+}
+
+/// Truncate `text` in the middle to fit within `max_width` terminal columns
+/// while preserving both the prefix and the filename tail (CJK-width safe).
+pub fn truncate_middle_display(
+	text: &str,
+	max_width: usize,
+) -> String {
+	use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+	if text.width() <= max_width {
+		return text.to_owned();
+	}
+	if max_width == 0 {
+		return String::new();
+	}
+	if max_width == 1 {
+		return "…".to_owned();
+	}
+	let budget = max_width - 1;
+	let tail_budget = (budget * 3 / 5).max(1);
+	let head_budget = budget.saturating_sub(tail_budget);
+
+	let mut head = String::new();
+	let mut head_w = 0;
+	for ch in text.chars() {
+		let w = ch.width().unwrap_or(0);
+		if head_w + w > head_budget {
+			break;
+		}
+		head.push(ch);
+		head_w += w;
+	}
+
+	let remaining_tail = budget.saturating_sub(head_w);
+	let mut tail_chars: Vec<char> = Vec::new();
+	let mut tail_w = 0;
+	for ch in text.chars().rev() {
+		let w = ch.width().unwrap_or(0);
+		if tail_w + w > remaining_tail {
+			break;
+		}
+		tail_chars.push(ch);
+		tail_w += w;
+	}
+	tail_chars.reverse();
+	let tail: String = tail_chars.into_iter().collect();
+	format!("{head}…{tail}")
 }
 
 pub fn centered_rect_absolute(
@@ -412,7 +456,7 @@ mod test {
 	}
 
 	#[test]
-	fn test_draw_split_handle_replaces_only_vertical_borders() {
+	fn test_draw_split_handle_replaces_only_active_single_column() {
 		let area = Rect::new(0, 0, 20, 9);
 		let mut buf = ratatui::buffer::Buffer::empty(area);
 		for y in 0..9 {
@@ -420,13 +464,28 @@ mod test {
 			buf[(10, y)].set_symbol("│");
 		}
 		let theme = super::style::Theme::default();
-		super::draw_split_handle(&mut buf, 10, 0, 9, true, &theme);
+		// Idle state leaves borders crisp with no double-bar noise.
+		super::draw_split_handle(&mut buf, 10, 0, 9, false, &theme);
+		assert_eq!(buf[(9, 4)].symbol(), "╯");
+		assert_eq!(buf[(10, 4)].symbol(), "│");
 
-		assert_eq!(buf[(9, 3)].symbol(), "┃");
-		assert_eq!(buf[(10, 3)].symbol(), "┃");
+		// Active hover/drag draws a single-column accent grip on `split_x`.
+		super::draw_split_handle(&mut buf, 10, 0, 9, true, &theme);
+		assert_eq!(buf[(9, 3)].symbol(), "│");
+		assert_eq!(buf[(10, 3)].symbol(), "┆");
 		assert_eq!(buf[(9, 4)].symbol(), "╯");
 		assert_eq!(buf[(10, 4)].symbol(), "╋");
-		assert_eq!(buf[(9, 5)].symbol(), "┃");
-		assert_eq!(buf[(10, 5)].symbol(), "┃");
+		assert_eq!(buf[(9, 5)].symbol(), "│");
+		assert_eq!(buf[(10, 5)].symbol(), "┆");
+	}
+
+	#[test]
+	fn test_truncate_middle_display_preserves_cjk_filename_tail() {
+		use unicode_width::UnicodeWidthStr;
+		let long_cjk = "资产/三维角色/主角_次世代贴图_4K_最终版.png";
+		let truncated = super::truncate_middle_display(long_cjk, 24);
+		assert!(truncated.width() <= 24);
+		assert!(truncated.contains('…'));
+		assert!(truncated.ends_with(".png"));
 	}
 }

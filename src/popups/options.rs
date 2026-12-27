@@ -5,6 +5,7 @@ use crate::{
 		CommandInfo, Component, DiffComponent, DiffMode,
 		DrawableComponent, EventState, VerticalScroll,
 	},
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	options::{AiCommitBackend, ExternalDiffTool, SharedOptions},
 	queue::{InternalEvent, Queue},
@@ -32,6 +33,7 @@ pub enum AppOption {
 	DiffInterhunkLines,
 	ExternalDiffTool,
 	AiCommitBackend,
+	UiLanguage,
 	MouseSupport,
 	StatusLeftRatio,
 	LogLeftRatio,
@@ -39,7 +41,7 @@ pub enum AppOption {
 }
 
 impl AppOption {
-	const ORDER: [Self; 11] = [
+	const ORDER: [Self; 12] = [
 		Self::StatusShowUntracked,
 		Self::DiffMode,
 		Self::DiffIgnoreWhitespaces,
@@ -47,47 +49,63 @@ impl AppOption {
 		Self::DiffInterhunkLines,
 		Self::ExternalDiffTool,
 		Self::AiCommitBackend,
+		Self::UiLanguage,
 		Self::MouseSupport,
 		Self::StatusLeftRatio,
 		Self::LogLeftRatio,
 		Self::DetailLeftRatio,
 	];
 
-	const fn description(self) -> &'static str {
+	fn description(self) -> &'static str {
 		match self {
-			Self::StatusShowUntracked => {
-				"Untracked files in Status: Gitconfig, No, Normal, or All."
-			}
-			Self::DiffMode => {
-				"Switch between Unified diff and delta Side-by-side."
-			}
-			Self::DiffIgnoreWhitespaces => {
-				"Ignore whitespace-only changes in diffs."
-			}
-			Self::DiffContextLines => {
-				"Unchanged context lines shown around each diff hunk."
-			}
-			Self::DiffInterhunkLines => {
-				"Merge adjacent hunks separated by at most N lines."
-			}
-			Self::ExternalDiffTool => {
-				"External viewer launched by [d] for full-file comparison."
-			}
-			Self::AiCommitBackend => {
-				"Backend for [Ctrl+g] in Commit popup to draft messages."
-			}
-			Self::MouseSupport => {
-				"Enable mouse scroll & click focus (no terminal select)."
-			}
-			Self::StatusLeftRatio => {
-				"Left file-tree width (%) in Status tab; [<]/[>] adjusts."
-			}
-			Self::LogLeftRatio => {
-				"Left list width (%) in Log & Stashes; [<]/[>] adjusts."
-			}
-			Self::DetailLeftRatio => {
-				"Left pane width (%) in Files & Inspect; [<]/[>] adjusts."
-			}
+			Self::StatusShowUntracked => tr(
+				"Untracked files in Status: Gitconfig, No, Normal, or All.",
+				"未追踪文件显示策略：Gitconfig / No / Normal / All。",
+			),
+			Self::DiffMode => tr(
+				"Switch between Unified diff and delta Side-by-side.",
+				"切换单栏 Unified 或双栏 delta Side-by-side 差异视图。",
+			),
+			Self::DiffIgnoreWhitespaces => tr(
+				"Ignore whitespace-only changes in diffs.",
+				"在差异预览中忽略纯空白字符变更。",
+			),
+			Self::DiffContextLines => tr(
+				"Unchanged context lines shown around each diff hunk.",
+				"每个差异块前后展示的上下文行数。",
+			),
+			Self::DiffInterhunkLines => tr(
+				"Merge adjacent hunks separated by at most N lines.",
+				"合并间距不超过 N 行的相邻差异块。",
+			),
+			Self::ExternalDiffTool => tr(
+				"External viewer launched by [d] for full-file comparison.",
+				"按 [d] 启动的外部全文差异对比工具。",
+			),
+			Self::AiCommitBackend => tr(
+				"Backend for [Ctrl+g] in Commit popup to draft messages.",
+				"提交弹窗内按 [Ctrl+g] 生成提交说明的 AI 后端。",
+			),
+			Self::UiLanguage => tr(
+				"Switch UI display language between English and Chinese.",
+				"在 English 与简体中文之间即时切换界面语言。",
+			),
+			Self::MouseSupport => tr(
+				"Enable mouse scroll & click focus (no terminal select).",
+				"启用鼠标点击与滚轮聚焦（开启后终端划词需按 Shift）。",
+			),
+			Self::StatusLeftRatio => tr(
+				"Left file-tree width (%) in Status tab; [<]/[>] adjusts.",
+				"变更页左侧文件树宽度占比；可用 [<]/[>] 调整。",
+			),
+			Self::LogLeftRatio => tr(
+				"Left list width (%) in Log & Stashes; [<]/[>] adjusts.",
+				"历史与储藏页左侧列表宽度占比；可用 [<]/[>] 调整。",
+			),
+			Self::DetailLeftRatio => tr(
+				"Left pane width (%) in Files & Inspect; [<]/[>] adjusts.",
+				"文件与检查视图左侧栏宽度占比；可用 [<]/[>] 调整。",
+			),
 		}
 	}
 }
@@ -226,15 +244,22 @@ impl OptionsPopup {
 		);
 		txt.push(Line::default());
 
-		self.add_header(txt, "Interface");
+		self.add_header(txt, tr("Interface", "界面与交互"));
 		self.add_entry(
 			txt,
 			width,
-			"Mouse support",
+			tr("Language", "界面语言"),
+			self.options.borrow().ui_language().label(),
+			self.is_select(AppOption::UiLanguage),
+		);
+		self.add_entry(
+			txt,
+			width,
+			tr("Mouse support", "鼠标支持"),
 			if self.options.borrow().mouse_support() {
-				"On"
+				tr("On", "开启")
 			} else {
-				"Off"
+				tr("Off", "关闭")
 			},
 			self.is_select(AppOption::MouseSupport),
 		);
@@ -422,6 +447,9 @@ impl OptionsPopup {
 					AiCommitBackend::ALL[(index + step) % count],
 				);
 			}
+			AppOption::UiLanguage => {
+				self.options.borrow_mut().toggle_ui_language();
+			}
 			AppOption::MouseSupport => {
 				self.options.borrow_mut().toggle_mouse_support();
 			}
@@ -502,7 +530,7 @@ impl DrawableComponent for OptionsPopup {
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.padding(Padding::horizontal(1))
 				.title(Span::styled(
-					" Global Options ",
+					tr(" Global Options ", " 全局设置 "),
 					self.theme.title(true),
 				))
 				.border_style(self.theme.block(true));

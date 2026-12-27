@@ -271,6 +271,7 @@ mod tests {
 
 	#[test]
 	fn gitui_starts() {
+		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
 		apply_common_filters!();
 
 		let (temp_dir, _repo) = repo_init_suffix(Some("-insta"));
@@ -396,5 +397,57 @@ mod tests {
 			"app_log_tab_showing_one_commit",
 			terminal.backend()
 		);
+	}
+
+	#[test]
+	fn key_five_alias_and_bilingual_switch_work_end_to_end() {
+		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
+		let (temp_dir, _repo) = repo_init_suffix(Some("-bilingual"));
+		let path: RepoPath = temp_dir.path().to_str().unwrap().into();
+		let cliargs = CliArgs {
+			theme: PathBuf::from("theme.ron"),
+			select_file: None,
+			repo_path: path,
+			notify_watcher: false,
+			key_bindings_path: None,
+			key_symbols_path: None,
+		};
+
+		let theme = Theme::default();
+		let key_config = KeyConfig::default();
+		let input = crate::input::Input::new();
+		let mut gitui = Gitui::new(
+			cliargs,
+			theme,
+			&key_config,
+			&input,
+			Updater::Ticker,
+		)
+		.unwrap();
+
+		let mut terminal =
+			Terminal::new(TestBackend::new(96, 14)).unwrap();
+
+		// Legacy key [5] routes cleanly to unified Stashes [4] workspace.
+		gitui.input_event(
+			key_config.keys.tab_stashes.code,
+			key_config.keys.tab_stashes.modifiers,
+		);
+		gitui.draw(&mut terminal).unwrap();
+		let en_view = terminal.backend().to_string();
+		assert!(en_view.contains("Stashes [4]"));
+		assert!(en_view.contains("No stashes"));
+
+		// Switch UI language to Simplified Chinese at runtime.
+		crate::i18n::set_current_language(crate::i18n::UiLanguage::Zh);
+		gitui.draw(&mut terminal).unwrap();
+		let zh_view = terminal.backend().to_string();
+		assert!(zh_view.contains("变更 [1]"));
+		assert!(zh_view.contains("历史 [2]"));
+		assert!(zh_view.contains("文件 [3]"));
+		assert!(zh_view.contains("储藏 [4]"));
+
+		// Restore English default for subsequent tests.
+		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
 	}
 }

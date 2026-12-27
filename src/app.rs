@@ -1,11 +1,12 @@
 use crate::{
 	accessors,
 	args::CliArgs,
-	cmdbar::CommandBar,
+	cmdbar::{CommandBar, PrimaryCta},
 	components::{
 		command_pump, event_pump, CommandInfo, Component,
 		DrawableComponent, FuzzyFinderTarget,
 	},
+	i18n::{current_language, tr, UiLanguage},
 	input::{Input, InputEvent, InputState},
 	keys::{key_match, KeyConfig, SharedKeyConfig},
 	options::{Options, SharedOptions},
@@ -18,11 +19,11 @@ use crate::{
 		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
 		FuzzyFindPopup, GotoLinePopup, HelpPopup, InspectCommitPopup,
 		LfsPopup, LogSearchPopupPopup, MsgPopup, OptionsPopup,
-		PaletteAction, PullPopup, PushPopup, PushTagsPopup,
-		RemoteListPopup, RenameBranchPopup, RenameRemotePopup,
-		ResetPopup, RevisionFilesPopup, StashMsgPopup,
-		SubmodulesListPopup, TagCommitPopup, TagListPopup,
-		UpdateRemoteUrlPopup,
+		PaletteAction, PaletteContext, PullPopup, PushPopup,
+		PushTagsPopup, RemoteListPopup, RenameBranchPopup,
+		RenameRemotePopup, ResetPopup, RevisionFilesPopup,
+		StashMsgPopup, SubmodulesListPopup, TagCommitPopup,
+		TagListPopup, UpdateRemoteUrlPopup,
 	},
 	queue::{
 		Action, AppTabs, InternalEvent, NeedsUpdate, Queue,
@@ -33,7 +34,7 @@ use crate::{
 		RepoOperation,
 	},
 	strings::{self, order},
-	tabs::{FilesTab, Revlog, StashList, Stashing, Status},
+	tabs::{FilesTab, Revlog, StashList, StashingOptions, Status},
 	try_or_popup,
 	ui::{
 		style::{SharedTheme, Theme},
@@ -125,7 +126,6 @@ pub struct App {
 	tab: usize,
 	revlog: Revlog,
 	status_tab: Status,
-	stashing_tab: Stashing,
 	stashlist_tab: StashList,
 	files_tab: FilesTab,
 	queue: Queue,
@@ -193,6 +193,10 @@ impl App {
 			sender_git,
 			sender_app,
 		};
+
+		crate::i18n::set_current_language(
+			env.options.borrow().ui_language(),
+		);
 
 		let mut select_file: Option<PathBuf> = None;
 		let tab = if let Some(file) = cliargs.select_file {
@@ -270,7 +274,6 @@ impl App {
 			msg_popup: MsgPopup::new(&env),
 			revlog: Revlog::new(&env),
 			status_tab: Status::new(&env),
-			stashing_tab: Stashing::new(&env),
 			stashlist_tab: StashList::new(&env),
 			files_tab: FilesTab::new(&env, select_file),
 			checkout_option_popup: CheckoutOptionPopup::new(&env),
@@ -291,6 +294,9 @@ impl App {
 		};
 
 		app.set_tab(tab)?;
+		app.cmdbar.borrow_mut().set_loading_hint(Some(
+			tr("Loading repository…", "正在加载仓库…").to_owned(),
+		));
 
 		Ok(app)
 	}
@@ -300,14 +306,20 @@ impl App {
 		let fsize = f.area();
 
 		if fsize.width < 20 || fsize.height < 6 {
-			let msg = format!(
-				"Terminal too small ({}x{})\nMinimum: 20x6",
-				fsize.width, fsize.height
-			);
+			let msg = match current_language() {
+				UiLanguage::En => format!(
+					"Terminal too small ({}x{})\nResize to >= 60x16 · [q] Quit",
+					fsize.width, fsize.height
+				),
+				UiLanguage::Zh => format!(
+					"终端尺寸过小 ({}x{})\n建议调整至 ≥ 60x16 · 按 [q] 退出",
+					fsize.width, fsize.height
+				),
+			};
 			f.render_widget(
 				ratatui::widgets::Paragraph::new(msg)
 					.alignment(ratatui::layout::Alignment::Center)
-					.style(self.theme.text(false, false)),
+					.style(self.theme.warning()),
 				fsize,
 			);
 			return Ok(());
@@ -343,8 +355,7 @@ impl App {
 				0 => self.status_tab.draw(f, chunks_main[1])?,
 				1 => self.revlog.draw(f, chunks_main[1])?,
 				2 => self.files_tab.draw(f, chunks_main[1])?,
-				3 => self.stashing_tab.draw(f, chunks_main[1])?,
-				4 => self.stashlist_tab.draw(f, chunks_main[1])?,
+				3 => self.stashlist_tab.draw(f, chunks_main[1])?,
 				_ => bail!("unknown tab"),
 			}
 		}
@@ -402,11 +413,18 @@ impl App {
 				return Ok(());
 			}
 			if let Some(operation) = &self.repo_operation {
+				if let Event::Key(k) = &ev {
+					if key_match(k, self.key_config.keys.exit_popup) {
+						self.cancel_repo_operation();
+						return Ok(());
+					}
+				}
 				if !self.can_browse_while_busy(&ev) {
 					if matches!(ev, Event::Key(_)) {
 						self.toast.show_warning(format!(
-							"{} in progress…",
-							operation.label
+							"{}… ([Esc] {})",
+							operation.label,
+							tr("Cancel", "取消"),
 						));
 					}
 					return Ok(());
@@ -465,7 +483,31 @@ impl App {
 					&& k.modifiers == KeyModifiers::CONTROL
 					&& !self.any_popup_visible()
 				{
-					self.command_palette_popup.open()?;
+					let (staged_count, unstaged_count) =
+						self.status_tab.dirty_counts();
+					self.command_palette_popup.open_with_context(
+						PaletteContext {
+							staged_count,
+							unstaged_count,
+							has_branch: self
+								.status_tab
+								.branch_name_cached()
+								.is_some(),
+							active_tab: self.tab,
+						},
+					)?;
+					NeedsUpdate::COMMANDS
+				} else if key_match(
+					k,
+					self.key_config.keys.stashing_save,
+				) && self.tab == 0
+					&& !self.any_popup_visible()
+				{
+					self.stashmsg_popup.options(StashingOptions {
+						stash_untracked: true,
+						keep_index: false,
+					});
+					self.stashmsg_popup.show()?;
 					NeedsUpdate::COMMANDS
 				} else if matches!(k.code, KeyCode::Char('<' | '>'))
 					&& (k.modifiers.is_empty()
@@ -609,7 +651,6 @@ impl App {
 		}
 		self.revlog.update()?;
 		self.files_tab.update()?;
-		self.stashing_tab.update()?;
 		self.stashlist_tab.update()?;
 		self.reset_popup.update()?;
 
@@ -646,7 +687,6 @@ impl App {
 
 		if let AsyncNotification::Git(ev) = ev {
 			self.status_tab.update_git(ev)?;
-			self.stashing_tab.update_git(ev)?;
 			self.revlog.update_git(ev)?;
 			self.stashlist_tab.update_git(ev)?;
 			self.file_revlog_popup.update_git(ev)?;
@@ -690,7 +730,6 @@ impl App {
 			|| self.repo_operation.is_some()
 			|| self.commit_popup.any_work_pending()
 			|| self.revlog.any_work_pending()
-			|| self.stashing_tab.anything_pending()
 			|| self.files_tab.anything_pending()
 			|| self.blame_file_popup.any_work_pending()
 			|| self.file_revlog_popup.any_work_pending()
@@ -739,7 +778,7 @@ impl App {
 					.options
 					.borrow_mut()
 					.adjust_status_left_ratio(delta),
-				1 | 4 => self
+				1 | 3 => self
 					.options
 					.borrow_mut()
 					.adjust_log_left_ratio(delta),
@@ -806,7 +845,6 @@ impl App {
 			revlog,
 			status_tab,
 			files_tab,
-			stashing_tab,
 			stashlist_tab
 		]
 	);
@@ -967,7 +1005,6 @@ impl App {
 			&mut self.status_tab,
 			&mut self.revlog,
 			&mut self.files_tab,
-			&mut self.stashing_tab,
 			&mut self.stashlist_tab,
 		]
 	}
@@ -1023,17 +1060,122 @@ impl App {
 			AppTabs::Status => self.set_tab(0)?,
 			AppTabs::Log => self.set_tab(1)?,
 			AppTabs::Files => self.set_tab(2)?,
-			AppTabs::Stashing => self.set_tab(3)?,
-			AppTabs::Stashlist => self.set_tab(4)?,
+			// Both key [4] (Stashing) and legacy key [5] (Stashlist) map
+			// cleanly to the unified Stashes [4] workspace.
+			AppTabs::Stashing | AppTabs::Stashlist => {
+				self.set_tab(3)?;
+			}
 		}
 		Ok(())
+	}
+
+	fn compute_primary_cta(&self) -> Option<PrimaryCta> {
+		if self.any_popup_visible() || self.tab != 0 {
+			return None;
+		}
+		let repo_state = self.status_tab.repo_state();
+		if *repo_state != RepoState::Clean {
+			let label = match repo_state {
+				RepoState::Rebase => format!(
+					"▶ {} [{}]",
+					tr("Continue Rebase", "继续变基"),
+					self.key_config
+						.get_hint(self.key_config.keys.rebase_branch),
+				),
+				_ => format!(
+					"▶ {} [{}]",
+					tr("Complete Merge", "完成合并提交"),
+					self.key_config
+						.get_hint(self.key_config.keys.open_commit),
+				),
+			};
+			return Some(PrimaryCta {
+				label,
+				is_danger: true,
+			});
+		}
+
+		let (staged, _unstaged) = self.status_tab.dirty_counts();
+		if staged > 0 {
+			let commit_key = self
+				.key_config
+				.get_hint(self.key_config.keys.open_commit);
+			let label = match current_language() {
+				UiLanguage::En => {
+					format!("▶ Commit {staged} staged [{commit_key}]")
+				}
+				UiLanguage::Zh => {
+					format!("▶ 提交 {staged} 个已暂存 [{commit_key}]")
+				}
+			};
+			return Some(PrimaryCta {
+				label,
+				is_danger: false,
+			});
+		}
+
+		if let Some((ahead, behind)) =
+			self.status_tab.branch_ahead_behind()
+		{
+			if behind > 0 {
+				let pull_key =
+					self.key_config.get_hint(self.key_config.keys.pull);
+				let label = match current_language() {
+					UiLanguage::En => {
+						format!("↓ Pull {behind} [{pull_key}]")
+					}
+					UiLanguage::Zh => {
+						format!("↓ 拉取 {behind} 个提交 [{pull_key}]")
+					}
+				};
+				return Some(PrimaryCta {
+					label,
+					is_danger: false,
+				});
+			}
+			if ahead > 0 {
+				let push_key =
+					self.key_config.get_hint(self.key_config.keys.push);
+				let label = match current_language() {
+					UiLanguage::En => {
+						format!("↑ Push {ahead} [{push_key}]")
+					}
+					UiLanguage::Zh => {
+						format!("↑ 推送 {ahead} 个提交 [{push_key}]")
+					}
+				};
+				return Some(PrimaryCta {
+					label,
+					is_danger: false,
+				});
+			}
+		}
+
+		None
 	}
 
 	fn update_commands(&mut self) {
 		if self.help_popup.is_visible() {
 			self.help_popup.set_cmds(self.commands(true));
 		}
-		self.cmdbar.borrow_mut().set_cmds(self.commands(false));
+		let cta = self.compute_primary_cta();
+		let loading_hint = if let Some(op) = &self.repo_operation {
+			Some(format!(
+				"{}… · [Esc] {}",
+				op.label,
+				tr("Cancel", "取消")
+			))
+		} else if self.status_tab.anything_pending() {
+			Some(
+				tr("Loading repository…", "正在加载仓库…").to_owned(),
+			)
+		} else {
+			None
+		};
+		let mut cmdbar = self.cmdbar.borrow_mut();
+		cmdbar.set_primary_cta(cta);
+		cmdbar.set_loading_hint(loading_hint);
+		cmdbar.set_cmds(self.commands(false));
 	}
 
 	fn process_queue(&mut self, flags: NeedsUpdate) -> Result<()> {
@@ -1363,6 +1505,16 @@ impl App {
 					| AppOption::StatusLeftRatio
 					| AppOption::LogLeftRatio
 					| AppOption::DetailLeftRatio => {}
+					AppOption::UiLanguage => {
+						let lang = self.options.borrow().ui_language();
+						self.status_tab.refresh_locale();
+						self.stashlist_tab.refresh_locale();
+						self.toast.show(format!(
+							"{}: {}",
+							tr("Language", "界面语言"),
+							lang.label()
+						));
+					}
 					AppOption::MouseSupport => {
 						let enabled =
 							self.options.borrow().mouse_support();
@@ -1629,8 +1781,25 @@ impl App {
 			PaletteAction::TabStatus => self.set_tab(0)?,
 			PaletteAction::TabLog => self.set_tab(1)?,
 			PaletteAction::TabFiles => self.set_tab(2)?,
-			PaletteAction::TabStashing => self.set_tab(3)?,
-			PaletteAction::TabStashes => self.set_tab(4)?,
+			PaletteAction::TabStashes => self.set_tab(3)?,
+			PaletteAction::NewStash => {
+				self.stashmsg_popup.options(StashingOptions {
+					stash_untracked: true,
+					keep_index: false,
+				});
+				self.stashmsg_popup.show()?;
+			}
+			PaletteAction::ToggleLanguage => {
+				let lang =
+					self.options.borrow_mut().toggle_ui_language();
+				self.status_tab.refresh_locale();
+				self.stashlist_tab.refresh_locale();
+				self.toast.show(format!(
+					"{}: {}",
+					tr("Language", "界面语言"),
+					lang.label()
+				));
+			}
 			PaletteAction::Commit => {
 				self.commit_popup
 					.set_staged_summary(self.status_tab.staged_summary());
@@ -1820,8 +1989,31 @@ impl App {
 		self.requires_redraw.set(true);
 	}
 
+	fn cancel_repo_operation(&mut self) {
+		if let Some(op) = self.repo_operation.take() {
+			op.cancel();
+			self.toast.show_warning(format!(
+				"{}: {}",
+				op.label,
+				tr("cancelled", "已取消")
+			));
+			self.queue.push(InternalEvent::Update(
+				NeedsUpdate::ALL | NeedsUpdate::COMMANDS,
+			));
+			self.requires_redraw.set(true);
+		}
+	}
+
 	fn finish_repo_operation(&mut self) -> Result<()> {
 		let Some(operation) = self.repo_operation.take() else {
+			// A previously cancelled operation finished in the background:
+			// quietly refresh workspace state without surfacing stale popups.
+			self.queue.push(InternalEvent::Update(
+				NeedsUpdate::ALL
+					| NeedsUpdate::DIFF
+					| NeedsUpdate::COMMANDS,
+			));
+			self.requires_redraw.set(true);
 			return Ok(());
 		};
 		if operation.refresh_branch_compare {
@@ -1829,6 +2021,7 @@ impl App {
 		}
 		let label = operation.label;
 		match operation.result() {
+			Ok(OperationOutcome::Cancelled) => {}
 			Ok(OperationOutcome::Done) => {
 				self.toast.show(format!("{label} done"));
 			}
@@ -2199,13 +2392,22 @@ impl App {
 		{
 			status_tab.push_str(" · ");
 			status_tab.push_str(label);
+			status_tab.push_str(" [Esc]");
 		}
+		let stash_count = self.stashlist_tab.stash_count();
+		let stashes_tab = if stash_count > 0 {
+			format!(
+				"{} ({stash_count})",
+				strings::tab_stashes(&self.key_config)
+			)
+		} else {
+			strings::tab_stashes(&self.key_config)
+		};
 		let mut tab_strings = [
 			status_tab,
 			strings::tab_log(&self.key_config),
 			strings::tab_files(&self.key_config),
-			strings::tab_stashing(&self.key_config),
-			strings::tab_stashes(&self.key_config),
+			stashes_tab,
 		];
 		let divider = strings::tab_divider(&self.key_config);
 		let divider_w = divider.width();
@@ -2213,15 +2415,22 @@ impl App {
 			.iter()
 			.map(|s| s.width() + 2)
 			.sum::<usize>()
-			+ divider_w * 4;
+			+ divider_w * 3;
 		if full_tabs_w > usize::from(r.width) {
-			tab_strings = [
-				"1:St".to_owned(),
-				"2:Log".to_owned(),
-				"3:Fil".to_owned(),
-				"4:S+".to_owned(),
-				"5:S#".to_owned(),
-			];
+			tab_strings = match current_language() {
+				UiLanguage::En => [
+					"1:Chg".to_owned(),
+					"2:His".to_owned(),
+					"3:Fil".to_owned(),
+					"4:Sth".to_owned(),
+				],
+				UiLanguage::Zh => [
+					"1:变更".to_owned(),
+					"2:历史".to_owned(),
+					"3:文件".to_owned(),
+					"4:储藏".to_owned(),
+				],
+			};
 		}
 
 		// Record each tab's horizontal hit range for mouse click switching.
@@ -2256,10 +2465,10 @@ impl App {
 		let all_quick = [
 			strings::commands::toggle_tabs_direct(kc).name,
 			strings::commands::toggle_tabs(kc).name,
-			"Commands [^p]".to_owned(),
 			strings::commands::options_popup(kc).name,
 			strings::commands::help_open(kc).name,
 			strings::commands::quit(kc).name,
+			format!("{} [^p]", tr("Commands", "命令")),
 		];
 		let sep_before_quick = if context_w > 0 { 3 } else { 0 };
 		let available_for_quick = right_budget

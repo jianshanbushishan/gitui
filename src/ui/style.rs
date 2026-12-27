@@ -42,7 +42,7 @@ pub struct Theme {
 
 impl Theme {
 	const fn default_focused_border() -> Color {
-		Color::Cyan
+		Color::Rgb(88, 166, 255)
 	}
 
 	pub fn scroll_bar_pos(&self) -> Style {
@@ -214,6 +214,53 @@ impl Theme {
 		Style::default().fg(self.danger_fg)
 	}
 
+	/// Elevated primary call-to-action pill (e.g. `▶ Commit N staged [c]`).
+	pub fn primary_cta(&self) -> Style {
+		Style::default()
+			.fg(self.command_fg)
+			.bg(self.cmdbar_bg)
+			.add_modifier(Modifier::BOLD)
+	}
+
+	/// High-visibility danger header / badge (never used for long paragraphs).
+	pub fn danger_header(&self) -> Style {
+		Style::default()
+			.fg(self.danger_fg)
+			.add_modifier(Modifier::BOLD)
+	}
+
+	/// High-contrast accessibility preset (WCAG AAA >= 7:1 on black).
+	#[allow(dead_code)]
+	pub fn high_contrast() -> Self {
+		Self {
+			selected_tab: Color::Rgb(255, 212, 59),
+			command_fg: Color::Rgb(0, 0, 0),
+			selection_bg: Color::Rgb(255, 255, 255),
+			selection_fg: Color::Rgb(0, 0, 0),
+			use_selection_fg: true,
+			cmdbar_bg: Color::Rgb(255, 212, 59),
+			disabled_fg: Color::Rgb(203, 213, 225),
+			diff_line_add: Color::Rgb(105, 219, 124),
+			diff_line_delete: Color::Rgb(255, 135, 135),
+			diff_file_added: Color::Rgb(105, 219, 124),
+			diff_file_removed: Color::Rgb(255, 135, 135),
+			diff_file_moved: Color::Rgb(229, 153, 247),
+			diff_file_modified: Color::Rgb(255, 212, 59),
+			commit_hash: Color::Rgb(229, 153, 247),
+			commit_time: Color::Rgb(116, 192, 252),
+			commit_author: Color::Rgb(105, 219, 124),
+			danger_fg: Color::Rgb(255, 135, 135),
+			push_gauge_bg: Color::Rgb(255, 212, 59),
+			push_gauge_fg: Color::Rgb(0, 0, 0),
+			tag_fg: Color::Rgb(229, 153, 247),
+			branch_fg: Color::Rgb(255, 212, 59),
+			line_break: "¶".to_string(),
+			block_title_focused: Color::Rgb(255, 212, 59),
+			block_border_focused: Color::Rgb(255, 212, 59),
+			syntax: DEFAULT_SYNTAX_THEME.to_string(),
+		}
+	}
+
 	pub fn line_break(&self) -> String {
 		self.line_break.clone()
 	}
@@ -343,35 +390,35 @@ impl Theme {
 		self.syntax.clone()
 	}
 
-	/// Built-in high-contrast palette for light terminal backgrounds,
-	/// selected automatically when no custom `theme.ron` is present and
-	/// the OS color scheme is detected as Light.
+	/// Built-in WCAG AA high-contrast palette ("Paper") for light terminal
+	/// backgrounds, selected automatically when no custom `theme.ron` is
+	/// present and the OS color scheme is detected as Light.
 	pub fn default_light() -> Self {
 		Self {
-			selected_tab: Color::Blue,
-			command_fg: Color::White,
-			selection_bg: Color::Rgb(37, 99, 235),
-			selection_fg: Color::White,
+			selected_tab: Color::Rgb(29, 78, 216),
+			command_fg: Color::Rgb(255, 255, 255),
+			selection_bg: Color::Rgb(219, 234, 254),
+			selection_fg: Color::Rgb(15, 23, 42),
 			use_selection_fg: true,
-			cmdbar_bg: Color::Blue,
-			disabled_fg: Color::DarkGray,
-			diff_line_add: Color::Green,
-			diff_line_delete: Color::Red,
-			diff_file_added: Color::Green,
-			diff_file_removed: Color::Red,
-			diff_file_moved: Color::Magenta,
-			diff_file_modified: Color::Rgb(166, 108, 0),
-			commit_hash: Color::Magenta,
-			commit_time: Color::Cyan,
-			commit_author: Color::Green,
-			danger_fg: Color::Red,
-			push_gauge_bg: Color::Blue,
-			push_gauge_fg: Color::White,
-			tag_fg: Color::Magenta,
-			branch_fg: Color::Blue,
+			cmdbar_bg: Color::Rgb(29, 78, 216),
+			disabled_fg: Color::Rgb(100, 116, 139),
+			diff_line_add: Color::Rgb(21, 128, 61),
+			diff_line_delete: Color::Rgb(185, 28, 28),
+			diff_file_added: Color::Rgb(21, 128, 61),
+			diff_file_removed: Color::Rgb(185, 28, 28),
+			diff_file_moved: Color::Rgb(109, 40, 217),
+			diff_file_modified: Color::Rgb(161, 98, 7),
+			commit_hash: Color::Rgb(109, 40, 217),
+			commit_time: Color::Rgb(3, 105, 161),
+			commit_author: Color::Rgb(21, 128, 61),
+			danger_fg: Color::Rgb(185, 28, 28),
+			push_gauge_bg: Color::Rgb(29, 78, 216),
+			push_gauge_fg: Color::Rgb(255, 255, 255),
+			tag_fg: Color::Rgb(109, 40, 217),
+			branch_fg: Color::Rgb(29, 78, 216),
 			line_break: "¶".to_string(),
-			block_title_focused: Color::Blue,
-			block_border_focused: Color::Blue,
+			block_title_focused: Color::Rgb(29, 78, 216),
+			block_border_focused: Color::Rgb(29, 78, 216),
 			syntax: "InspiredGitHub".to_string(),
 		}
 	}
@@ -408,29 +455,29 @@ impl Theme {
 impl Default for Theme {
 	fn default() -> Self {
 		Self {
-			selected_tab: Color::Cyan,
-			command_fg: Color::White,
-			selection_bg: Color::Rgb(38, 79, 120),
-			selection_fg: Color::White,
+			selected_tab: Color::Rgb(88, 166, 255),
+			command_fg: Color::Rgb(255, 255, 255),
+			selection_bg: Color::Rgb(29, 59, 94),
+			selection_fg: Color::Rgb(240, 246, 252),
 			use_selection_fg: true,
-			cmdbar_bg: Color::Blue,
-			disabled_fg: Color::DarkGray,
-			diff_line_add: Color::Green,
-			diff_line_delete: Color::Red,
-			diff_file_added: Color::LightGreen,
-			diff_file_removed: Color::LightRed,
-			diff_file_moved: Color::LightMagenta,
-			diff_file_modified: Color::Yellow,
-			commit_hash: Color::Magenta,
-			commit_time: Color::LightCyan,
-			commit_author: Color::Green,
-			danger_fg: Color::Red,
-			push_gauge_bg: Color::Blue,
-			push_gauge_fg: Color::Reset,
-			tag_fg: Color::LightMagenta,
-			branch_fg: Color::LightYellow,
+			cmdbar_bg: Color::Rgb(29, 99, 216),
+			disabled_fg: Color::Rgb(125, 143, 163),
+			diff_line_add: Color::Rgb(63, 185, 80),
+			diff_line_delete: Color::Rgb(255, 123, 114),
+			diff_file_added: Color::Rgb(63, 185, 80),
+			diff_file_removed: Color::Rgb(255, 123, 114),
+			diff_file_moved: Color::Rgb(194, 151, 255),
+			diff_file_modified: Color::Rgb(227, 179, 65),
+			commit_hash: Color::Rgb(194, 151, 255),
+			commit_time: Color::Rgb(121, 192, 255),
+			commit_author: Color::Rgb(63, 185, 80),
+			danger_fg: Color::Rgb(255, 123, 114),
+			push_gauge_bg: Color::Rgb(29, 99, 216),
+			push_gauge_fg: Color::Rgb(255, 255, 255),
+			tag_fg: Color::Rgb(194, 151, 255),
+			branch_fg: Color::Rgb(227, 179, 65),
 			line_break: "¶".to_string(),
-			block_title_focused: Color::Cyan,
+			block_title_focused: Color::Rgb(88, 166, 255),
 			block_border_focused: Self::default_focused_border(),
 			// Available themes can be found in:
 			// [ThemeSet::load_defaults function](https://github.com/trishume/syntect/blob/7fe13c0fd53cdfa0f9fea1aa14c5ba37f81d8b71/src/dumps.rs#L215).
@@ -505,5 +552,100 @@ mod tests {
 		let custom_selected_branch = custom.branch(true, true);
 		assert_eq!(custom_selected_branch.bg, Some(custom.selection_bg));
 		assert_eq!(custom_selected_branch.fg, Some(custom.branch_fg));
+	}
+
+	fn srgb_luminance(c: Color) -> f64 {
+		let Color::Rgb(r, g, b) = c else {
+			panic!("expected RGB color for WCAG contrast check: {c:?}");
+		};
+		let lin = |v: u8| {
+			let s = f64::from(v) / 255.0;
+			if s <= 0.03928 {
+				s / 12.92
+			} else {
+				((s + 0.055) / 1.055).powf(2.4)
+			}
+		};
+		0.0722f64.mul_add(
+			lin(b),
+			0.2126f64.mul_add(lin(r), 0.7152 * lin(g)),
+		)
+	}
+
+	fn contrast_ratio(a: Color, b: Color) -> f64 {
+		let la = srgb_luminance(a);
+		let lb = srgb_luminance(b);
+		let (hi, lo) = if la > lb { (la, lb) } else { (lb, la) };
+		(hi + 0.05) / (lo + 0.05)
+	}
+
+	#[test]
+	fn builtin_themes_satisfy_wcag_aa_and_aaa_contrast() {
+		let dark = Theme::default();
+		let dark_bg = Color::Rgb(15, 20, 27);
+		for (name, fg) in [
+			("disabled_fg", dark.disabled_fg),
+			("danger_fg", dark.danger_fg),
+			("diff_line_add", dark.diff_line_add),
+			("diff_line_delete", dark.diff_line_delete),
+			("diff_file_modified", dark.diff_file_modified),
+			("commit_hash", dark.commit_hash),
+			("commit_time", dark.commit_time),
+			("branch_fg", dark.branch_fg),
+			("block_title_focused", dark.block_title_focused),
+		] {
+			let ratio = contrast_ratio(fg, dark_bg);
+			assert!(
+				ratio >= 4.5,
+				"dark {name} contrast {ratio:.2} < 4.5"
+			);
+		}
+		assert!(
+			contrast_ratio(dark.command_fg, dark.cmdbar_bg) >= 4.5
+		);
+		assert!(
+			contrast_ratio(dark.selection_fg, dark.selection_bg)
+				>= 7.0
+		);
+
+		let light = Theme::default_light();
+		let light_bg = Color::Rgb(255, 255, 255);
+		for (name, fg) in [
+			("disabled_fg", light.disabled_fg),
+			("danger_fg", light.danger_fg),
+			("diff_line_add", light.diff_line_add),
+			("diff_line_delete", light.diff_line_delete),
+			("diff_file_modified", light.diff_file_modified),
+			("commit_hash", light.commit_hash),
+			("commit_time", light.commit_time),
+			("branch_fg", light.branch_fg),
+			("block_title_focused", light.block_title_focused),
+		] {
+			let ratio = contrast_ratio(fg, light_bg);
+			assert!(
+				ratio >= 4.5,
+				"light {name} contrast {ratio:.2} < 4.5"
+			);
+		}
+		assert!(
+			contrast_ratio(light.command_fg, light.cmdbar_bg) >= 4.5
+		);
+		assert!(
+			contrast_ratio(light.selection_fg, light.selection_bg)
+				>= 7.0
+		);
+
+		let hc = Theme::high_contrast();
+		let black = Color::Rgb(0, 0, 0);
+		for fg in [
+			hc.disabled_fg,
+			hc.danger_fg,
+			hc.diff_line_add,
+			hc.branch_fg,
+			hc.block_title_focused,
+		] {
+			assert!(contrast_ratio(fg, black) >= 7.0);
+		}
+		assert!(contrast_ratio(hc.command_fg, hc.cmdbar_bg) >= 7.0);
 	}
 }

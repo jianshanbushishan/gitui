@@ -38,6 +38,8 @@ use std::{
 pub struct StatusTreeComponent {
 	title: String,
 	tree: StatusTree,
+	all_items: Vec<StatusItem>,
+	filter_query: String,
 	pending: bool,
 	current_hash: u64,
 	focused: bool,
@@ -63,6 +65,8 @@ impl StatusTreeComponent {
 		Self {
 			title: title.to_string(),
 			tree: StatusTree::default(),
+			all_items: Vec::new(),
+			filter_query: String::new(),
 			current_hash: 0,
 			focused: focus,
 			show_selection: focus,
@@ -220,12 +224,52 @@ impl StatusTreeComponent {
 
 		let new_hash = hash(list);
 		if self.current_hash != new_hash {
-			self.tree.update(list)?;
+			self.all_items = list.to_vec();
 			self.current_hash = new_hash;
-			self.draw_cache.borrow_mut().take();
+			self.rebuild_filtered_tree()?;
 		}
 
 		Ok(())
+	}
+
+	pub fn set_filter(&mut self, query: &str) -> Result<()> {
+		if self.filter_query != query {
+			self.filter_query.clear();
+			self.filter_query.push_str(query);
+			self.rebuild_filtered_tree()?;
+		}
+		Ok(())
+	}
+
+	fn rebuild_filtered_tree(&mut self) -> Result<()> {
+		let trimmed = self.filter_query.trim();
+		if trimmed.is_empty() {
+			self.tree.update(&self.all_items)?;
+		} else {
+			let tokens: Vec<String> = trimmed
+				.split_whitespace()
+				.map(str::to_lowercase)
+				.collect();
+			let filtered: Vec<StatusItem> = self
+				.all_items
+				.iter()
+				.filter(|item| {
+					let lower = item.path.to_lowercase();
+					tokens
+						.iter()
+						.all(|tok| lower.contains(tok.as_str()))
+				})
+				.cloned()
+				.collect();
+			self.tree.update(&filtered)?;
+		}
+		self.draw_cache.borrow_mut().take();
+		Ok(())
+	}
+
+	/// Total unfiltered file count (used for header counts & filter badge).
+	pub const fn total_file_count(&self) -> usize {
+		self.all_items.len()
 	}
 
 	///
@@ -305,6 +349,7 @@ impl StatusTreeComponent {
 	pub fn clear(&mut self) -> Result<()> {
 		self.current_hash = 0;
 		self.pending = true;
+		self.all_items.clear();
 		self.tree.update(&[])?;
 		self.draw_cache.borrow_mut().take();
 		Ok(())
@@ -381,17 +426,22 @@ impl StatusTreeComponent {
 					} else {
 						Cow::Borrowed(file)
 					};
+				let avail_name_w = usize::from(width)
+					.saturating_sub(4 + indent_str.len())
+					.max(8);
+				let file_display =
+					ui::truncate_middle_display(&file, avail_name_w);
 
 				let txt = if selected {
 					format!(
 						"{} {}{:w$}",
 						status_char,
 						indent_str,
-						file,
+						file_display,
 						w = width as usize
 					)
 				} else {
-					format!("{status_char} {indent_str}{file}")
+					format!("{status_char} {indent_str}{file_display}")
 				};
 
 				Some(Span::styled(
@@ -544,6 +594,73 @@ impl StatusTreeComponent {
 	pub fn draw_popup(&self, f: &mut Frame) -> Result<()> {
 		self.copy_path_popup.draw(f, f.area())
 	}
+	fn build_empty_items(&self, width: u16) -> Vec<Span<'_>> {
+		let wrap_w = usize::from(width.saturating_sub(2)).max(8);
+		let trimmed_filter = self.filter_query.trim();
+		let hint_owned = if trimmed_filter.is_empty() {
+			self.empty_hint.clone()
+		} else {
+			Some(format!(
+				"{} '{trimmed_filter}'\n{}",
+				crate::i18n::tr("No matches for", "无匹配文件："),
+				crate::i18n::tr(
+					"[Esc] Clear filter",
+					"按 [Esc] 清空过滤"
+				),
+			))
+		};
+		hint_owned
+			.as_deref()
+			.map(|hint| {
+				bwrap::wrap_maybrk!(hint, wrap_w)
+					.lines()
+					.map(|l| {
+						Span::styled(
+							Cow::Owned(l.to_owned()),
+							self.theme.text(false, false),
+						)
+					})
+					.collect()
+			})
+			.unwrap_or_default()
+	}
+
+	fn draw_pending_skeleton(
+		&self,
+		f: &mut Frame,
+		r: Rect,
+		display_title: &str,
+	) {
+		let inner_w = usize::from(r.width.saturating_sub(4));
+		let bar_long = "─".repeat(inner_w.clamp(4, 18));
+		let bar_short = "─".repeat(inner_w.clamp(3, 12));
+		let items = vec![
+			Span::styled(
+				Cow::Owned(format!(
+					"⠋ {}",
+					strings::loading_text(&self.key_config)
+				)),
+				self.theme.toast_info(),
+			),
+			Span::styled(
+				Cow::Owned(bar_long),
+				self.theme.text(false, false),
+			),
+			Span::styled(
+				Cow::Owned(bar_short),
+				self.theme.text(false, false),
+			),
+		];
+
+		ui::draw_list(
+			f,
+			r,
+			display_title,
+			items.into_iter(),
+			self.focused,
+			&self.theme,
+		);
+	}
 }
 
 /// Used for drawing the `FileTreeComponent`
@@ -562,20 +679,14 @@ impl DrawableComponent for StatusTreeComponent {
 			return Ok(());
 		}
 
-		if self.pending {
-			let items = vec![Span::styled(
-				Cow::from(strings::loading_text(&self.key_config)),
-				self.theme.text(false, false),
-			)];
+		let display_title = if self.focused {
+			format!("● {}", self.title)
+		} else {
+			self.title.clone()
+		};
 
-			ui::draw_list(
-				f,
-				r,
-				self.title.as_str(),
-				items.into_iter(),
-				self.focused,
-				&self.theme,
-			);
+		if self.pending {
+			self.draw_pending_skeleton(f, r, display_title.as_str());
 		} else {
 			if self.draw_cache.borrow().is_none() {
 				*self.draw_cache.borrow_mut() =
@@ -603,15 +714,7 @@ impl DrawableComponent for StatusTreeComponent {
 			));
 
 			let items: Vec<Span<'_>> = if visible_count == 0 {
-				self.empty_hint
-					.as_ref()
-					.map(|hint| {
-						vec![Span::styled(
-							Cow::Borrowed(hint.as_str()),
-							self.theme.text(false, false),
-						)]
-					})
-					.unwrap_or_default()
+				self.build_empty_items(r.width)
 			} else {
 				vec_draw_text_info
 					.iter()
@@ -634,7 +737,7 @@ impl DrawableComponent for StatusTreeComponent {
 			ui::draw_list(
 				f,
 				r,
-				self.title.as_str(),
+				display_title.as_str(),
 				items.into_iter(),
 				self.focused,
 				&self.theme,

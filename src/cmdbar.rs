@@ -1,5 +1,5 @@
 use crate::{
-	components::CommandInfo, keys::SharedKeyConfig, strings,
+	components::CommandInfo, i18n::tr, keys::SharedKeyConfig, strings,
 	ui::style::SharedTheme,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -11,6 +11,14 @@ use ratatui::{
 };
 use std::cell::Cell;
 use unicode_width::UnicodeWidthStr;
+
+/// Elevated primary call-to-action pill rendered at the left edge of the
+/// bottom command bar to highlight the single highest-value next step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrimaryCta {
+	pub label: String,
+	pub is_danger: bool,
+}
 
 enum DrawListEntry {
 	LineBreak,
@@ -30,6 +38,8 @@ pub struct CommandBar {
 	more_line: Line<'static>,
 	less_line: Line<'static>,
 	cmd_infos: Vec<CommandInfo>,
+	primary_cta: Option<PrimaryCta>,
+	loading_hint: Option<String>,
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	lines: u16,
@@ -64,6 +74,8 @@ impl CommandBar {
 			more_line,
 			less_line,
 			cmd_infos: Vec::new(),
+			primary_cta: None,
+			loading_hint: None,
 			theme,
 			key_config,
 			lines: 0,
@@ -74,7 +86,10 @@ impl CommandBar {
 		}
 	}
 
-	fn build_styled_line(theme: &SharedTheme, txt: &str) -> Line<'static> {
+	fn build_styled_line(
+		theme: &SharedTheme,
+		txt: &str,
+	) -> Line<'static> {
 		if let Some(bracket_idx) = txt.rfind('[') {
 			if txt.ends_with(']') {
 				let (label, key_part) = txt.split_at(bracket_idx);
@@ -98,6 +113,24 @@ impl CommandBar {
 		)])
 	}
 
+	fn cta_display_text(cta: &PrimaryCta) -> String {
+		format!(" {} ", cta.label)
+	}
+
+	pub fn set_primary_cta(&mut self, cta: Option<PrimaryCta>) {
+		if self.primary_cta != cta {
+			self.primary_cta = cta;
+			self.refresh_list(self.width);
+		}
+	}
+
+	pub fn set_loading_hint(&mut self, hint: Option<String>) {
+		if self.loading_hint != hint {
+			self.loading_hint = hint;
+			self.refresh_list(self.width);
+		}
+	}
+
 	pub fn refresh_width(&mut self, width: u16) {
 		if width != self.width {
 			self.refresh_list(width);
@@ -105,11 +138,17 @@ impl CommandBar {
 		}
 	}
 
+	fn leading_cta_width(&self) -> usize {
+		self.primary_cta.as_ref().map_or(0, |cta| {
+			Self::cta_display_text(cta).width()
+		})
+	}
+
 	fn is_multiline(&self, width: u16) -> bool {
 		let splitter_w = UnicodeWidthStr::width(
 			strings::cmd_splitter(&self.key_config).as_str(),
 		);
-		let mut line_width = 0_usize;
+		let mut line_width = self.leading_cta_width();
 		for c in &self.cmd_infos {
 			let entry_w =
 				UnicodeWidthStr::width(c.text.name.as_str());
@@ -142,7 +181,7 @@ impl CommandBar {
 		let splitter_w = UnicodeWidthStr::width(
 			strings::cmd_splitter(&self.key_config).as_str(),
 		);
-		let mut line_width = 0_usize;
+		let mut line_width = self.leading_cta_width();
 		let mut lines = 1_u16;
 
 		for c in &self.cmd_infos {
@@ -177,6 +216,31 @@ impl CommandBar {
 
 	fn rebuild_rendered_lines(&mut self) {
 		self.rendered_lines.clear();
+
+		if self.cmd_infos.is_empty() && self.primary_cta.is_none() {
+			if let Some(hint) = &self.loading_hint {
+				self.rendered_lines.push(Line::from(vec![
+					Span::styled(
+						format!("⠋ {hint}"),
+						self.theme.toast_info(),
+					),
+					Span::styled(
+						strings::cmd_splitter(&self.key_config),
+						self.theme.commandbar_splitter(),
+					),
+					Span::styled(
+						format!("{} ", tr("Commands", "命令面板")),
+						self.theme.commandbar_label(),
+					),
+					Span::styled(
+						"[^p]",
+						self.theme.commandbar_key(),
+					),
+				]));
+			}
+			return;
+		}
+
 		let splitter = Span::styled(
 			strings::cmd_splitter(&self.key_config),
 			self.theme.commandbar_splitter(),
@@ -184,11 +248,25 @@ impl CommandBar {
 		let label_style = self.theme.commandbar_label();
 		let key_style = self.theme.commandbar_key();
 
-		for c_arr in self
+		for (line_idx, c_arr) in self
 			.draw_list
 			.split(|c| matches!(c, DrawListEntry::LineBreak))
+			.enumerate()
 		{
 			let mut spans: Vec<Span<'static>> = Vec::new();
+			if line_idx == 0 {
+				if let Some(cta) = &self.primary_cta {
+					let cta_style = if cta.is_danger {
+						self.theme.danger_header()
+					} else {
+						self.theme.primary_cta()
+					};
+					spans.push(Span::styled(
+						Self::cta_display_text(cta),
+						cta_style,
+					));
+				}
+			}
 			for c in c_arr {
 				match c {
 					DrawListEntry::Command(c) => {
@@ -269,8 +347,10 @@ impl CommandBar {
 		if !self.expandable {
 			return false;
 		}
-		if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-		{
+		if matches!(
+			mouse.kind,
+			MouseEventKind::Down(MouseButton::Left)
+		) {
 			if let Some(rect) = self.more_rect.get() {
 				if rect.contains(Position::new(mouse.column, mouse.row))
 				{

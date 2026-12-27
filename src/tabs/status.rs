@@ -4,7 +4,8 @@ use crate::{
 		command_pump, event_pump, visibility_blocking,
 		ChangesComponent, CommandBlocking, CommandInfo, Component,
 		DiffComponent, DrawableComponent, EventState,
-		FileTreeItemKind, SyntaxTextComponent,
+		FileTreeItemKind, InputType, SyntaxTextComponent,
+		TextInputComponent,
 	},
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
@@ -151,33 +152,44 @@ pub struct Status {
 	theme: crate::ui::style::SharedTheme,
 	wd_area: Cell<Rect>,
 	stage_area: Cell<Rect>,
+	filter_area: Cell<Rect>,
 	right_area: Cell<Rect>,
 	total_area: Cell<Rect>,
+	filtering: bool,
+	filter_input: TextInputComponent,
 	diff_zoomed: bool,
 	dragging_split: bool,
 	hover_split: bool,
 }
 
 impl DrawableComponent for Status {
+	#[allow(clippy::too_many_lines)]
 	fn draw(
 		&self,
 		f: &mut ratatui::Frame,
 		rect: ratatui::layout::Rect,
 	) -> Result<()> {
 		let repo_unclean = self.repo_state_unclean();
-		let rects = if repo_unclean {
-			Layout::default()
+		// Render Merge/Rebase/Revert conflict banner prominently at the TOP
+		// above the file trees so unresolved states are never missed.
+		let (banner_rect, main_rect) = if repo_unclean {
+			let rects = Layout::default()
 				.direction(Direction::Vertical)
 				.constraints([
-					Constraint::Min(1),
 					Constraint::Length(3),
+					Constraint::Min(1),
 				])
-				.split(rect)
+				.split(rect);
+			(Some(rects[0]), rects[1])
 		} else {
-			std::rc::Rc::new([rect])
+			(None, rect)
 		};
 
-		self.total_area.set(rects[0]);
+		if let Some(banner) = banner_rect {
+			self.draw_repo_state(f, banner);
+		}
+
+		self.total_area.set(main_rect);
 
 		let left_ratio = self.options.borrow().status_left_ratio();
 		let right_ratio = 100 - left_ratio;
@@ -197,7 +209,25 @@ impl DrawableComponent for Status {
 					]
 				},
 			)
-			.split(rects[0]);
+			.split(main_rect);
+
+		let show_filter =
+			self.filtering || !self.filter_input.get_text().is_empty();
+		let left_body = if show_filter && chunks[0].height >= 7 {
+			let split = Layout::default()
+				.direction(Direction::Vertical)
+				.constraints([
+					Constraint::Length(3),
+					Constraint::Min(4),
+				])
+				.split(chunks[0]);
+			self.filter_area.set(split[0]);
+			self.draw_filter_bar(f, split[0])?;
+			split[1]
+		} else {
+			self.filter_area.set(Rect::default());
+			chunks[0]
+		};
 
 		let left_chunks = Layout::default()
 			.direction(Direction::Vertical)
@@ -214,7 +244,7 @@ impl DrawableComponent for Status {
 					]
 				},
 			)
-			.split(chunks[0]);
+			.split(left_body);
 
 		self.wd_area.set(left_chunks[0]);
 		self.stage_area.set(left_chunks[1]);
@@ -258,13 +288,9 @@ impl DrawableComponent for Status {
 		self.draw_branch_state(f, &left_chunks);
 		self.draw_split_handle_if_needed(
 			f,
-			rects[0],
+			main_rect,
 			chunks[1].x,
 		);
-
-		if repo_unclean {
-			self.draw_repo_state(f, rects[1]);
-		}
 
 		self.index_wd.draw_popup(f)?;
 		self.index.draw_popup(f)?;
@@ -321,6 +347,7 @@ impl Status {
 	}
 
 	///
+	#[allow(clippy::too_many_lines)]
 	pub fn new(env: &Environment) -> Self {
 		let repo_clone = env.repo.borrow().clone();
 		let mut index_wd = ChangesComponent::new(
@@ -329,11 +356,8 @@ impl Status {
 			true,
 			true,
 		);
-		index_wd.set_empty_hint(format!(
-			"Working tree clean · [{}] branches  [{}] pull  [{}] push",
-			env.key_config.get_hint(env.key_config.keys.select_branch),
-			env.key_config.get_hint(env.key_config.keys.pull),
-			env.key_config.get_hint(env.key_config.keys.push),
+		index_wd.set_empty_hint(Self::build_wd_empty_hint(
+			&env.key_config,
 		));
 		let mut index = ChangesComponent::new(
 			env,
@@ -341,7 +365,21 @@ impl Status {
 			false,
 			false,
 		);
-		index.set_empty_hint("No staged changes");
+		index.set_empty_hint(Self::build_staged_empty_hint(
+			&env.key_config,
+		));
+		let mut filter_input = TextInputComponent::new(
+			env,
+			"",
+			crate::i18n::tr(
+				"filter paths (e.g. style .rs)…",
+				"过滤变更路径（支持空格多关键词）…",
+			),
+			false,
+		)
+		.with_input_type(InputType::Singleline);
+		filter_input.embed();
+
 		Self {
 			queue: env.queue.clone(),
 			visible: true,
@@ -411,12 +449,53 @@ impl Status {
 			theme: env.theme.clone(),
 			wd_area: Cell::new(Rect::default()),
 			stage_area: Cell::new(Rect::default()),
+			filter_area: Cell::new(Rect::default()),
 			right_area: Cell::new(Rect::default()),
 			total_area: Cell::new(Rect::default()),
+			filtering: false,
+			filter_input,
 			diff_zoomed: false,
 			dragging_split: false,
 			hover_split: false,
 		}
+	}
+
+	fn build_wd_empty_hint(key_config: &SharedKeyConfig) -> String {
+		format!(
+			"{}\n[{}] {} · [{}] {}\n[{}] {} · [^p] {}",
+			crate::i18n::tr(
+				"✓ Working tree clean",
+				"✓ 工作区干净"
+			),
+			key_config.get_hint(key_config.keys.select_branch),
+			crate::i18n::tr("branches", "分支"),
+			key_config.get_hint(key_config.keys.pull),
+			crate::i18n::tr("pull", "拉取"),
+			key_config.get_hint(key_config.keys.push),
+			crate::i18n::tr("push", "推送"),
+			crate::i18n::tr("commands", "命令"),
+		)
+	}
+
+	fn build_staged_empty_hint(key_config: &SharedKeyConfig) -> String {
+		format!(
+			"{}\n{} [{}]",
+			crate::i18n::tr("No staged changes", "暂无已暂存更改"),
+			crate::i18n::tr("Stage with", "按以下键暂存："),
+			key_config.get_hint(key_config.keys.stage_unstage_item),
+		)
+	}
+
+	pub fn refresh_locale(&mut self) {
+		self.index_wd
+			.set_title(strings::title_status(&self.key_config));
+		self.index
+			.set_title(strings::title_index(&self.key_config));
+		self.index_wd
+			.set_empty_hint(Self::build_wd_empty_hint(&self.key_config));
+		self.index.set_empty_hint(Self::build_staged_empty_hint(
+			&self.key_config,
+		));
 	}
 
 	pub fn staged_summary(&self) -> Option<String> {
@@ -457,9 +536,111 @@ impl Status {
 		&self.git_state
 	}
 
-	/// Returns `(staged_count, unstaged_count)` for the global header.
+	/// Returns `(staged_count, unstaged_count)` for the global header
+	/// using unfiltered totals so active path filters never hide dirty state.
 	pub const fn dirty_counts(&self) -> (usize, usize) {
-		(self.index.file_count(), self.index_wd.file_count())
+		(
+			self.index.total_file_count(),
+			self.index_wd.total_file_count(),
+		)
+	}
+
+	fn draw_filter_bar(
+		&self,
+		f: &mut ratatui::Frame,
+		area: Rect,
+	) -> Result<()> {
+		let matched =
+			self.index_wd.file_count() + self.index.file_count();
+		let total = self.index_wd.total_file_count()
+			+ self.index.total_file_count();
+		let title = if self.filtering {
+			format!(
+				"● {} ({matched}/{total})",
+				crate::i18n::tr("Filter", "路径过滤")
+			)
+		} else {
+			format!(
+				"{} ({matched}/{total}) [Esc]",
+				crate::i18n::tr("Filter", "已过滤")
+			)
+		};
+		let block = Block::default()
+			.borders(Borders::ALL)
+			.border_type(BorderType::Rounded)
+			.border_style(self.theme.block(self.filtering))
+			.title(Span::styled(title, self.theme.title(self.filtering)));
+		let inner = block.inner(area);
+		f.render_widget(block, area);
+		if inner.width < 3 || inner.height == 0 {
+			return Ok(());
+		}
+		let cols = Layout::default()
+			.direction(Direction::Horizontal)
+			.constraints([Constraint::Length(2), Constraint::Min(1)])
+			.split(inner);
+		f.render_widget(
+			Paragraph::new(Span::styled(
+				"/ ",
+				self.theme.commandbar_key(),
+			)),
+			cols[0],
+		);
+		if self.filtering {
+			self.filter_input.draw(f, cols[1])?;
+		} else {
+			f.render_widget(
+				Paragraph::new(Span::styled(
+					self.filter_input.get_text(),
+					self.theme.text(true, false),
+				)),
+				cols[1],
+			);
+		}
+		Ok(())
+	}
+
+	fn apply_filter(&mut self) -> Result<()> {
+		let query = self.filter_input.get_text().to_owned();
+		self.index_wd.set_filter(&query)?;
+		self.index.set_filter(&query)?;
+		self.update_diff()?;
+		Ok(())
+	}
+
+	fn clear_filter(&mut self) -> Result<()> {
+		self.filtering = false;
+		self.filter_input.set_text(String::new());
+		self.filter_input.hide();
+		self.apply_filter()
+	}
+
+	fn handle_filter_event(
+		&mut self,
+		ev: &Event,
+	) -> Result<Option<EventState>> {
+		if !self.filtering {
+			return Ok(None);
+		}
+		if let Event::Key(k) = ev {
+			if key_match(k, self.key_config.keys.exit_popup) {
+				self.clear_filter()?;
+				return Ok(Some(EventState::Consumed));
+			}
+			if key_match(k, self.key_config.keys.enter)
+				|| key_match(k, self.key_config.keys.move_down)
+				|| key_match(k, self.key_config.keys.move_up)
+			{
+				self.filtering = false;
+				self.filter_input.hide();
+				return Ok(Some(EventState::Consumed));
+			}
+		}
+		if self.filter_input.event(ev)?.is_consumed() {
+			self.apply_filter()?;
+			return Ok(Some(EventState::Consumed));
+		}
+		Ok(Some(EventState::Consumed))
 	}
 
 	/// Refresh lightweight global repository context (branch name,
@@ -1500,6 +1681,21 @@ impl Status {
 		);
 		out.push(
 			CommandInfo::new(
+				crate::components::CommandText::new(
+					format!(
+						"{} [/]",
+						crate::i18n::tr("Filter", "过滤")
+					),
+					"filter changed file paths inline",
+					"-- Changes --",
+				),
+				!focus_on_diff,
+				(self.visible && !focus_on_diff) || force_all,
+			)
+			.order(strings::order::NAV),
+		);
+		out.push(
+			CommandInfo::new(
 				strings::commands::select_staging(&self.key_config),
 				!focus_on_diff,
 				(self.visible
@@ -1534,6 +1730,71 @@ mod tests {
 	};
 	use asyncgit::{AsyncGitNotification, StatusItemType};
 	use std::time::{Duration, Instant};
+
+	#[test]
+	fn inline_filter_matches_cjk_and_clears_on_esc() {
+		use crate::{app::Environment, components::Component};
+		use asyncgit::StatusItem;
+		use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+		let env = Environment::test_env();
+		let mut status = Status::new(&env);
+		status.visible = true;
+		status
+			.index_wd
+			.set_items(&[
+				StatusItem {
+					path: "src/ui/style.rs".into(),
+					status: StatusItemType::Modified,
+				},
+				StatusItem {
+					path: "资产/角色贴图/主角_最终版.png".into(),
+					status: StatusItemType::New,
+				},
+			])
+			.unwrap();
+		assert_eq!(status.index_wd.file_count(), 2);
+
+		// Press '/' to activate inline filter bar
+		status
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Char('/'),
+				KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert!(status.is_input_mode());
+
+		// Type CJK query
+		for ch in ['贴', '图'] {
+			status
+				.event(&Event::Key(KeyEvent::new(
+					KeyCode::Char(ch),
+					KeyModifiers::NONE,
+				)))
+				.unwrap();
+		}
+		assert_eq!(status.index_wd.file_count(), 1);
+		assert_eq!(status.dirty_counts(), (0, 2));
+
+		// Enter exits filter typing while keeping filter active for navigation
+		status
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Enter,
+				KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert!(!status.is_input_mode());
+		assert_eq!(status.index_wd.file_count(), 1);
+
+		// Esc while navigating clears the active filter
+		status
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Esc,
+				KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert_eq!(status.index_wd.file_count(), 2);
+	}
 
 	#[test]
 	fn clean_and_untracked_only_snapshots_skip_line_stats() {
@@ -2334,6 +2595,10 @@ impl Component for Status {
 		ev: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.visible {
+			if let Some(state) = self.handle_filter_event(ev)? {
+				return Ok(state);
+			}
+
 			if event_pump(ev, self.components_mut().as_mut_slice())?
 				.is_consumed()
 			{
@@ -2356,6 +2621,13 @@ impl Component for Status {
 							&& mouse.column.abs_diff(right_area.x) <= 1
 						{
 							self.dragging_split = true;
+							return Ok(EventState::Consumed);
+						}
+						if split_visible
+							&& self.filter_area.get().contains(pos)
+						{
+							self.filtering = true;
+							self.filter_input.show()?;
 							return Ok(EventState::Consumed);
 						}
 						if split_visible
@@ -2453,6 +2725,21 @@ impl Component for Status {
 			}
 
 			if let Event::Key(k) = ev {
+				if !self.is_focus_on_diff()
+					&& k.modifiers.is_empty()
+					&& k.code == KeyCode::Char('/')
+				{
+					self.filtering = true;
+					self.filter_input.show()?;
+					return Ok(EventState::Consumed);
+				}
+				if !self.is_focus_on_diff()
+					&& !self.filter_input.get_text().is_empty()
+					&& key_match(k, self.key_config.keys.exit_popup)
+				{
+					self.clear_filter()?;
+					return Ok(EventState::Consumed);
+				}
 				if k.modifiers.is_empty()
 					&& k.code == KeyCode::Char('z')
 					&& (self.focus == Focus::Diff
@@ -2671,8 +2958,14 @@ impl Component for Status {
 		self.visible
 	}
 
+	fn is_input_mode(&self) -> bool {
+		self.visible && self.filtering
+	}
+
 	fn hide(&mut self) {
 		self.visible = false;
+		self.filtering = false;
+		self.filter_input.hide();
 
 		self.index.hide();
 		self.index_wd.hide();

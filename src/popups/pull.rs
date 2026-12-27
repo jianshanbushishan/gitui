@@ -40,6 +40,7 @@ pub struct PullPopup {
 	git_fetch: AsyncPull,
 	progress: Option<RemoteProgress>,
 	pending: bool,
+	cancelled: bool,
 	branch: String,
 	queue: Queue,
 	theme: SharedTheme,
@@ -55,6 +56,7 @@ impl PullPopup {
 			repo: env.repo.clone(),
 			queue: env.queue.clone(),
 			pending: false,
+			cancelled: false,
 			visible: false,
 			branch: String::new(),
 			git_fetch: AsyncPull::new(
@@ -102,6 +104,7 @@ impl PullPopup {
 			basic_credential: cred,
 		})?;
 		self.pending = true;
+		self.cancelled = false;
 		self.started_at = Some(std::time::Instant::now());
 
 		Ok(())
@@ -118,6 +121,10 @@ impl PullPopup {
 			&& self.is_visible()
 			&& ev == AsyncGitNotification::Pull
 		{
+			if self.cancelled {
+				self.pending = false;
+				return;
+			}
 			if let Err(error) = self.update() {
 				self.pending = false;
 				self.hide();
@@ -205,7 +212,11 @@ impl DrawableComponent for PullPopup {
 					.block(
 						Block::default()
 							.title(Span::styled(
-								strings::PULL_POPUP_MSG,
+								format!(
+									" {} · [Esc] {} ",
+									strings::PULL_POPUP_MSG,
+									crate::i18n::tr("Cancel", "取消"),
+								),
 								self.theme.title(true),
 							))
 							.borders(Borders::ALL)
@@ -239,7 +250,7 @@ impl Component for PullPopup {
 			}
 			out.push(CommandInfo::new(
 				strings::commands::close_msg(&self.key_config),
-				!self.pending,
+				true,
 				self.visible,
 			));
 		}
@@ -262,8 +273,18 @@ impl Component for PullPopup {
 						self.hide();
 					}
 				} else if key_match(e, self.key_config.keys.exit_popup)
-					&& !self.pending
 				{
+					if self.pending {
+						self.cancelled = true;
+						self.pending = false;
+						self.queue.push(InternalEvent::ShowWarningToast(
+							crate::i18n::tr(
+								"Pull cancelled",
+								"已取消拉取",
+							)
+							.to_owned(),
+						));
+					}
 					self.hide();
 				}
 			}

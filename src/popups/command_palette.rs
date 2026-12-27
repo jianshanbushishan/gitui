@@ -5,6 +5,7 @@ use crate::{
 		DrawableComponent, EventState, InputType, ScrollType,
 		TextInputComponent,
 	},
+	i18n::{current_language, tr, UiLanguage},
 	keys::{key_match, SharedKeyConfig},
 	queue::{AppTabs, InternalEvent, Queue},
 	strings,
@@ -24,13 +25,23 @@ use ratatui::{
 use std::cell::Cell;
 use unicode_width::UnicodeWidthStr;
 
+/// Live repository state supplied when opening the Command Palette so
+/// contextually unavailable actions render dimmed with a clear reason.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PaletteContext {
+	pub staged_count: usize,
+	pub unstaged_count: usize,
+	pub has_branch: bool,
+	pub active_tab: usize,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
 	TabStatus,
 	TabLog,
 	TabFiles,
-	TabStashing,
 	TabStashes,
+	NewStash,
 	Commit,
 	Branches,
 	CreateBranch,
@@ -39,6 +50,7 @@ pub enum PaletteAction {
 	Submodules,
 	Lfs,
 	Options,
+	ToggleLanguage,
 	Help,
 	ToggleDiffMode,
 	ToggleDiffZoom,
@@ -58,8 +70,10 @@ pub enum PaletteAction {
 }
 
 struct PaletteItem {
-	title: &'static str,
-	category: &'static str,
+	title_en: &'static str,
+	title_zh: &'static str,
+	category_en: &'static str,
+	category_zh: &'static str,
 	hint: String,
 	haystack: String,
 	action: PaletteAction,
@@ -67,30 +81,79 @@ struct PaletteItem {
 
 impl PaletteItem {
 	fn new(
-		title: &'static str,
-		category: &'static str,
+		title_en: &'static str,
+		title_zh: &'static str,
+		category_en: &'static str,
+		category_zh: &'static str,
 		keywords: &'static str,
 		hint: String,
 		action: PaletteAction,
 	) -> Self {
-		let haystack =
-			format!("{category} {title} {keywords} {hint}");
+		let haystack = format!(
+			"{category_en} {category_zh} {title_en} {title_zh} {keywords} {hint}"
+		);
 		Self {
-			title,
-			category,
+			title_en,
+			title_zh,
+			category_en,
+			category_zh,
 			hint,
 			haystack,
 			action,
 		}
 	}
+
+	fn title(&self) -> &'static str {
+		match current_language() {
+			UiLanguage::En => self.title_en,
+			UiLanguage::Zh => self.title_zh,
+		}
+	}
+
+	fn category(&self) -> &'static str {
+		match current_language() {
+			UiLanguage::En => self.category_en,
+			UiLanguage::Zh => self.category_zh,
+		}
+	}
+
+	fn disabled_reason(
+		&self,
+		ctx: Option<PaletteContext>,
+	) -> Option<&'static str> {
+		let ctx = ctx?;
+		match self.action {
+			PaletteAction::Commit if ctx.staged_count == 0 => {
+				Some(tr("stage a file first", "请先暂存文件"))
+			}
+			PaletteAction::UnstageAll if ctx.staged_count == 0 => {
+				Some(tr("no staged changes", "无已暂存更改"))
+			}
+			PaletteAction::StageAll if ctx.unstaged_count == 0 => {
+				Some(tr("no unstaged changes", "无未暂存更改"))
+			}
+			PaletteAction::NewStash
+				if ctx.staged_count + ctx.unstaged_count == 0 =>
+			{
+				Some(tr("working tree clean", "工作区干净"))
+			}
+			PaletteAction::Pull | PaletteAction::Push
+				if !ctx.has_branch =>
+			{
+				Some(tr("detached HEAD", "当前游离 HEAD"))
+			}
+			_ => None,
+		}
+	}
 }
 
-/// Global fuzzy-searchable Command Palette (`Ctrl+P`).
+/// Global context-aware fuzzy-searchable Command Palette (`Ctrl+P`).
 pub struct CommandPalettePopup {
 	visible: bool,
 	input: TextInputComponent,
 	items: Vec<PaletteItem>,
 	filtered: Vec<usize>,
+	context: Option<PaletteContext>,
 	selection: usize,
 	list_height: Cell<usize>,
 	last_area: Cell<Rect>,
@@ -106,7 +169,10 @@ impl CommandPalettePopup {
 		let mut input = TextInputComponent::new(
 			env,
 			"",
-			"type a command..",
+			tr(
+				"Type a command (EN / 中文)…",
+				"输入命令关键词（支持中英文）…",
+			),
 			false,
 		)
 		.with_input_type(InputType::Singleline);
@@ -120,6 +186,7 @@ impl CommandPalettePopup {
 			input,
 			items,
 			filtered,
+			context: None,
 			selection: 0,
 			list_height: Cell::new(15),
 			last_area: Cell::new(Rect::default()),
@@ -135,221 +202,293 @@ impl CommandPalettePopup {
 	fn build_items(kc: &SharedKeyConfig) -> Vec<PaletteItem> {
 		vec![
 			PaletteItem::new(
-				"Switch to Status tab",
-				"Tab",
-				"状态 变更 status changes",
-				format!("[{}]", kc.get_hint(kc.keys.tab_status)),
-				PaletteAction::TabStatus,
-			),
-			PaletteItem::new(
-				"Switch to Log tab",
-				"Tab",
-				"日志 提交记录 log history",
-				format!("[{}]", kc.get_hint(kc.keys.tab_log)),
-				PaletteAction::TabLog,
-			),
-			PaletteItem::new(
-				"Switch to Files tab",
-				"Tab",
-				"文件 浏览 files tree",
-				format!("[{}]", kc.get_hint(kc.keys.tab_files)),
-				PaletteAction::TabFiles,
-			),
-			PaletteItem::new(
-				"Switch to Stashing tab",
-				"Tab",
-				"储藏 暂存 stashing save",
-				format!("[{}]", kc.get_hint(kc.keys.tab_stashing)),
-				PaletteAction::TabStashing,
-			),
-			PaletteItem::new(
-				"Switch to Stashes tab",
-				"Tab",
-				"储藏列表 stashes list",
-				format!("[{}]", kc.get_hint(kc.keys.tab_stashes)),
-				PaletteAction::TabStashes,
-			),
-			PaletteItem::new(
 				"Commit staged changes",
+				"提交已暂存更改",
 				"Git",
-				"提交 commit ai",
+				"提交",
+				"commit ai message",
 				format!("[{}]", kc.get_hint(kc.keys.open_commit)),
 				PaletteAction::Commit,
 			),
 			PaletteItem::new(
-				"Stage all working tree changes",
-				"Status",
-				"暂存 全部 stage add all",
-				format!(
-					"[{}]",
-					kc.get_hint(kc.keys.status_stage_all)
-				),
-				PaletteAction::StageAll,
-			),
-			PaletteItem::new(
-				"Unstage all staged changes",
-				"Status",
-				"取消暂存 unstage reset",
-				format!(
-					"[{}]",
-					kc.get_hint(kc.keys.status_stage_all)
-				),
-				PaletteAction::UnstageAll,
+				"Save new stash",
+				"新建储藏",
+				"Git",
+				"储藏",
+				"stash save untracked index",
+				format!("[{}]", kc.get_hint(kc.keys.stashing_save)),
+				PaletteAction::NewStash,
 			),
 			PaletteItem::new(
 				"Branches (switch / create / view history)",
+				"分支管理（切换 / 新建 / 查历史）",
 				"Git",
-				"分支 切换 branch checkout",
+				"分支",
+				"branch checkout switch",
 				format!("[{}]", kc.get_hint(kc.keys.select_branch)),
 				PaletteAction::Branches,
 			),
 			PaletteItem::new(
-				"Create new branch",
-				"Git",
-				"新建分支 创建分支 create branch",
-				format!("[{}]", kc.get_hint(kc.keys.create_branch)),
-				PaletteAction::CreateBranch,
+				"Stage all working tree changes",
+				"暂存全部工作区变更",
+				"Changes",
+				"变更",
+				"stage add all",
+				format!("[{}]", kc.get_hint(kc.keys.status_stage_all)),
+				PaletteAction::StageAll,
 			),
 			PaletteItem::new(
-				"Tags list",
-				"Git",
-				"标签 tag release",
-				format!("[{}]", kc.get_hint(kc.keys.tags)),
-				PaletteAction::Tags,
-			),
-			PaletteItem::new(
-				"Remotes",
-				"Git",
-				"远程仓库 remote origin",
-				format!("[{}]", kc.get_hint(kc.keys.view_remotes)),
-				PaletteAction::Remotes,
-			),
-			PaletteItem::new(
-				"Submodules",
-				"Git",
-				"子模块 submodule",
-				format!("[{}]", kc.get_hint(kc.keys.view_submodules)),
-				PaletteAction::Submodules,
-			),
-			PaletteItem::new(
-				"Git LFS menu",
-				"Git",
-				"大文件 lfs",
-				format!("[{}]", kc.get_hint(kc.keys.open_lfs)),
-				PaletteAction::Lfs,
-			),
-			PaletteItem::new(
-				"Fetch remotes",
-				"Remote",
-				"抓取 同步 fetch remote",
-				format!("[{}]", kc.get_hint(kc.keys.fetch)),
-				PaletteAction::Fetch,
+				"Unstage all staged changes",
+				"取消暂存全部更改",
+				"Changes",
+				"变更",
+				"unstage reset index",
+				format!("[{}]", kc.get_hint(kc.keys.status_stage_all)),
+				PaletteAction::UnstageAll,
 			),
 			PaletteItem::new(
 				"Pull current branch",
+				"拉取当前分支",
 				"Remote",
-				"拉取 更新 pull merge",
+				"远端",
+				"pull merge sync",
 				format!("[{}]", kc.get_hint(kc.keys.pull)),
 				PaletteAction::Pull,
 			),
 			PaletteItem::new(
 				"Push current branch",
+				"推送当前分支",
 				"Remote",
-				"推送 上传 push",
+				"远端",
+				"push upload remote",
 				format!("[{}]", kc.get_hint(kc.keys.push)),
 				PaletteAction::Push,
 			),
 			PaletteItem::new(
+				"Fetch remotes",
+				"抓取远端更新",
+				"Remote",
+				"远端",
+				"fetch remote sync",
+				format!("[{}]", kc.get_hint(kc.keys.fetch)),
+				PaletteAction::Fetch,
+			),
+			PaletteItem::new(
+				"Switch to Changes workspace",
+				"切换到「变更」工作区",
+				"Tab",
+				"导航",
+				"status changes worktree",
+				format!("[{}]", kc.get_hint(kc.keys.tab_status)),
+				PaletteAction::TabStatus,
+			),
+			PaletteItem::new(
+				"Switch to History workspace",
+				"切换到「历史」工作区",
+				"Tab",
+				"导航",
+				"log history commits",
+				format!("[{}]", kc.get_hint(kc.keys.tab_log)),
+				PaletteAction::TabLog,
+			),
+			PaletteItem::new(
+				"Switch to Files workspace",
+				"切换到「文件」工作区",
+				"Tab",
+				"导航",
+				"files tree browser",
+				format!("[{}]", kc.get_hint(kc.keys.tab_files)),
+				PaletteAction::TabFiles,
+			),
+			PaletteItem::new(
+				"Switch to Stashes workspace",
+				"切换到「储藏」工作区",
+				"Tab",
+				"导航",
+				"stashes list stashing",
+				format!("[{}]", kc.get_hint(kc.keys.tab_stashing)),
+				PaletteAction::TabStashes,
+			),
+			PaletteItem::new(
+				"Toggle UI language (EN / 中文)",
+				"切换界面语言（English / 简体中文）",
+				"Options",
+				"设置",
+				"language locale i18n chinese english 双语 中文 英文",
+				format!("[{}]", kc.get_hint(kc.keys.open_options)),
+				PaletteAction::ToggleLanguage,
+			),
+			PaletteItem::new(
+				"Create new branch",
+				"新建分支",
+				"Git",
+				"分支",
+				"create branch new",
+				format!("[{}]", kc.get_hint(kc.keys.create_branch)),
+				PaletteAction::CreateBranch,
+			),
+			PaletteItem::new(
+				"Tags list",
+				"标签列表",
+				"Git",
+				"标签",
+				"tag release",
+				format!("[{}]", kc.get_hint(kc.keys.tags)),
+				PaletteAction::Tags,
+			),
+			PaletteItem::new(
+				"Remotes",
+				"远程仓库管理",
+				"Git",
+				"远端",
+				"remote origin upstream",
+				format!("[{}]", kc.get_hint(kc.keys.view_remotes)),
+				PaletteAction::Remotes,
+			),
+			PaletteItem::new(
+				"Submodules",
+				"子模块列表",
+				"Git",
+				"子模块",
+				"submodule",
+				format!("[{}]", kc.get_hint(kc.keys.view_submodules)),
+				PaletteAction::Submodules,
+			),
+			PaletteItem::new(
+				"Git LFS menu",
+				"Git LFS 大文件菜单",
+				"Git",
+				"大文件",
+				"lfs pointer download",
+				format!("[{}]", kc.get_hint(kc.keys.open_lfs)),
+				PaletteAction::Lfs,
+			),
+			PaletteItem::new(
 				"Search commit log",
-				"Log",
-				"搜索提交 查找日志 search log",
+				"搜索提交历史",
+				"History",
+				"历史",
+				"search log commit filter",
 				format!("[{}]", kc.get_hint(kc.keys.log_find)),
 				PaletteAction::SearchLog,
 			),
 			PaletteItem::new(
 				"Copy selected commit hash",
-				"Log",
-				"复制哈希 copy hash sha commit",
+				"复制选中提交 Hash",
+				"History",
+				"历史",
+				"copy hash sha commit",
 				format!("[{}]", kc.get_hint(kc.keys.copy)),
 				PaletteAction::CopyCommitHash,
 			),
 			PaletteItem::new(
 				"Open external diff tool",
+				"使用外部工具对比差异",
 				"Diff",
-				"外部对比 差异 external diff beyond vscode nvim",
+				"差异",
+				"external diff beyond vscode nvim",
 				format!("[{}]", kc.get_hint(kc.keys.external_diff)),
 				PaletteAction::ExternalDiff,
 			),
 			PaletteItem::new(
 				"Search within current diff / file",
+				"在当前差异或文件内搜索",
 				"Search",
-				"内容搜索 页内查找 search grep content",
+				"搜索",
+				"search grep content",
 				"[/]".to_owned(),
 				PaletteAction::ContentSearch,
 			),
 			PaletteItem::new(
 				"Find file in repository",
+				"模糊查找仓库文件",
 				"Search",
-				"查找文件 模糊搜索 find file fuzzy",
+				"搜索",
+				"find file fuzzy",
 				format!("[{}]", kc.get_hint(kc.keys.file_find)),
 				PaletteAction::FindFile,
 			),
 			PaletteItem::new(
 				"Toggle diff zoom (split / fullscreen)",
+				"切换 Diff 全屏缩放",
 				"View",
+				"视图",
 				"缩放 全屏 分栏 zoom fullscreen diff",
 				"[z]".to_owned(),
 				PaletteAction::ToggleDiffZoom,
 			),
 			PaletteItem::new(
 				"Toggle diff mode (delta side-by-side / unified)",
+				"切换差异模式（并排 / 单栏）",
 				"View",
+				"视图",
 				"差异模式 双栏 单栏 diff mode delta unified",
-				format!(
-					"[{}]",
-					kc.get_hint(kc.keys.diff_mode_toggle)
-				),
+				format!("[{}]", kc.get_hint(kc.keys.diff_mode_toggle)),
 				PaletteAction::ToggleDiffMode,
 			),
 			PaletteItem::new(
 				"Widen left pane (+5%)",
+				"加宽左侧分栏 (+5%)",
 				"Layout",
-				"加宽 分栏 布局 widen split",
+				"布局",
+				"widen split layout",
 				"[>]".to_owned(),
 				PaletteAction::SplitWider,
 			),
 			PaletteItem::new(
 				"Narrow left pane (-5%)",
+				"缩窄左侧分栏 (-5%)",
 				"Layout",
-				"缩窄 分栏 布局 narrow split",
+				"布局",
+				"narrow split layout",
 				"[<]".to_owned(),
 				PaletteAction::SplitNarrower,
 			),
 			PaletteItem::new(
 				"Toggle mouse support",
+				"切换鼠标支持",
 				"Options",
-				"鼠标 开关 mouse toggle",
+				"设置",
+				"mouse toggle click scroll",
 				format!("[{}]", kc.get_hint(kc.keys.open_options)),
 				PaletteAction::ToggleMouse,
 			),
 			PaletteItem::new(
 				"Global Options",
+				"全局设置",
 				"Options",
-				"设置 选项 配置 options settings",
+				"设置",
+				"options settings preferences",
 				format!("[{}]", kc.get_hint(kc.keys.open_options)),
 				PaletteAction::Options,
 			),
 			PaletteItem::new(
 				"Help & Keybindings",
+				"帮助与全部快捷键",
 				"Help",
-				"帮助 快捷键 help keys",
+				"帮助",
+				"help keys shortcuts",
 				format!("[{}]", kc.get_hint(kc.keys.open_help)),
 				PaletteAction::Help,
 			),
 		]
 	}
 
+	pub fn open_with_context(
+		&mut self,
+		ctx: PaletteContext,
+	) -> Result<()> {
+		self.context = Some(ctx);
+		self.open_inner()
+	}
+
+	#[cfg(test)]
 	pub fn open(&mut self) -> Result<()> {
+		self.context = None;
+		self.open_inner()
+	}
+
+	fn open_inner(&mut self) -> Result<()> {
 		self.show()?;
 		self.input.show()?;
 		self.input.set_text(String::new());
@@ -361,25 +500,49 @@ impl CommandPalettePopup {
 	fn refilter(&mut self) {
 		let query = self.input.get_text().trim();
 		if query.is_empty() {
-			self.filtered = (0..self.items.len()).collect();
+			let mut indices: Vec<usize> =
+				(0..self.items.len()).collect();
+			// Float enabled, non-redundant actions ahead of disabled ones.
+			indices.sort_by_key(|&idx| {
+				let item = &self.items[idx];
+				let disabled =
+					item.disabled_reason(self.context).is_some();
+				let is_current_tab = self.context.is_some_and(|ctx| {
+					matches!(
+						(item.action, ctx.active_tab),
+						(PaletteAction::TabStatus, 0)
+							| (PaletteAction::TabLog, 1)
+							| (PaletteAction::TabFiles, 2)
+							| (PaletteAction::TabStashes, 3)
+					)
+				});
+				(usize::from(disabled), usize::from(is_current_tab))
+			});
+			self.filtered = indices;
 			self.selection = 0;
 			return;
 		}
-		let mut scored: Vec<(i64, usize)> = self
+		let mut scored: Vec<(bool, i64, usize)> = self
 			.items
 			.iter()
 			.enumerate()
 			.filter_map(|(idx, item)| {
 				self.matcher
 					.fuzzy_match(&item.haystack, query)
-					.map(|score| (score, idx))
+					.map(|score| {
+						let disabled =
+							item.disabled_reason(self.context).is_some();
+						(disabled, score, idx)
+					})
 			})
 			.collect();
 		scored.sort_unstable_by(|a, b| {
-			b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+			a.0.cmp(&b.0)
+				.then_with(|| b.1.cmp(&a.1))
+				.then_with(|| a.2.cmp(&b.2))
 		});
 		self.filtered =
-			scored.into_iter().map(|(_, idx)| idx).collect();
+			scored.into_iter().map(|(_, _, idx)| idx).collect();
 		self.selection = 0;
 	}
 
@@ -405,7 +568,15 @@ impl CommandPalettePopup {
 			self.hide();
 			return;
 		};
-		let action = self.items[item_idx].action;
+		let item = &self.items[item_idx];
+		if let Some(reason) = item.disabled_reason(self.context) {
+			self.queue.push(InternalEvent::ShowWarningToast(format!(
+				"{}: {reason}",
+				tr("Unavailable", "当前不可用")
+			)));
+			return;
+		}
+		let action = item.action;
 		self.hide();
 		match action {
 			PaletteAction::TabStatus => {
@@ -419,11 +590,6 @@ impl CommandPalettePopup {
 			PaletteAction::TabFiles => {
 				self.queue
 					.push(InternalEvent::TabSwitch(AppTabs::Files));
-			}
-			PaletteAction::TabStashing => {
-				self.queue.push(InternalEvent::TabSwitch(
-					AppTabs::Stashing,
-				));
 			}
 			PaletteAction::TabStashes => {
 				self.queue.push(InternalEvent::TabSwitch(
@@ -448,7 +614,7 @@ impl DrawableComponent for CommandPalettePopup {
 			72,
 			72,
 			ui::Size::new(48, 12),
-			ui::Size::new(82, 26),
+			ui::Size::new(84, 26),
 			area,
 		);
 		self.last_area.set(popup_area);
@@ -460,7 +626,7 @@ impl DrawableComponent for CommandPalettePopup {
 				.border_type(BorderType::Rounded)
 				.border_style(self.theme.block(true))
 				.title(Span::styled(
-					" Command Palette ",
+					tr(" Command Palette ", " 命令面板 "),
 					self.theme.title(true),
 				)),
 			popup_area,
@@ -491,7 +657,10 @@ impl DrawableComponent for CommandPalettePopup {
 		let query = self.input.get_text().trim();
 		let rows: Vec<Line<'_>> = if self.filtered.is_empty() {
 			vec![Line::from(Span::styled(
-				"  No matching commands.",
+				tr(
+					"  No matching commands · press [Esc] to close",
+					"  无匹配命令 · 按 [Esc] 关闭",
+				),
 				self.theme.text(false, false),
 			))]
 		} else {
@@ -503,14 +672,24 @@ impl DrawableComponent for CommandPalettePopup {
 				.map(|(visible_idx, &item_idx)| {
 					let item = &self.items[item_idx];
 					let selected = visible_idx == self.selection;
-					let row_style = self.theme.text(true, selected);
-					let match_style = self.theme.search_match(selected);
-					let prefix = if selected { "> " } else { "  " };
-					let cat = format!("[{}] ", item.category);
+					let disabled =
+						item.disabled_reason(self.context);
+					let enabled = disabled.is_none();
+					let row_style =
+						self.theme.text(enabled, selected);
+					let match_style =
+						self.theme.search_match(selected);
+					let prefix = if selected { "▌ " } else { "  " };
+					let cat = format!("[{}] ", item.category());
+					let title = item.title();
+					let reason_suffix = disabled
+						.map(|r| format!(" ({r})"))
+						.unwrap_or_default();
 					let hint_w = item.hint.width();
-					let left_text =
-						format!("{prefix}{cat}{}", item.title);
-					let left_w = left_text.width();
+					let left_w = prefix.width()
+						+ cat.width()
+						+ title.width()
+						+ reason_suffix.width();
 					let pad = inner_width
 						.saturating_sub(left_w)
 						.saturating_sub(hint_w);
@@ -518,11 +697,11 @@ impl DrawableComponent for CommandPalettePopup {
 						Vec::new()
 					} else {
 						self.matcher
-							.fuzzy_indices(item.title, query)
+							.fuzzy_indices(title, query)
 							.map(|(_, idx)| idx)
 							.unwrap_or_default()
 					};
-					let mut spans = Vec::with_capacity(8);
+					let mut spans = Vec::with_capacity(9);
 					spans.push(Span::styled(prefix, row_style));
 					spans.push(Span::styled(
 						cat,
@@ -534,16 +713,29 @@ impl DrawableComponent for CommandPalettePopup {
 					));
 					super::content_search::push_highlighted_graphemes(
 						&mut spans,
-						item.title,
+						title,
 						0,
 						&title_indices,
 						row_style,
 						match_style,
 					);
-					spans.push(Span::styled(" ".repeat(pad), row_style));
+					if !reason_suffix.is_empty() {
+						spans.push(Span::styled(
+							reason_suffix,
+							if selected {
+								row_style
+							} else {
+								self.theme.warning()
+							},
+						));
+					}
+					spans.push(Span::styled(
+						" ".repeat(pad),
+						row_style,
+					));
 					spans.push(Span::styled(
 						item.hint.as_str(),
-						if selected {
+						if selected || !enabled {
 							row_style
 						} else {
 							self.theme.commandbar_key()
@@ -554,11 +746,19 @@ impl DrawableComponent for CommandPalettePopup {
 				.collect()
 		};
 
+		let list_title = match current_language() {
+			UiLanguage::En => {
+				format!(" {} commands ", self.filtered.len())
+			}
+			UiLanguage::Zh => {
+				format!(" 共 {} 条命令 ", self.filtered.len())
+			}
+		};
 		let list_block = Block::default()
 			.borders(Borders::TOP)
 			.border_style(self.theme.block(false))
 			.title(Span::styled(
-				format!(" {} commands ", self.filtered.len()),
+				list_title,
 				self.theme.text(false, false),
 			));
 		ui::render_block_text(
@@ -636,8 +836,8 @@ impl Component for CommandPalettePopup {
 						let scroll_skip = self
 							.selection
 							.saturating_sub(list_height.saturating_sub(1));
-						let target =
-							scroll_skip + usize::from(mouse.row - rows_area.y);
+						let target = scroll_skip
+							+ usize::from(mouse.row - rows_area.y);
 						if target < self.filtered.len() {
 							if self.selection == target {
 								self.execute_selected();
@@ -758,6 +958,28 @@ mod tests {
 			Some(InternalEvent::PaletteAction(
 				PaletteAction::ToggleDiffZoom
 			))
+		));
+	}
+
+	#[test]
+	fn palette_blocks_contextually_disabled_commit_with_warning() {
+		let env = Environment::test_env();
+		let mut palette = CommandPalettePopup::new(&env);
+		palette
+			.open_with_context(PaletteContext {
+				staged_count: 0,
+				unstaged_count: 2,
+				has_branch: true,
+				active_tab: 0,
+			})
+			.unwrap();
+		palette.input.set_text("commit staged".to_owned());
+		palette.refilter();
+		palette.execute_selected();
+		assert!(palette.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowWarningToast(_))
 		));
 	}
 }

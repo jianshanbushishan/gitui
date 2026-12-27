@@ -101,6 +101,10 @@ impl CommitList {
 		self.empty_hint = hint.into();
 	}
 
+	pub fn len(&self) -> usize {
+		self.commits.len()
+	}
+
 	///
 	pub const fn tags(&self) -> Option<&Tags> {
 		self.tags.as_ref()

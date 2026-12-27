@@ -8,7 +8,10 @@ use asyncgit::sync::{
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
 	path::PathBuf,
-	sync::{Arc, Mutex},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc, Mutex,
+	},
 	thread,
 };
 
@@ -55,6 +58,7 @@ pub enum OperationOutcome {
 		title: &'static str,
 		message: &'static str,
 	},
+	Cancelled,
 }
 
 pub fn literal_selection(path: String) -> String {
@@ -222,6 +226,7 @@ pub struct PendingOperation {
 	pub refresh_branch_compare: bool,
 	result: Receiver<Result<OperationOutcome>>,
 	lfs_progress: Option<Arc<Mutex<LfsProgress>>>,
+	cancelled: Arc<AtomicBool>,
 }
 
 struct LfsProgress {
@@ -248,11 +253,16 @@ impl PendingOperation {
 				},
 			);
 		let worker_progress = lfs_progress.clone();
+		let cancelled = Arc::new(AtomicBool::new(false));
+		let worker_cancelled = Arc::clone(&cancelled);
 		let (send, result) = bounded(1);
 		thread::Builder::new()
 			.name("gitui-repo-operation".into())
 			.spawn(move || {
 				let update_progress = |value| {
+					if worker_cancelled.load(Ordering::Relaxed) {
+						return;
+					}
 					let Some(progress) = &worker_progress else {
 						return;
 					};
@@ -274,14 +284,23 @@ impl PendingOperation {
 						);
 					}
 				};
-				let result = std::panic::catch_unwind(|| {
-					operation.run(&repo, update_progress)
-				})
-				.unwrap_or_else(|_| {
-					Err(anyhow::anyhow!(
-						"Repository operation stopped unexpectedly"
-					))
-				});
+				let result = if worker_cancelled.load(Ordering::Relaxed) {
+					Ok(OperationOutcome::Cancelled)
+				} else {
+					let outcome = std::panic::catch_unwind(|| {
+						operation.run(&repo, update_progress)
+					})
+					.unwrap_or_else(|_| {
+						Err(anyhow::anyhow!(
+							"Repository operation stopped unexpectedly"
+						))
+					});
+					if worker_cancelled.load(Ordering::Relaxed) {
+						Ok(OperationOutcome::Cancelled)
+					} else {
+						outcome
+					}
+				};
 				let _ = send.send(result);
 				let _ = notification
 					.send(AsyncAppNotification::RepoOperation);
@@ -291,7 +310,18 @@ impl PendingOperation {
 			refresh_branch_compare,
 			result,
 			lfs_progress,
+			cancelled,
 		})
+	}
+
+	/// Signal cooperative cancellation so UI unblocks immediately and any
+	/// late completion outcome is silently suppressed.
+	pub fn cancel(&self) {
+		self.cancelled.store(true, Ordering::Relaxed);
+	}
+
+	pub fn is_cancelled(&self) -> bool {
+		self.cancelled.load(Ordering::Relaxed)
 	}
 
 	pub const fn status_label(&self) -> Option<&'static str> {
@@ -318,6 +348,33 @@ impl PendingOperation {
 	}
 
 	pub fn result(self) -> Result<OperationOutcome> {
+		if self.is_cancelled() {
+			return Ok(OperationOutcome::Cancelled);
+		}
 		self.result.try_recv()?
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn cancel_marks_pending_operation_cancelled() {
+		let (_tx, rx) = bounded(1);
+		let op = PendingOperation {
+			label: "Downloading LFS objects",
+			refresh_branch_compare: false,
+			result: rx,
+			lfs_progress: None,
+			cancelled: Arc::new(AtomicBool::new(false)),
+		};
+		assert!(!op.is_cancelled());
+		op.cancel();
+		assert!(op.is_cancelled());
+		assert!(matches!(
+			op.result().unwrap(),
+			OperationOutcome::Cancelled
+		));
 	}
 }

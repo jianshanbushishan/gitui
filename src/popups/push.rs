@@ -58,6 +58,7 @@ pub struct PushPopup {
 	git_push: AsyncPush,
 	progress: Option<RemoteProgress>,
 	pending: bool,
+	cancelled: bool,
 	branch: String,
 	push_type: PushType,
 	queue: Queue,
@@ -75,6 +76,7 @@ impl PushPopup {
 			queue: env.queue.clone(),
 			modifier: PushComponentModifier::None,
 			pending: false,
+			cancelled: false,
 			visible: false,
 			branch: String::new(),
 			push_type: PushType::Branch,
@@ -149,6 +151,7 @@ impl PushPopup {
 		};
 
 		self.pending = true;
+		self.cancelled = false;
 		self.progress = None;
 		self.start_time = Some(Instant::now());
 		self.git_push.request(PushRequest {
@@ -168,6 +171,10 @@ impl PushPopup {
 		ev: AsyncGitNotification,
 	) -> Result<()> {
 		if self.is_visible() && ev == AsyncGitNotification::Push {
+			if self.cancelled {
+				self.pending = false;
+				return Ok(());
+			}
 			self.update()?;
 		}
 
@@ -364,15 +371,17 @@ impl DrawableComponent for PushPopup {
 				f.area(),
 			);
 
+			let title = format!(
+				" {} · [Esc] {} ",
+				if self.modifier.force() {
+					strings::FORCE_PUSH_POPUP_MSG
+				} else {
+					strings::PUSH_POPUP_MSG
+				},
+				crate::i18n::tr("Cancel", "取消"),
+			);
 			let block = Block::default()
-				.title(Span::styled(
-					if self.modifier.force() {
-						strings::FORCE_PUSH_POPUP_MSG
-					} else {
-						strings::PUSH_POPUP_MSG
-					},
-					self.theme.title(true),
-				))
+				.title(Span::styled(title, self.theme.title(true)))
 				.borders(Borders::ALL)
 				.border_type(BorderType::Rounded)
 				.border_style(self.theme.block(true));
@@ -428,7 +437,7 @@ impl Component for PushPopup {
 			}
 			out.push(CommandInfo::new(
 				strings::commands::close_msg(&self.key_config),
-				!self.pending,
+				true,
 				self.visible,
 			));
 		}
@@ -454,8 +463,19 @@ impl Component for PushPopup {
 				} else if key_match(
 					e,
 					self.key_config.keys.exit_popup,
-				) && !self.pending
-				{
+				) {
+					if self.pending {
+						self.cancelled = true;
+						self.pending = false;
+						self.start_time = None;
+						self.queue.push(InternalEvent::ShowWarningToast(
+							crate::i18n::tr(
+								"Push cancelled",
+								"已取消推送",
+							)
+							.to_owned(),
+						));
+					}
 					self.hide();
 				}
 			}
@@ -504,6 +524,29 @@ mod tests {
 
 		assert!(!popup.is_visible());
 		assert!(!popup.any_work_pending());
+	}
+
+	#[test]
+	fn escape_while_push_pending_cancels_and_notifies() {
+		let env = Environment::test_env();
+		let mut popup = PushPopup::new(&env);
+		popup.show().unwrap();
+		popup.pending = true;
+
+		popup
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Esc,
+				KeyModifiers::empty(),
+			)))
+			.unwrap();
+
+		assert!(!popup.is_visible());
+		assert!(!popup.any_work_pending());
+		assert!(popup.cancelled);
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowWarningToast(_))
+		));
 	}
 
 	#[test]

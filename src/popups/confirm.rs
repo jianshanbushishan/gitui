@@ -4,6 +4,7 @@ use crate::{
 		visibility_blocking, CommandBlocking, CommandInfo, Component,
 		DrawableComponent, EventState,
 	},
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	queue::{Action, InternalEvent, Queue},
 	strings, ui,
@@ -59,39 +60,93 @@ impl ConfirmPopup {
 		)
 	}
 
-	fn footer_hint(&self) -> String {
-		format!(
-			"[{} / y] Confirm   [{} / n] Cancel",
-			self.key_config.get_hint(self.key_config.keys.enter),
-			self.key_config.get_hint(self.key_config.keys.exit_popup),
-		)
+	fn impact_note(&self) -> Option<&'static str> {
+		let action = self.target.as_ref()?;
+		if !Self::is_destructive(action) {
+			return None;
+		}
+		Some(match action {
+			Action::ResetAll => tr(
+				"Impact: Untracked files are permanently deleted; staged files stay intact.",
+				"影响：未追踪文件将被永久删除且无法从 reflog 恢复；已暂存更改保留。",
+			),
+			Action::Reset(_)
+			| Action::ResetHunk(_, _)
+			| Action::ResetLines(_, _) => tr(
+				"Impact: Unstaged edits will be permanently discarded.",
+				"影响：未暂存的修改将被永久丢弃，无法撤销。",
+			),
+			Action::ForcePush(_, true) => tr(
+				"Impact: Overwrites remote branch history and may disrupt collaborators.",
+				"影响：将强行覆盖远端分支历史，可能影响团队协作者。",
+			),
+			Action::DeleteRemoteBranch(_)
+			| Action::DeleteRemoteTag(_, _) => tr(
+				"Impact: Permanently removes this reference from the remote server.",
+				"影响：将从远程仓库永久删除该引用。",
+			),
+			Action::UndoCommit => tr(
+				"Recovery: Moves HEAD back 1 commit; changes remain staged.",
+				"恢复说明：回退最近 1 个提交，代码改动仍保留在暂存区。",
+			),
+			_ => tr(
+				"Impact: This high-risk action may not be easily reversible.",
+				"影响：该高危操作可能无法直接撤销，请确认后再执行。",
+			),
+		})
+	}
+
+	fn footer_hint(&self, destructive: bool) -> String {
+		let exit =
+			self.key_config.get_hint(self.key_config.keys.exit_popup);
+		if destructive {
+			format!(
+				"[{exit} / n] {}   [⇧⏎ / ⇧Y] {}",
+				tr("Cancel (default)", "取消（默认）"),
+				tr("Confirm High-Risk", "确认高危操作"),
+			)
+		} else {
+			format!(
+				"[{} / y] {}   [{exit} / n] {}",
+				self.key_config.get_hint(self.key_config.keys.enter),
+				tr("Confirm", "确认"),
+				tr("Cancel", "取消"),
+			)
+		}
 	}
 }
 
 impl DrawableComponent for ConfirmPopup {
 	fn draw(&self, f: &mut Frame, _rect: Rect) -> Result<()> {
 		if self.visible {
-			let (title, msg) = self.get_text();
+			let (raw_title, msg) = self.get_text();
 			let destructive = self
 				.target
 				.as_ref()
 				.is_some_and(Self::is_destructive);
+			let title = if destructive {
+				format!(" ⚠ {raw_title} ")
+			} else {
+				format!(" {raw_title} ")
+			};
 
 			let viewport = f.area();
-			let footer = self.footer_hint();
+			let footer = self.footer_hint(destructive);
+			let impact = self.impact_note();
 			let max_popup_width =
-				viewport.width.saturating_sub(4).clamp(24, 68);
+				viewport.width.saturating_sub(4).clamp(24, 72);
 			let desired_width = msg
 				.lines()
 				.map(UnicodeWidthStr::width)
 				.max()
 				.unwrap_or(0)
+				.max(impact.map_or(0, UnicodeWidthStr::width))
 				.max(footer.width())
 				.max(title.width() + 2)
 				.saturating_add(4);
 			let width = u16::try_from(desired_width)
 				.unwrap_or(max_popup_width)
-				.clamp(32.min(max_popup_width), max_popup_width);
+				.clamp(34.min(max_popup_width), max_popup_width);
 			let inner_width = usize::from(width.saturating_sub(4));
 			let wrapped_msg = if inner_width > 0 {
 				bwrap::wrap_maybrk!(&msg, inner_width)
@@ -99,13 +154,11 @@ impl DrawableComponent for ConfirmPopup {
 				msg
 			};
 
-			let body_style = if destructive {
-				self.theme.text_danger()
-			} else {
-				self.theme.text(true, false)
-			};
+			// Keep confirmation body in high-contrast primary text (WCAG AA);
+			// reserve danger accent for border, title badge, and impact hint.
+			let body_style = self.theme.text(true, false);
 			let title_style = if destructive {
-				self.theme.text_danger()
+				self.theme.danger_header()
 			} else {
 				self.theme.title(true)
 			};
@@ -119,10 +172,28 @@ impl DrawableComponent for ConfirmPopup {
 				.lines()
 				.map(|l| Line::from(Span::styled(l.to_owned(), body_style)))
 				.collect();
+			if let Some(note) = impact {
+				lines.push(Line::default());
+				let wrapped_note = if inner_width > 0 {
+					bwrap::wrap_maybrk!(note, inner_width)
+				} else {
+					note.to_owned()
+				};
+				for l in wrapped_note.lines() {
+					lines.push(Line::from(Span::styled(
+						l.to_owned(),
+						self.theme.warning(),
+					)));
+				}
+			}
 			lines.push(Line::default());
 			lines.push(Line::from(Span::styled(
 				footer,
-				self.theme.text(false, false),
+				if destructive {
+					self.theme.commandbar_key()
+				} else {
+					self.theme.text(false, false)
+				},
 			)));
 
 			let height = u16::try_from(lines.len())
@@ -187,29 +258,46 @@ impl Component for ConfirmPopup {
 				return Ok(EventState::Consumed);
 			}
 			if let Event::Key(e) = ev {
-				let is_yes = e.modifiers.is_empty()
-					&& matches!(
-						e.code,
-						KeyCode::Char('y' | 'Y')
-					);
-				let is_no = e.modifiers.is_empty()
-					&& matches!(
-						e.code,
-						KeyCode::Char('n' | 'N')
-					);
-				let is_yes_shifted = e.modifiers == KeyModifiers::SHIFT
-					&& e.code == KeyCode::Char('Y');
-				let is_no_shifted = e.modifiers == KeyModifiers::SHIFT
-					&& e.code == KeyCode::Char('N');
+				let destructive = self
+					.target
+					.as_ref()
+					.is_some_and(Self::is_destructive);
+				let is_plain_yes = e.modifiers.is_empty()
+					&& e.code == KeyCode::Char('y');
+				let is_shift_yes = e.code == KeyCode::Char('Y')
+					&& (e.modifiers.contains(KeyModifiers::SHIFT)
+						|| e.modifiers.is_empty());
+				let is_shift_enter = e.code == KeyCode::Enter
+					&& e.modifiers.contains(KeyModifiers::SHIFT);
+				let is_no = (e.modifiers.is_empty()
+					&& matches!(e.code, KeyCode::Char('n' | 'N')))
+					|| (e.modifiers == KeyModifiers::SHIFT
+						&& e.code == KeyCode::Char('N'));
 
 				if key_match(e, self.key_config.keys.exit_popup)
 					|| is_no
-					|| is_no_shifted
 				{
 					self.hide();
+				} else if destructive {
+					if is_shift_enter || is_shift_yes {
+						self.confirm();
+					} else if key_match(e, self.key_config.keys.enter)
+						|| is_plain_yes
+					{
+						self.queue.push(
+							InternalEvent::ShowWarningToast(
+								tr(
+									"High-risk action: press [Shift+Enter] or [Shift+Y] to confirm",
+									"高危操作防呆：请按 [Shift+Enter] 或 [Shift+Y] 确认",
+								)
+								.to_owned(),
+							),
+						);
+					}
 				} else if key_match(e, self.key_config.keys.enter)
-					|| is_yes
-					|| is_yes_shifted
+					|| is_plain_yes
+					|| is_shift_yes
+					|| is_shift_enter
 				{
 					self.confirm();
 				}
@@ -446,7 +534,8 @@ mod tests {
 		assert!(!popup.is_visible());
 		assert!(env.queue.pop().is_none());
 
-		// Force push is destructive; 'y' confirms cleanly.
+		// Force push is Tier-2 destructive: plain 'y' and plain Enter must NOT
+		// confirm; Shift+Y or Shift+Enter confirms intentionally.
 		popup
 			.open(Action::ForcePush("refs/heads/main".into(), true))
 			.unwrap();
@@ -457,6 +546,18 @@ mod tests {
 			.event(&Event::Key(crossterm::event::KeyEvent::new(
 				KeyCode::Char('y'),
 				KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert!(popup.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowWarningToast(_))
+		));
+
+		popup
+			.event(&Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Char('Y'),
+				KeyModifiers::SHIFT,
 			)))
 			.unwrap();
 		assert!(!popup.is_visible());
@@ -524,9 +625,23 @@ mod tests {
 		assert!(!popup.is_visible());
 		assert!(env.queue.pop().is_none());
 
+		// Plain Enter on ResetAll (Tier-2) must stay open and warn instead of destroying.
 		popup.open(Action::ResetAll).unwrap();
 		popup
 			.event(&Event::Key((&env.key_config.keys.enter).into()))
+			.unwrap();
+		assert!(popup.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowWarningToast(_))
+		));
+
+		// Shift+Enter confirms intentionally.
+		popup
+			.event(&Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Enter,
+				KeyModifiers::SHIFT,
+			)))
 			.unwrap();
 		assert!(!popup.is_visible());
 		assert!(matches!(

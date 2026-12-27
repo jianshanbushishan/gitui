@@ -135,14 +135,19 @@ impl DrawableComponent for FetchPopup {
 				FetchProgressStage::Done => "done",
 			};
 			let title = if progress.remote.is_empty() {
-				strings::FETCH_POPUP_MSG.to_string()
+				format!(
+					" {} · [Esc] {} ",
+					strings::FETCH_POPUP_MSG,
+					crate::i18n::tr("Cancel", "取消"),
+				)
 			} else {
 				format!(
-					"{} {} ({}/{})",
+					" {} {} ({}/{}) · [Esc] {} ",
 					strings::FETCH_POPUP_MSG,
 					progress.remote,
 					progress.current,
 					progress.total,
+					crate::i18n::tr("Cancel", "取消"),
 				)
 			};
 
@@ -202,7 +207,7 @@ impl Component for FetchPopup {
 			}
 			out.push(CommandInfo::new(
 				strings::commands::close_msg(&self.key_config),
-				!self.pending,
+				true,
 				self.visible,
 			));
 		}
@@ -225,8 +230,18 @@ impl Component for FetchPopup {
 						self.hide();
 					}
 				} else if key_match(e, self.key_config.keys.exit_popup)
-					&& !self.pending
 				{
+					if self.pending {
+						self.async_fetch.cancel();
+						self.pending = false;
+						self.queue.push(InternalEvent::ShowWarningToast(
+							crate::i18n::tr(
+								"Fetch cancelled",
+								"已取消抓取",
+							)
+							.to_owned(),
+						));
+					}
 					self.hide();
 				}
 			}

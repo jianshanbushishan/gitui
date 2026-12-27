@@ -1,4 +1,6 @@
-use crate::{args::get_app_config_path, components::DiffMode};
+use crate::{
+	args::get_app_config_path, components::DiffMode, i18n::UiLanguage,
+};
 use anyhow::{bail, Result};
 use asyncgit::sync::{
 	diff::DiffOptions, repo_dir, RepoPathRef,
@@ -114,6 +116,7 @@ struct GlobalOptions {
 	pub external_diff_tools: Option<ExternalDiffTools>,
 	pub ai_commit_backend: Option<AiCommitBackend>,
 	pub ai_commit_command: Option<AiCommitCommand>,
+	pub ui_language: Option<UiLanguage>,
 	pub status_left_ratio: Option<u16>,
 	pub log_left_ratio: Option<u16>,
 	pub detail_left_ratio: Option<u16>,
@@ -132,6 +135,7 @@ struct GlobalPreferences {
 	status_show_untracked: Option<ShowUntrackedFilesConfig>,
 	diff_mode: DiffMode,
 	mouse_support: bool,
+	ui_language: Option<UiLanguage>,
 	status_left_ratio: Option<u16>,
 	log_left_ratio: Option<u16>,
 	detail_left_ratio: Option<u16>,
@@ -385,6 +389,26 @@ impl Options {
 		self.update_preferences(|preferences| {
 			preferences.mouse_support = next;
 		});
+		next
+	}
+
+	pub fn ui_language(&self) -> UiLanguage {
+		self.preferences
+			.ui_language
+			.or(self.global.ui_language)
+			.unwrap_or_default()
+	}
+
+	pub fn set_ui_language(&mut self, language: UiLanguage) {
+		self.update_preferences(|preferences| {
+			preferences.ui_language = Some(language);
+		});
+		crate::i18n::set_current_language(language);
+	}
+
+	pub fn toggle_ui_language(&mut self) -> UiLanguage {
+		let next = self.ui_language().toggled();
+		self.set_ui_language(next);
 		next
 	}
 

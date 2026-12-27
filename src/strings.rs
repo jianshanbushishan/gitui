@@ -1,6 +1,6 @@
 use asyncgit::sync::CommitId;
 
-use crate::keys::SharedKeyConfig;
+use crate::{i18n::tr, keys::SharedKeyConfig};
 
 pub mod order {
 	pub const RARE_ACTION: i8 = 30;
@@ -47,45 +47,46 @@ pub mod symbol {
 }
 
 pub fn title_branches() -> String {
-	"Branches".to_string()
+	tr("Branches", "分支管理").to_string()
 }
 pub fn title_tags() -> String {
-	"Tags".to_string()
+	tr("Tags", "标签管理").to_string()
 }
 pub fn title_status(_key_config: &SharedKeyConfig) -> String {
-	"Unstaged Changes".to_string()
+	tr("Unstaged Changes", "未暂存变更").to_string()
 }
 pub fn title_diff(_key_config: &SharedKeyConfig) -> String {
-	"Diff: ".to_string()
+	tr("Diff", "差异预览").to_string()
 }
 pub fn title_index(_key_config: &SharedKeyConfig) -> String {
-	"Staged Changes".to_string()
+	tr("Staged Changes", "已暂存变更").to_string()
 }
 pub fn tab_status(key_config: &SharedKeyConfig) -> String {
 	format!(
-		"Status [{}]",
+		"{} [{}]",
+		tr("Changes", "变更"),
 		key_config.get_hint(key_config.keys.tab_status)
 	)
 }
 pub fn tab_log(key_config: &SharedKeyConfig) -> String {
-	format!("Log [{}]", key_config.get_hint(key_config.keys.tab_log))
+	format!(
+		"{} [{}]",
+		tr("History", "历史"),
+		key_config.get_hint(key_config.keys.tab_log)
+	)
 }
 pub fn tab_files(key_config: &SharedKeyConfig) -> String {
 	format!(
-		"Files [{}]",
+		"{} [{}]",
+		tr("Files", "文件"),
 		key_config.get_hint(key_config.keys.tab_files)
-	)
-}
-pub fn tab_stashing(key_config: &SharedKeyConfig) -> String {
-	format!(
-		"Stashing [{}]",
-		key_config.get_hint(key_config.keys.tab_stashing)
 	)
 }
 pub fn tab_stashes(key_config: &SharedKeyConfig) -> String {
 	format!(
-		"Stashes [{}]",
-		key_config.get_hint(key_config.keys.tab_stashes)
+		"{} [{}]",
+		tr("Stashes", "储藏"),
+		key_config.get_hint(key_config.keys.tab_stashing)
 	)
 }
 pub fn tab_divider(_key_config: &SharedKeyConfig) -> String {
@@ -98,35 +99,43 @@ pub fn msg_opening_editor(_key_config: &SharedKeyConfig) -> String {
 	"opening editor...".to_string()
 }
 pub fn msg_title_error(_key_config: &SharedKeyConfig) -> String {
-	"Error".to_string()
+	tr("Error", "操作失败").to_string()
 }
 pub fn msg_title_info(_key_config: &SharedKeyConfig) -> String {
-	"Info".to_string()
+	tr("Info", "提示").to_string()
 }
 pub fn commit_title() -> String {
-	"Commit".to_string()
+	tr("Commit", "提交变更").to_string()
 }
 pub fn commit_reword_title() -> String {
-	"Reword Commit".to_string()
+	tr("Reword Commit", "修改提交说明").to_string()
 }
 
 pub fn commit_title_merge() -> String {
-	"Commit (Merge)".to_string()
+	tr("Commit (Merge)", "合并提交").to_string()
 }
 pub fn commit_title_revert() -> String {
-	"Commit (Revert)".to_string()
+	tr("Commit (Revert)", "回滚提交").to_string()
 }
 pub fn commit_title_amend() -> String {
-	"Commit (Amend)".to_string()
+	tr("Commit (Amend)", "修订上次提交").to_string()
 }
 pub fn commit_msg(_key_config: &SharedKeyConfig) -> String {
-	"type commit message..".to_string()
+	tr(
+		"Write a concise commit summary…",
+		"输入简洁的提交摘要…",
+	)
+	.to_string()
 }
 pub fn commit_first_line_warning(count: usize) -> String {
-	format!("[subject length: {count}]")
+	if crate::i18n::current_language() == crate::i18n::UiLanguage::Zh {
+		format!("[标题长度: {count}/50]")
+	} else {
+		format!("[subject length: {count}/50]")
+	}
 }
-pub const fn branch_name_invalid() -> &'static str {
-	"[invalid name]"
+pub fn branch_name_invalid() -> &'static str {
+	tr("[invalid name]", "[分支名无效]")
 }
 pub fn commit_editor_msg(_key_config: &SharedKeyConfig) -> String {
 	r"
@@ -135,19 +144,23 @@ pub fn commit_editor_msg(_key_config: &SharedKeyConfig) -> String {
 		.to_string()
 }
 pub fn stash_popup_title(_key_config: &SharedKeyConfig) -> String {
-	"Stash".to_string()
+	tr("New Stash", "新建储藏").to_string()
 }
 pub fn stash_popup_msg(_key_config: &SharedKeyConfig) -> String {
-	"type name (optional)".to_string()
+	tr(
+		"Optional stash note…",
+		"可选：输入储藏备注说明…",
+	)
+	.to_string()
 }
 pub fn confirm_title_reset() -> String {
-	"Reset".to_string()
+	tr("Discard Changes", "丢弃文件变更").to_string()
 }
 pub fn confirm_title_reset_all() -> String {
-	"Reset All".to_string()
+	tr("Reset All", "丢弃全部未暂存变更").to_string()
 }
 pub fn confirm_title_undo_commit() -> String {
-	"Undo commit".to_string()
+	tr("Undo Last Commit", "撤销上次提交").to_string()
 }
 pub fn confirm_title_stashdrop(
 	_key_config: &SharedKeyConfig,
@@ -205,18 +218,32 @@ pub fn confirm_msg_abortrebase() -> String {
 		.to_string()
 }
 pub fn confirm_msg_reset() -> String {
-	"confirm file reset?".to_string()
+	tr(
+		"Discard unstaged changes in this file?",
+		"确定丢弃该文件的未暂存修改？",
+	)
+	.to_string()
 }
 pub fn confirm_msg_reset_all() -> String {
-	"Discard all unstaged changes and untracked files? Staged changes stay.".to_string()
+	tr(
+		"Discard all unstaged changes and untracked files? Staged changes stay.",
+		"确定丢弃全部未暂存变更与未追踪文件？已暂存内容会保留。",
+	)
+	.to_string()
 }
 pub fn confirm_msg_reset_lines(lines: usize) -> String {
-	format!(
-		"are you sure you want to discard {lines} selected lines?"
-	)
+	if crate::i18n::current_language() == crate::i18n::UiLanguage::Zh {
+		format!("确定丢弃选中的 {lines} 行变更？")
+	} else {
+		format!("Discard {lines} selected lines?")
+	}
 }
 pub fn confirm_msg_undo_commit() -> String {
-	"confirm undo last commit?".to_string()
+	tr(
+		"Undo the latest commit? Its changes will remain staged.",
+		"撤销最近一次提交？改动内容会保留在暂存区。",
+	)
+	.to_string()
 }
 pub fn confirm_msg_stashdrop(
 	_key_config: &SharedKeyConfig,
@@ -249,7 +276,11 @@ pub fn confirm_msg_stashapply(
 pub fn confirm_msg_resethunk(
 	_key_config: &SharedKeyConfig,
 ) -> String {
-	"confirm reset hunk?".to_string()
+	tr(
+		"Discard unstaged changes in this hunk?",
+		"确定丢弃当前差异块的未暂存变更？",
+	)
+	.to_string()
 }
 pub fn confirm_title_delete_branch(
 	_key_config: &SharedKeyConfig,
@@ -352,21 +383,13 @@ pub fn tag_popup_annotation_msg() -> String {
 	"type tag annotation".to_string()
 }
 pub fn stashlist_title(_key_config: &SharedKeyConfig) -> String {
-	"Stashes".to_string()
+	tr("Stashes", "储藏列表").to_string()
 }
 pub fn help_title(_key_config: &SharedKeyConfig) -> String {
-	"Help: all commands".to_string()
-}
-pub fn stashing_files_title(_key_config: &SharedKeyConfig) -> String {
-	"Files to Stash".to_string()
-}
-pub fn stashing_options_title(
-	_key_config: &SharedKeyConfig,
-) -> String {
-	"Options".to_string()
+	tr("Help: all commands", "帮助：全部快捷键").to_string()
 }
 pub fn loading_text(_key_config: &SharedKeyConfig) -> String {
-	"Loading ...".to_string()
+	tr("Loading…", "正在加载…").to_string()
 }
 pub fn create_branch_popup_title(
 	_key_config: &SharedKeyConfig,
@@ -1508,33 +1531,6 @@ pub mod commands {
 				key_config.get_hint(key_config.keys.stashing_save),
 			),
 			"opens stash name input popup",
-			CMD_GROUP_STASHING,
-		)
-	}
-	pub fn stashing_toggle_indexed(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		CommandText::new(
-			format!(
-				"Toggle Staged [{}]",
-				key_config
-					.get_hint(key_config.keys.stashing_toggle_index),
-			),
-			"toggle including staged files into stash",
-			CMD_GROUP_STASHING,
-		)
-	}
-	pub fn stashing_toggle_untracked(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		CommandText::new(
-			format!(
-				"Toggle Untracked [{}]",
-				key_config.get_hint(
-					key_config.keys.stashing_toggle_untracked
-				),
-			),
-			"toggle including untracked files into stash",
 			CMD_GROUP_STASHING,
 		)
 	}

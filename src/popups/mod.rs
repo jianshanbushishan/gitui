@@ -38,7 +38,9 @@ mod update_remote_url;
 pub use blame_file::{BlameFileOpen, BlameFilePopup};
 pub use branchlist::BranchListPopup;
 pub use checkout_option::CheckoutOptionPopup;
-pub use command_palette::{CommandPalettePopup, PaletteAction};
+pub use command_palette::{
+	CommandPalettePopup, PaletteAction, PaletteContext,
+};
 pub use commit::CommitPopup;
 pub use compare_commits::CompareCommitsPopup;
 pub use confirm::ConfirmPopup;

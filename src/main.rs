@@ -69,6 +69,7 @@ mod cmdbar;
 mod components;
 mod external_diff;
 mod gitui;
+mod i18n;
 mod input;
 mod keys;
 mod notify_mutex;
