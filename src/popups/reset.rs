@@ -4,15 +4,17 @@ use crate::components::{
 };
 use crate::{
 	app::Environment,
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
-	queue::Queue,
-	strings, try_or_popup,
+	queue::{InternalEvent, Queue},
+	repo_operation::RepoOperation,
+	strings,
 	ui::{self, style::SharedTheme},
 };
 use anyhow::Result;
 use asyncgit::{
 	cached,
-	sync::{CommitId, RepoPath, ResetType},
+	sync::{CommitId, ResetType},
 };
 use crossterm::event::Event;
 use ratatui::{
@@ -22,26 +24,34 @@ use ratatui::{
 	Frame,
 };
 
-const fn type_to_string(
-	kind: ResetType,
-) -> (&'static str, &'static str) {
-	const RESET_TYPE_DESC_SOFT: &str =
-		"  🟢 Keep all changes. Stage differences";
-	const RESET_TYPE_DESC_MIXED: &str =
-		" 🟡 Keep all changes. Unstage differences";
-	const RESET_TYPE_DESC_HARD: &str =
-		"  🔴 Discard all local changes";
-
+fn type_to_string(kind: ResetType) -> (&'static str, &'static str) {
 	match kind {
-		ResetType::Soft => ("Soft", RESET_TYPE_DESC_SOFT),
-		ResetType::Mixed => ("Mixed", RESET_TYPE_DESC_MIXED),
-		ResetType::Hard => ("Hard", RESET_TYPE_DESC_HARD),
+		ResetType::Soft => (
+			"Soft",
+			tr(
+				"  🟢 Keep all changes. Stage differences",
+				"  🟢 保留全部修改，差异留在暂存区",
+			),
+		),
+		ResetType::Mixed => (
+			"Mixed",
+			tr(
+				" 🟡 Keep all changes. Unstage differences",
+				" 🟡 保留全部修改，取消暂存差异",
+			),
+		),
+		ResetType::Hard => (
+			"Hard",
+			tr(
+				"  🔴 Discard all local changes",
+				"  🔴 丢弃所有本地未提交变更",
+			),
+		),
 	}
 }
 
 pub struct ResetPopup {
 	queue: Queue,
-	repo: RepoPath,
 	commit: Option<CommitId>,
 	kind: ResetType,
 	git_branch_name: cached::BranchName,
@@ -55,7 +65,6 @@ impl ResetPopup {
 	pub fn new(env: &Environment) -> Self {
 		Self {
 			queue: env.queue.clone(),
-			repo: env.repo.borrow().clone(),
 			commit: None,
 			kind: ResetType::Soft,
 			git_branch_name: cached::BranchName::new(
@@ -72,7 +81,7 @@ impl ResetPopup {
 
 		txt.push(Line::from(vec![
 			Span::styled(
-				String::from("Branch: "),
+				tr("Branch: ", "分支："),
 				self.theme.text(true, false),
 			),
 			Span::styled(
@@ -83,7 +92,7 @@ impl ResetPopup {
 
 		txt.push(Line::from(vec![
 			Span::styled(
-				String::from("Reset to: "),
+				tr("Reset to: ", "重置到："),
 				self.theme.text(true, false),
 			),
 			Span::styled(
@@ -98,7 +107,7 @@ impl ResetPopup {
 
 		txt.push(Line::from(vec![
 			Span::styled(
-				String::from("How: "),
+				tr("How: ", "模式："),
 				self.theme.text(true, false),
 			),
 			Span::styled(kind_name, self.theme.text(true, true)),
@@ -126,12 +135,13 @@ impl ResetPopup {
 	}
 
 	fn reset(&mut self) {
-		if let Some(id) = self.commit {
-			try_or_popup!(
-				self,
-				"reset:",
-				asyncgit::sync::reset_repo(&self.repo, id, self.kind)
-			);
+		if let Some(id) = self.commit.take() {
+			self.queue.push(InternalEvent::RepoOperation(
+				RepoOperation::ResetRepo {
+					id,
+					kind: self.kind,
+				},
+			));
 		}
 
 		self.hide();

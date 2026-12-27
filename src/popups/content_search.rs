@@ -489,7 +489,7 @@ impl DrawableComponent for ContentSearchPopup {
 					.border_type(ratatui::widgets::BorderType::Rounded)
 					.border_style(self.theme.block(true))
 					.title(Span::styled(
-						strings::POPUP_TITLE_CONTENT_SEARCH,
+						strings::popup_title_content_search(),
 						self.theme.title(true),
 					)),
 				area,
@@ -568,41 +568,54 @@ impl Component for ContentSearchPopup {
 				return Ok(self.handle_mouse(*mouse));
 			}
 			if let Event::Key(key) = event {
+				let non_text = crate::keys::is_non_text_key(key);
 				if key_match(key, self.key_config.keys.exit_popup) {
 					self.hide();
 					return Ok(EventState::Consumed);
-				} else if key_match(
-					key,
-					self.key_config.keys.move_down,
-				) || key_match(
-					key,
-					self.key_config.keys.popup_down,
-				) || (key.code == KeyCode::Char('n')
-					&& key.modifiers == KeyModifiers::CONTROL)
+				} else if (non_text
+					&& (key_match(
+						key,
+						self.key_config.keys.move_down,
+					) || key_match(
+						key,
+						self.key_config.keys.popup_down,
+					)))
+					|| (key.code == KeyCode::Char('n')
+						&& key.modifiers == KeyModifiers::CONTROL)
 				{
 					self.move_selection(ScrollType::Down);
 					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.move_up)
-					|| key_match(key, self.key_config.keys.popup_up)
+				} else if (non_text
+					&& (key_match(key, self.key_config.keys.move_up)
+						|| key_match(
+							key,
+							self.key_config.keys.popup_up,
+						)))
 					|| (key.code == KeyCode::Char('p')
 						&& key.modifiers == KeyModifiers::CONTROL)
 				{
 					self.move_selection(ScrollType::Up);
 					return Ok(EventState::Consumed);
-				} else if key_match(
-					key,
-					self.key_config.keys.page_down,
-				) {
+				} else if non_text
+					&& key_match(
+						key,
+						self.key_config.keys.page_down,
+					) {
 					self.move_selection(ScrollType::PageDown);
 					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.page_up)
+				} else if non_text
+					&& key_match(key, self.key_config.keys.page_up)
 				{
 					self.move_selection(ScrollType::PageUp);
 					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.home) {
+				} else if non_text
+					&& key_match(key, self.key_config.keys.home)
+				{
 					self.move_selection(ScrollType::Home);
 					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.end) {
+				} else if non_text
+					&& key_match(key, self.key_config.keys.end)
+				{
 					self.move_selection(ScrollType::End);
 					return Ok(EventState::Consumed);
 				} else if key_match(key, self.key_config.keys.enter) {
@@ -646,6 +659,10 @@ impl Component for ContentSearchPopup {
 	fn hide(&mut self) {
 		self.visible = false;
 		self.search_generation.fetch_add(1, Ordering::Relaxed);
+		self.contents = Arc::default();
+		self.contents_lower = Arc::default();
+		self.filtered.clear();
+		self.filtered.shrink_to_fit();
 	}
 
 	fn show(&mut self) -> Result<()> {

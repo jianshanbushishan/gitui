@@ -26,7 +26,6 @@
 //! - [asyncgit] for Git operations in the background.
 //!   - git2-hooks (used by asyncgit).
 //!     - git2-testing (used by git2-hooks).
-//!   - invalidstring used by asyncgit for testing with invalid strings.
 //! - [filetreelist] for a tree view of files.
 //! - [scopetime] for measuring execution time.
 //!
@@ -60,26 +59,25 @@
 // #![deny(clippy::expect_used)]
 
 mod ai_commit;
-mod ansi;
 mod app;
 mod args;
 mod bug_report;
 mod clipboard;
 mod cmdbar;
 mod components;
+mod conflict;
 mod external_diff;
 mod gitui;
 mod i18n;
 mod input;
 mod keys;
-mod notify_mutex;
 mod options;
 mod os_theme;
+mod overlay;
 mod popup_stack;
 mod popups;
 mod queue;
 mod repo_operation;
-mod spinner;
 mod string_utils;
 mod strings;
 mod tabs;
@@ -124,7 +122,6 @@ static SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 ///
 #[derive(Clone)]
 pub enum QueueEvent {
-	Tick,
 	Notify,
 	SpinnerUpdate,
 	AsyncEvent(AsyncNotification),
@@ -153,8 +150,8 @@ pub enum AsyncAppNotification {
 	ImagePreview,
 	/// The selected new file has been checked for preview changes.
 	StatusFilePreview,
-	/// A repository write or LFS transfer finished.
-	RepoOperation,
+	/// A repository write or LFS transfer finished (carries its monotonic operation ID).
+	RepoOperation(u64),
 	/// The active LFS download's progress changed.
 	LfsDownloadProgress,
 	/// The LFS menu diagnostics are ready.
@@ -195,10 +192,8 @@ fn main() -> Result<()> {
 	asyncgit::register_tracing_logging();
 	ensure_valid_path(&cliargs.repo_path)?;
 
-	// Resolve the OS light/dark scheme once and pin the corresponding
-	// external-tool settings for the lifetime of the process. bat/delta are
-	// launched with piped stdout, so they cannot perform the terminal query
-	// that they use when run directly.
+	// Resolve the OS light/dark scheme once at startup so Auto theme
+	// presets pick the matching dark or light UI & syntax palette.
 	let scheme = os_theme::detect_color_scheme();
 	os_theme::set(scheme);
 

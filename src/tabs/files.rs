@@ -90,6 +90,18 @@ impl FilesTab {
 			matching_lines,
 		);
 	}
+
+	pub fn goto_line(&self, line: usize) {
+		self.files.goto_line(line);
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		self.files.start_goto_line()
+	}
+
+	pub fn refresh_theme(&mut self) {
+		self.files.refresh_theme();
+	}
 }
 
 impl DrawableComponent for FilesTab {
@@ -132,7 +144,11 @@ impl Component for FilesTab {
 					return Ok(EventState::Consumed);
 				}
 			}
-			return self.files.event(ev);
+			let res = self.files.event(ev)?;
+			if self.visible && !self.files.is_visible() {
+				self.files.show()?;
+			}
+			return Ok(res);
 		}
 
 		Ok(EventState::NotConsumed)

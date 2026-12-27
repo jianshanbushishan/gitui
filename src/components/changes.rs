@@ -274,6 +274,9 @@ impl Component for ChangesComponent {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.files.event(ev)?.is_consumed() {
+			if self.is_visible() && !self.files.is_visible() {
+				self.files.show()?;
+			}
 			return Ok(EventState::Consumed);
 		}
 

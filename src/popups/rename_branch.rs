@@ -12,8 +12,7 @@ use crate::{
 use anyhow::Result;
 use asyncgit::sync::{self, RepoPathRef};
 use crossterm::event::{Event, KeyCode, KeyEvent};
-use easy_cast::Cast;
-use ratatui::{layout::Rect, widgets::Paragraph, Frame};
+use ratatui::{layout::Rect, Frame};
 use std::borrow::Cow;
 
 pub struct RenameBranchPopup {
@@ -144,12 +143,16 @@ impl RenameBranchPopup {
 
 	///
 	pub fn rename_branch(&mut self) {
+		let new_name = self.input.get_text();
+		if new_name.is_empty()
+			|| !sync::validate_branch_name(new_name)
+				.unwrap_or_default()
+		{
+			return;
+		}
 		if let Some(br) = &self.branch_ref {
-			let res = sync::rename_branch(
-				&self.repo.borrow(),
-				br,
-				self.input.get_text(),
-			);
+			let res =
+				sync::rename_branch(&self.repo.borrow(), br, new_name);
 
 			match res {
 				Ok(()) => {
@@ -160,14 +163,14 @@ impl RenameBranchPopup {
 					self.queue.push(InternalEvent::SelectBranch);
 				}
 				Err(e) => {
-					log::error!("create branch: {e}");
+					log::error!("rename branch: {e}");
 					self.queue.push(InternalEvent::ShowErrorMsg(
 						format!("rename branch error:\n{e}"),
 					));
 				}
 			}
 		} else {
-			log::error!("create branch: No branch selected");
+			log::error!("rename branch: No branch selected");
 			self.queue.push(InternalEvent::ShowErrorMsg(
 				"rename branch error: No branch selected to rename"
 					.to_string(),
@@ -179,32 +182,16 @@ impl RenameBranchPopup {
 
 	fn draw_warnings(&self, f: &mut Frame) {
 		let current_text = self.input.get_text();
-
-		if !current_text.is_empty() {
-			let valid = sync::validate_branch_name(current_text)
-				.unwrap_or_default();
-
-			if !valid {
-				let msg = strings::branch_name_invalid();
-				let msg_length: u16 = msg.len().cast();
-				let w = Paragraph::new(msg)
-					.style(self.theme.text_danger());
-
-				let rect = {
-					let mut rect = self.input.get_area();
-					rect.y += rect.height.saturating_sub(1);
-					rect.height = 1;
-					let offset =
-						rect.width.saturating_sub(msg_length + 1);
-					rect.width =
-						rect.width.saturating_sub(offset + 1);
-					rect.x += offset;
-
-					rect
-				};
-
-				f.render_widget(w, rect);
-			}
+		if !current_text.is_empty()
+			&& !sync::validate_branch_name(current_text)
+				.unwrap_or_default()
+		{
+			crate::ui::draw_input_warning(
+				f,
+				self.input.get_area(),
+				strings::branch_name_invalid(),
+				&self.theme,
+			);
 		}
 	}
 }

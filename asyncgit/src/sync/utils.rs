@@ -8,7 +8,7 @@ use crate::{
 	error::{Error, Result},
 	sync::config::untracked_files_config_repo,
 };
-use git2::{IndexAddOption, Repository, RepositoryOpenFlags};
+use git2::{IndexAddOption, Repository};
 use scopetime::scope_time;
 use std::{
 	ffi::OsStr,
@@ -28,18 +28,7 @@ pub struct Head {
 
 ///
 pub fn repo_open_error(repo_path: &RepoPath) -> Option<String> {
-	if let Err(e) = Repository::open_ext(
-		repo_path.gitpath(),
-		RepositoryOpenFlags::FROM_ENV,
-		Vec::<&Path>::new(),
-	) {
-		return Some(e.to_string());
-	}
-
-	gix::ThreadSafeRepository::discover_with_environment_overrides(
-		repo_path.gitpath(),
-	)
-	.map_or_else(|e| Some(e.to_string()), |_| None)
+	repo(repo_path).err().map(|e| e.to_string())
 }
 
 ///

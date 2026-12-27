@@ -4,34 +4,45 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use which::which;
 
-fn exec_copy_with_args(
+fn exec_copy_bytes(
 	command: &str,
 	args: &[&str],
-	text: &str,
+	bytes: &[u8],
 	pipe_stderr: bool,
 ) -> Result<()> {
 	let binary = which(command)
 		.ok()
 		.unwrap_or_else(|| PathBuf::from(command));
 
-	let mut process = Command::new(binary)
-		.args(args)
+	let mut cmd = Command::new(binary);
+	cmd.args(args)
 		.stdin(Stdio::piped())
 		.stdout(Stdio::null())
 		.stderr(if pipe_stderr {
 			Stdio::piped()
 		} else {
 			Stdio::null()
-		})
+		});
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+		cmd.creation_flags(CREATE_NO_WINDOW);
+	}
+
+	let mut process = cmd
 		.spawn()
 		.map_err(|e| anyhow!("`{command:?}`: {e:?}"))?;
 
-	process
-		.stdin
-		.as_mut()
-		.ok_or_else(|| anyhow!("`{command:?}`"))?
-		.write_all(text.as_bytes())
-		.map_err(|e| anyhow!("`{command:?}`: {e:?}"))?;
+	{
+		let mut stdin = process
+			.stdin
+			.take()
+			.ok_or_else(|| anyhow!("`{command:?}`"))?;
+		stdin
+			.write_all(bytes)
+			.map_err(|e| anyhow!("`{command:?}`: {e:?}"))?;
+	}
 
 	let out = process
 		.wait_with_output()
@@ -49,6 +60,26 @@ fn exec_copy_with_args(
 	}
 }
 
+#[cfg(unix)]
+fn exec_copy_with_args(
+	command: &str,
+	args: &[&str],
+	text: &str,
+	pipe_stderr: bool,
+) -> Result<()> {
+	exec_copy_bytes(command, args, text.as_bytes(), pipe_stderr)
+}
+
+#[cfg(any(windows, all(target_family = "unix", not(target_os = "macos"))))]
+fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+	let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+	bytes.extend_from_slice(&[0xFF, 0xFE]);
+	for unit in text.encode_utf16() {
+		bytes.extend_from_slice(&unit.to_le_bytes());
+	}
+	bytes
+}
+
 // Implementation taken from https://crates.io/crates/wsl.
 // Using /proc/sys/kernel/osrelease as an authoritative source
 // based on this comment: https://github.com/microsoft/WSL/issues/423#issuecomment-221627364
@@ -63,10 +94,8 @@ fn is_wsl() -> bool {
 	false
 }
 
-// Copy text using escape sequence Ps = 5 2.
-// This enables copying even if there is no Wayland or X socket available,
-// e.g. via SSH, as long as it supported by the terminal.
-// See https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands
+// Copy text using escape sequence Ps = 5 2 (with tmux/screen passthrough and
+// explicit flush so terminals receive the sequence immediately).
 #[cfg(any(
 	all(target_family = "unix", not(target_os = "macos")),
 	test
@@ -74,12 +103,19 @@ fn is_wsl() -> bool {
 fn copy_string_osc52(text: &str, out: &mut impl Write) -> Result<()> {
 	use base64::prelude::{Engine, BASE64_STANDARD};
 	const OSC52_DESTINATION_CLIPBOARD: char = 'c';
-	write!(
-		out,
-		"\x1b]52;{destination};{encoded_text}\x07",
-		destination = OSC52_DESTINATION_CLIPBOARD,
-		encoded_text = BASE64_STANDARD.encode(text)
-	)?;
+	let encoded = BASE64_STANDARD.encode(text);
+	if std::env::var_os("TMUX").is_some() {
+		write!(
+			out,
+			"\x1bPtmux;\x1b\x1b]52;{OSC52_DESTINATION_CLIPBOARD};{encoded}\x07\x1b\\"
+		)?;
+	} else {
+		write!(
+			out,
+			"\x1b]52;{OSC52_DESTINATION_CLIPBOARD};{encoded}\x07"
+		)?;
+	}
+	out.flush()?;
 	Ok(())
 }
 
@@ -121,25 +157,24 @@ pub fn copy_string(text: &str) -> Result<()> {
 	}
 
 	if is_wsl() {
-		return exec_copy_with_args("clip.exe", &[], text, false);
+		let bytes = encode_utf16le_bom(text);
+		return exec_copy_bytes("clip.exe", &[], &bytes, false);
 	}
 
 	copy_string_x(text)
 }
 
-#[cfg(any(target_os = "macos", windows))]
-fn exec_copy(command: &str, text: &str) -> Result<()> {
-	exec_copy_with_args(command, &[], text, true)
-}
-
 #[cfg(target_os = "macos")]
 pub fn copy_string(text: &str) -> Result<()> {
-	exec_copy("pbcopy", text)
+	exec_copy_with_args("pbcopy", &[], text, true)
 }
 
 #[cfg(windows)]
 pub fn copy_string(text: &str) -> Result<()> {
-	exec_copy("clip", text)
+	// `clip.exe` decodes UTF-16LE with BOM cleanly regardless of the Windows
+	// OEM/ANSI console codepage, preserving CJK and Unicode characters.
+	let bytes = encode_utf16le_bom(text);
+	exec_copy_bytes("clip", &[], &bytes, true)
 }
 
 #[cfg(test)]
@@ -152,6 +187,22 @@ mod tests {
 			super::copy_string_osc52("foo", &mut cursor).unwrap();
 		}
 		let output = String::from_utf8(buffer).unwrap();
-		assert_eq!(output, "\x1b]52;c;Zm9v\x07");
+		if std::env::var_os("TMUX").is_some() {
+			assert_eq!(output, "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x07\x1b\\");
+		} else {
+			assert_eq!(output, "\x1b]52;c;Zm9v\x07");
+		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn utf16le_bom_preserves_cjk() {
+		let bytes = super::encode_utf16le_bom("中文测试");
+		assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+		let units: Vec<u16> = bytes[2..]
+			.chunks_exact(2)
+			.map(|c| u16::from_le_bytes([c[0], c[1]]))
+			.collect();
+		assert_eq!(String::from_utf16(&units).unwrap(), "中文测试");
 	}
 }

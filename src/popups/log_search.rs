@@ -6,7 +6,7 @@ use crate::{
 	app::Environment,
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, Queue},
-	strings::{self, POPUP_COMMIT_SHA_INVALID},
+	strings::{self, popup_commit_sha_invalid},
 	ui::{self, style::SharedTheme},
 };
 use anyhow::Result;
@@ -44,7 +44,7 @@ enum PopupMode {
 	JumpCommitSha,
 }
 
-pub struct LogSearchPopupPopup {
+pub struct LogSearchPopup {
 	repo: RepoPathRef,
 	queue: Queue,
 	visible: bool,
@@ -62,7 +62,7 @@ pub struct LogSearchPopupPopup {
 	blink_visible: bool,
 }
 
-impl LogSearchPopupPopup {
+impl LogSearchPopup {
 	///
 	pub fn new(env: &Environment) -> Self {
 		let mut find_text =
@@ -509,7 +509,7 @@ impl LogSearchPopupPopup {
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.border_style(self.theme.block(true))
 				.title(Span::styled(
-					strings::POPUP_TITLE_LOG_SEARCH,
+					strings::popup_title_log_search(),
 					self.theme.title(true),
 				)),
 			area,
@@ -571,7 +571,7 @@ impl LogSearchPopupPopup {
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.border_style(block_style)
 				.title(Span::styled(
-					strings::POPUP_TITLE_LOG_SEARCH,
+					strings::popup_title_log_search(),
 					self.theme.title(true),
 				)),
 			area,
@@ -601,7 +601,7 @@ impl LogSearchPopupPopup {
 	}
 
 	fn draw_invalid_sha(&self, f: &mut Frame, rect: Rect) {
-		let w = Paragraph::new(POPUP_COMMIT_SHA_INVALID)
+		let w = Paragraph::new(popup_commit_sha_invalid())
 			.style(self.theme.text_danger())
 			.alignment(Alignment::Right);
 
@@ -672,7 +672,7 @@ impl LogSearchPopupPopup {
 	}
 }
 
-impl DrawableComponent for LogSearchPopupPopup {
+impl DrawableComponent for LogSearchPopup {
 	fn draw(&self, f: &mut Frame, area: Rect) -> Result<()> {
 		if self.is_visible() {
 			match self.mode {
@@ -689,7 +689,7 @@ impl DrawableComponent for LogSearchPopupPopup {
 	}
 }
 
-impl Component for LogSearchPopupPopup {
+impl Component for LogSearchPopup {
 	fn commands(
 		&self,
 		out: &mut Vec<CommandInfo>,
@@ -797,13 +797,13 @@ mod tests {
 	#[test]
 	fn search_cursor_blinks_only_while_editable() {
 		let env = Environment::test_env();
-		let mut popup = LogSearchPopupPopup::new(&env);
+		let mut popup = LogSearchPopup::new(&env);
 		let mut terminal =
 			Terminal::new(TestBackend::new(80, 20)).unwrap();
 		popup.open().unwrap();
 
 		let cursor_is_visible =
-			|popup: &LogSearchPopupPopup,
+			|popup: &LogSearchPopup,
 			 terminal: &mut Terminal<TestBackend>| {
 				terminal
 					.draw(|frame| {
@@ -855,7 +855,7 @@ mod tests {
 	#[test]
 	fn input_mode_requires_visible_popup_and_text_selection() {
 		let env = Environment::test_env();
-		let mut popup = LogSearchPopupPopup::new(&env);
+		let mut popup = LogSearchPopup::new(&env);
 
 		assert!(!popup.is_input_mode());
 		popup.open().unwrap();
@@ -874,7 +874,7 @@ mod tests {
 	#[test]
 	fn filter_results_is_checked_by_default_and_can_be_toggled() {
 		let env = Environment::test_env();
-		let mut popup = LogSearchPopupPopup::new(&env);
+		let mut popup = LogSearchPopup::new(&env);
 		assert!(popup
 			.options
 			.1
@@ -905,7 +905,7 @@ mod tests {
 	fn file_history_search_keeps_results_filtered_and_routes_to_history(
 	) {
 		let env = Environment::test_env();
-		let mut popup = LogSearchPopupPopup::new(&env);
+		let mut popup = LogSearchPopup::new(&env);
 		popup.options.1.remove(SearchOptions::FILTER_RESULTS);
 		popup.open_for_file_history().unwrap();
 		for _ in 0..3 {
@@ -931,7 +931,7 @@ mod tests {
 	#[test]
 	fn invalid_sha_does_not_overwrite_bottom_border() {
 		let env = Environment::test_env();
-		let mut popup = LogSearchPopupPopup::new(&env);
+		let mut popup = LogSearchPopup::new(&env);
 		popup.open().unwrap();
 		popup.set_mode(&PopupMode::JumpCommitSha);
 		popup.find_text.set_text("not-a-sha".into());
@@ -943,7 +943,7 @@ mod tests {
 			.draw(|f| popup.draw(f, f.area()).unwrap())
 			.unwrap();
 		let rendered = terminal.backend().to_string();
-		assert!(rendered.contains(POPUP_COMMIT_SHA_INVALID));
+		assert!(rendered.contains(popup_commit_sha_invalid()));
 		assert!(rendered.contains("╰────────"));
 	}
 }

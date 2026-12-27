@@ -5,7 +5,7 @@ in the background while keeping the user interface responsive.
 
 It also provides synchronous Git operations.
 
-It wraps libraries like git2 and gix.
+It wraps `libgit2` (via `git2`) with targeted Git CLI integration for LFS filters.
 */
 
 #![forbid(missing_docs)]
@@ -84,9 +84,7 @@ pub use crate::{
 	reflog::{AsyncReflog, FetchStatus as ReflogFetchStatus},
 	remote_progress::{RemoteProgress, RemoteProgressState},
 	revlog::{AsyncLog, FetchStatus},
-	status::{
-		AsyncStatus, AsyncStatusPair, StatusPair, StatusParams,
-	},
+	status::{AsyncStatusPair, StatusPair, StatusParams},
 	sync::{
 		diff::{DiffLine, DiffLineType, FileDiff},
 		remotes::push::PushType,
@@ -106,10 +104,6 @@ use std::{
 pub enum AsyncGitNotification {
 	/// this indicates that no new state was fetched but that a async process finished
 	FinishUnchanged,
-	///
-	StatusChanged(sync::status::StatusType),
-	/// A status scan completed without changing its snapshot.
-	StatusUnchanged(sync::status::StatusType),
 	/// Combined staged/worktree status changed.
 	StatusPairChanged,
 	/// Combined staged/worktree status did not change.
@@ -146,8 +140,6 @@ pub enum AsyncGitNotification {
 	CommitFilter,
 	///
 	Reflog,
-	///
-	Delta,
 	/// staged/unstaged `(+.. -..)` line-count stats finished
 	LineStats,
 	/// ahead/behind comparison with the current branch upstream finished

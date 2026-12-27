@@ -148,7 +148,7 @@ def run(args, output):
             "lock_sha256": hashlib.sha256(lock).hexdigest(),
             "working_tree_patch_sha256": hashlib.sha256(patch).hexdigest(),
             "versions": {name: re.findall(r'name = "' + re.escape(name) + r'"\r?\nversion = "([^"]+)"', lock.decode())
-                         for name in ["gix", "git2", "ratatui", "ratatui-textarea", "image", "resvg", "ron"]},
+                         for name in ["git2", "ratatui", "ratatui-textarea", "image", "syntect", "ron"]},
             "binaries": {kind: {"path": str(binary), "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
                          for kind, binary in binaries[label].items()}}
     (output / "environment.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -213,7 +213,7 @@ def run(args, output):
                  "Dirty/staged cases contain 80 changed files; untracked contains 200 files across 20 directories. "
                  "Each repository contains 300 deterministic commits. Textareas use 64 lines × 8 repeats and 2,048 lines × 16 repeats "
                  "of mixed ASCII, CJK and emoji, with cursor placement in the middle. Cursor benchmark performs 50 forward/back pairs. "
-                 "History walking uses gix; commit metadata uses GitUI's git2-backed get_commits_info API. "
+                 "History walking and commit metadata both use GitUI's git2-backed APIs. "
                  "The exact source, binary hashes and fixture commit IDs are retained with the raw results."]
     markdown += ["", "## Build and reproduction", "", f"Compiler: `{metadata['rustc'].splitlines()[0]}`.",
                  "; ".join(f"{label} HEAD: `{metadata['roots'][label]['sha']}`" for label in roots) + ". Working-tree patches are saved alongside environment.json.",

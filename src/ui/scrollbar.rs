@@ -1,5 +1,4 @@
 use super::style::SharedTheme;
-use easy_cast::CastFloat;
 use ratatui::{
 	buffer::Buffer,
 	layout::{Margin, Rect},
@@ -19,8 +18,8 @@ pub enum Orientation {
 
 ///
 struct Scrollbar {
-	max: u16,
-	pos: u16,
+	max: usize,
+	pos: usize,
 	style_bar: Style,
 	style_pos: Style,
 	orientation: Orientation,
@@ -29,8 +28,8 @@ struct Scrollbar {
 impl Scrollbar {
 	fn new(max: usize, pos: usize, orientation: Orientation) -> Self {
 		Self {
-			max: u16::try_from(max).unwrap_or_default(),
-			pos: u16::try_from(pos).unwrap_or_default(),
+			max,
+			pos,
 			style_pos: Style::default(),
 			style_bar: Style::default(),
 			orientation,
@@ -64,12 +63,12 @@ impl Scrollbar {
 			buf.set_string(right, y, DOUBLE_VERTICAL, self.style_bar);
 		}
 
-		let progress = f32::from(self.pos) / f32::from(self.max);
-		let progress = if progress > 1.0 { 1.0 } else { progress };
-		let pos = f32::from(bar_height) * progress;
+		#[allow(clippy::cast_precision_loss)]
+		let progress = (self.pos as f64 / self.max as f64).min(1.0);
+		let pos = (f64::from(bar_height) * progress).round();
 
-		let pos: u16 = pos.cast_nearest();
-		let pos = pos.saturating_sub(1);
+		#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+		let pos: u16 = (pos as u16).min(bar_height).saturating_sub(1);
 
 		buf.set_string(right, bar_top + pos, FULL, self.style_pos);
 	}
@@ -106,12 +105,12 @@ impl Scrollbar {
 			);
 		}
 
-		let progress = f32::from(self.pos) / f32::from(self.max);
-		let progress = if progress > 1.0 { 1.0 } else { progress };
-		let pos = f32::from(bar_width) * progress;
+		#[allow(clippy::cast_precision_loss)]
+		let progress = (self.pos as f64 / self.max as f64).min(1.0);
+		let pos = (f64::from(bar_width) * progress).round();
 
-		let pos: u16 = pos.cast_nearest();
-		let pos = pos.saturating_sub(1);
+		#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+		let pos: u16 = (pos as u16).min(bar_width).saturating_sub(1);
 
 		buf.set_string(bar_left + pos, bottom, FULL, self.style_pos);
 	}

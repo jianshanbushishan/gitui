@@ -2,10 +2,7 @@
 
 use crate::{
 	error::{Error, Result},
-	sync::{
-		config::untracked_files_config_repo,
-		repository::{gix_repo, repo},
-	},
+	sync::{config::untracked_files_config_repo, repository::repo},
 };
 use git2::{Delta, Status, StatusOptions, StatusShow};
 use scopetime::scope_time;
@@ -28,40 +25,6 @@ pub enum StatusItemType {
 	Typechange,
 	///
 	Conflicted,
-}
-
-impl From<gix::status::index_worktree::iter::Summary>
-	for StatusItemType
-{
-	fn from(
-		summary: gix::status::index_worktree::iter::Summary,
-	) -> Self {
-		use gix::status::index_worktree::iter::Summary;
-
-		match summary {
-			Summary::Removed => Self::Deleted,
-			Summary::Added
-			| Summary::Copied
-			| Summary::IntentToAdd => Self::New,
-			Summary::Modified => Self::Modified,
-			Summary::TypeChange => Self::Typechange,
-			Summary::Renamed => Self::Renamed,
-			Summary::Conflict => Self::Conflicted,
-		}
-	}
-}
-
-impl From<gix::diff::index::ChangeRef<'_, '_>> for StatusItemType {
-	fn from(change_ref: gix::diff::index::ChangeRef) -> Self {
-		use gix::diff::index::ChangeRef;
-
-		match change_ref {
-			ChangeRef::Addition { .. } => Self::New,
-			ChangeRef::Deletion { .. } => Self::Deleted,
-			ChangeRef::Modification { .. }
-			| ChangeRef::Rewrite { .. } => Self::Modified,
-		}
-	}
 }
 
 impl From<Status> for StatusItemType {
@@ -162,16 +125,6 @@ pub fn is_workdir_clean(
 	Ok(statuses.is_empty())
 }
 
-impl From<ShowUntrackedFilesConfig> for gix::status::UntrackedFiles {
-	fn from(value: ShowUntrackedFilesConfig) -> Self {
-		match value {
-			ShowUntrackedFilesConfig::All => Self::Files,
-			ShowUntrackedFilesConfig::Normal => Self::Collapsed,
-			ShowUntrackedFilesConfig::No => Self::None,
-		}
-	}
-}
-
 /// guarantees sorting
 pub fn get_status(
 	repo_path: &RepoPath,
@@ -180,152 +133,82 @@ pub fn get_status(
 ) -> Result<Vec<StatusItem>> {
 	scope_time!("get_status");
 	let git2_repo = repo(repo_path)?;
-	if lfs::is_repo(&git2_repo)? {
-		let show_untracked = match show_untracked {
-			Some(config) => config,
-			None => untracked_files_config_repo(&git2_repo)?,
-		};
-		return get_lfs_status_by_type(
-			&git2_repo,
-			show_untracked,
-			status_type,
-		);
-	}
+	let (mut staged, workdir) = get_status_split_repo(
+		&git2_repo,
+		show_untracked,
+		lfs::is_repo(&git2_repo)?,
+	)?;
 
-	let repo: gix::Repository = gix_repo(repo_path)?;
-
-	let show_untracked = if let Some(config) = show_untracked {
-		config
-	} else {
-		// Calling `untracked_files_config_repo` ensures compatibility with `gitui` <= 0.27.
-		// `untracked_files_config_repo` defaults to `All` while both `libgit2` and `gix` default to
-		// `Normal`. According to [show-untracked-files], `normal` is the default value that `git`
-		// chooses.
-		//
-		// [show-untracked-files]: https://git-scm.com/docs/git-config#Documentation/git-config.txt-statusshowUntrackedFiles
-		untracked_files_config_repo(&git2_repo)?
-	};
-
-	let status = repo
-		.status(gix::progress::Discard)?
-		.untracked_files(show_untracked.into());
-
-	let mut res = Vec::new();
-
-	match status_type {
-		StatusType::WorkingDir => {
-			let iter = status.into_index_worktree_iter(Vec::new())?;
-
-			for item in iter {
-				let Ok(item) = item else {
-					log::warn!("[status] the status iter returned an error for an item: {item:?}");
-
-					continue;
-				};
-
-				let status = item.summary().map(Into::into);
-
-				if let Some(status) = status {
-					let path = item.rela_path().to_string();
-
-					res.push(StatusItem { path, status });
-				}
-			}
-		}
-		StatusType::Stage => {
-			let tree_id: gix::ObjectId =
-				repo.head_tree_id_or_empty()?.into();
-			let worktree_index =
-				gix::worktree::IndexPersistedOrInMemory::Persisted(
-					repo.index_or_empty()?,
-				);
-
-			let mut pathspec = repo.pathspec(
-				false, /* empty patterns match prefix */
-				None::<&str>,
-				true, /* inherit ignore case */
-				&gix::index::State::new(repo.object_hash()),
-				gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping
-			)?;
-
-			let cb =
-				|change_ref: gix::diff::index::ChangeRef<'_, '_>,
-				 _: &gix::index::State,
-				 _: &gix::index::State|
-				 -> Result<gix::diff::index::Action> {
-					let path = change_ref.fields().0.to_string();
-					let status = change_ref.into();
-
-					res.push(StatusItem { path, status });
-
-					Ok(gix::diff::index::Action::Continue(()))
-				};
-
-			repo.tree_index_status(
-				&tree_id,
-				&worktree_index,
-				Some(&mut pathspec),
-				gix::status::tree_index::TrackRenames::default(),
-				cb,
-			)?;
-		}
-		StatusType::Both => {
-			let iter = status.into_iter(Vec::new())?;
-
-			for item in iter {
-				let item = item?;
-
-				let path = item.location().to_string();
-
-				let status = match item {
-					gix::status::Item::IndexWorktree(item) => {
-						item.summary().map(Into::into)
-					}
-					gix::status::Item::TreeIndex(change_ref) => {
-						Some(change_ref.into())
-					}
-				};
-
-				if let Some(status) = status {
-					res.push(StatusItem { path, status });
-				}
-			}
-		}
-	}
-
-	res.sort_by(|a, b| {
-		Path::new(a.path.as_str()).cmp(Path::new(b.path.as_str()))
-	});
-
-	Ok(res)
-}
-
-fn get_lfs_status_by_type(
-	repo: &git2::Repository,
-	show_untracked: ShowUntrackedFilesConfig,
-	status_type: StatusType,
-) -> Result<Vec<StatusItem>> {
-	let (mut staged, workdir) = get_lfs_status(repo, show_untracked)?;
 	Ok(match status_type {
 		StatusType::Stage => staged,
 		StatusType::WorkingDir => workdir,
 		StatusType::Both => {
 			staged.extend(workdir);
 			staged.sort_by(|a, b| {
-				Path::new(&a.path).cmp(Path::new(&b.path))
+				Path::new(a.path.as_str())
+					.cmp(Path::new(b.path.as_str()))
 			});
 			staged
 		}
 	})
 }
 
-/// Reuses index/object caches between scans, while reopening when repository
-/// identity, HEAD, configuration or environment changes. A fresh lightweight
-/// handle resolves configuration includes and worktree redirects each time.
+/// Reuses index/object caches between scans, while reopening only when
+/// repository path, lightweight `HEAD`/`config` file stats, or `GIT_*`
+/// environment variables change.
 #[derive(Default)]
 pub(crate) struct StatusScanner {
 	repository: Option<git2::Repository>,
-	identity: Option<u64>,
+	cached_path: Option<RepoPath>,
+	meta_fingerprint: Option<u64>,
+}
+
+fn file_stat_sig(
+	path: &Path,
+) -> Option<(u64, Option<std::time::SystemTime>)> {
+	let meta = std::fs::metadata(path).ok()?;
+	Some((meta.len(), meta.modified().ok()))
+}
+
+fn env_git_fingerprint() -> u64 {
+	use std::hash::{Hash, Hasher};
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	let mut environment: Vec<_> = std::env::vars_os()
+		.filter(|(name, _)| {
+			name.as_encoded_bytes()
+				.get(..4)
+				.is_some_and(|prefix| {
+					prefix.eq_ignore_ascii_case(b"GIT_")
+				})
+		})
+		.collect();
+	environment.sort();
+	for entry in &environment {
+		entry.hash(&mut hasher);
+	}
+	hasher.finish()
+}
+
+fn repo_meta_fingerprint(r: &git2::Repository, env_hash: u64) -> u64 {
+	use std::hash::{Hash, Hasher};
+	let mut hasher = std::collections::hash_map::DefaultHasher::new();
+	let git_dir = r.path();
+	let common_dir = r.commondir();
+	git_dir.hash(&mut hasher);
+	r.workdir().hash(&mut hasher);
+	env_hash.hash(&mut hasher);
+	r.head()
+		.ok()
+		.map(|head| (head.name_bytes().to_vec(), head.target()))
+		.hash(&mut hasher);
+	std::fs::read(git_dir.join("config")).ok().hash(&mut hasher);
+	if common_dir != git_dir {
+		std::fs::read(common_dir.join("config"))
+			.ok()
+			.hash(&mut hasher);
+	}
+	file_stat_sig(&common_dir.join("packed-refs")).hash(&mut hasher);
+	hasher.finish()
 }
 
 impl StatusScanner {
@@ -337,7 +220,8 @@ impl StatusScanner {
 		let result = self.scan_inner(path, config);
 		if result.is_err() {
 			self.repository = None;
-			self.identity = None;
+			self.cached_path = None;
+			self.meta_fingerprint = None;
 		}
 		result
 	}
@@ -347,43 +231,19 @@ impl StatusScanner {
 		path: &RepoPath,
 		config: Option<ShowUntrackedFilesConfig>,
 	) -> Result<(Vec<StatusItem>, Vec<StatusItem>)> {
-		use std::hash::{Hash, Hasher};
-		let fresh = repo(path)?;
-		let mut identity =
-			std::collections::hash_map::DefaultHasher::new();
-		fresh.path().hash(&mut identity);
-		fresh.workdir().hash(&mut identity);
-		fresh
-			.head()
-			.ok()
-			.map(|head| (head.name_bytes().to_vec(), head.target()))
-			.hash(&mut identity);
-		let cfg = fresh.config()?;
-		let mut entries = cfg.entries(None)?;
-		while let Some(entry) = entries.next() {
-			let entry = entry?;
-			entry.name_bytes().hash(&mut identity);
-			entry.value_bytes().hash(&mut identity);
-		}
-		let mut environment: Vec<_> = std::env::vars_os()
-			.filter(|(name, _)| {
-				name.as_encoded_bytes()
-					.get(..4)
-					.is_some_and(|prefix| {
-						prefix.eq_ignore_ascii_case(b"GIT_")
-					})
-			})
-			.collect();
-		environment.sort();
-		for entry in &environment {
-			entry.hash(&mut identity);
-		}
-		let identity = identity.finish();
-		if self.identity != Some(identity)
-			|| self.repository.is_none()
-		{
+		let env_hash = env_git_fingerprint();
+		let reuse_valid = self.cached_path.as_ref() == Some(path)
+			&& self.repository.as_ref().is_some_and(|r| {
+				self.meta_fingerprint
+					== Some(repo_meta_fingerprint(r, env_hash))
+			});
+
+		if !reuse_valid {
+			let fresh = repo(path)?;
+			let fp = repo_meta_fingerprint(&fresh, env_hash);
 			self.repository = Some(fresh);
-			self.identity = Some(identity);
+			self.cached_path = Some(path.clone());
+			self.meta_fingerprint = Some(fp);
 		}
 		// Soft index refresh remains enabled in get_status_split_repo, so external
 		// staging/reset and atomic index replacements are visible on the next scan.
@@ -740,7 +600,7 @@ mod tests {
 			scanner.scan(&path, None).unwrap(),
 			get_status_split(&path, None).unwrap()
 		);
-		let initial_identity = scanner.identity;
+		let initial_identity = scanner.meta_fingerprint;
 		fs::write(root.join("tracked.txt"), "changed content\n")
 			.unwrap();
 		stage_add_file(&path, Path::new("tracked.txt")).unwrap();
@@ -748,11 +608,11 @@ mod tests {
 			scanner.scan(&path, None).unwrap(),
 			get_status_split(&path, None).unwrap()
 		);
-		assert_eq!(scanner.identity, initial_identity);
+		assert_eq!(scanner.meta_fingerprint, initial_identity);
 		assert_eq!(scanner.scan(&path, None).unwrap().0.len(), 1);
 		commit(&path, "external commit").unwrap();
 		assert!(scanner.scan(&path, None).unwrap().0.is_empty());
-		assert_ne!(scanner.identity, initial_identity);
+		assert_ne!(scanner.meta_fingerprint, initial_identity);
 		external.set_head_detached(initial_head).unwrap();
 		assert_eq!(
 			scanner.scan(&path, None).unwrap(),
@@ -839,6 +699,7 @@ mod tests {
 		commit(repo_path, "commit msg").unwrap();
 
 		writeln!(file, "Test for discard_status").unwrap();
+		drop(file);
 
 		let statuses =
 			get_status(repo_path, StatusType::WorkingDir, None)

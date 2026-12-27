@@ -1538,7 +1538,7 @@ pub fn download(
 	remote: Option<&str>,
 	path: Option<&str>,
 ) -> Result<()> {
-	download_inner(repo_path, remote, path, None)
+	download_inner(repo_path, remote, path, None, None)
 }
 
 /// Download and restore matching pointers, reporting phases and any transfer progress from Git LFS.
@@ -1549,7 +1549,26 @@ pub fn download_with_progress(
 	mut progress: impl FnMut(DownloadProgress) + Send,
 ) -> Result<()> {
 	progress(DownloadProgress::Fetching);
-	download_inner(repo_path, remote, path, Some(&mut progress))
+	download_inner(repo_path, remote, path, Some(&mut progress), None)
+}
+
+/// Download and restore matching pointers with cooperative child-process
+/// cancellation (kills `git lfs fetch` promptly when `cancelled` becomes true).
+pub fn download_with_progress_cancellable(
+	repo_path: &RepoPath,
+	remote: Option<&str>,
+	path: Option<&str>,
+	mut progress: impl FnMut(DownloadProgress) + Send,
+	cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+	progress(DownloadProgress::Fetching);
+	download_inner(
+		repo_path,
+		remote,
+		path,
+		Some(&mut progress),
+		Some(cancelled),
+	)
 }
 
 fn download_inner(
@@ -1557,6 +1576,7 @@ fn download_inner(
 	remote: Option<&str>,
 	path: Option<&str>,
 	mut progress: Option<&mut dyn FnMut(DownloadProgress)>,
+	cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
 	let repo = repo(repo_path)?;
 	require_ready(&repo)?;
@@ -1623,7 +1643,9 @@ fn download_inner(
 	};
 	args.extend(["--", remote, &head_id]);
 	if let Some(progress) = progress.as_mut() {
-		download_progress::fetch(&repo, &args, &tree, progress)?;
+		download_progress::fetch(
+			&repo, &args, &tree, progress, cancelled,
+		)?;
 	} else {
 		git(&repo, args, false)?;
 	}

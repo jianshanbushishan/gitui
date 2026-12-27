@@ -1,18 +1,17 @@
-use crate::notify_mutex::NotifiableMutex;
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use crossterm::event::{self, Event, Event::Key, KeyEventKind};
 use std::{
 	sync::{
 		atomic::{AtomicBool, Ordering},
-		Arc,
+		Arc, Condvar, Mutex,
 	},
 	thread,
 	time::Duration,
 };
 
-static FAST_POLL_DURATION: Duration = Duration::from_millis(100);
-static SLOW_POLL_DURATION: Duration = Duration::from_secs(10);
+static FAST_POLL_DURATION: Duration = Duration::from_millis(50);
+static IDLE_POLL_DURATION: Duration = Duration::from_millis(250);
 
 ///
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +30,7 @@ pub enum InputEvent {
 ///
 #[derive(Clone)]
 pub struct Input {
-	desired_state: Arc<NotifiableMutex<bool>>,
+	desired_state: Arc<(Mutex<bool>, Condvar)>,
 	current_state: Arc<AtomicBool>,
 	receiver: Receiver<InputEvent>,
 	aborted: Arc<AtomicBool>,
@@ -42,7 +41,8 @@ impl Input {
 	pub fn new() -> Self {
 		let (tx, rx) = unbounded();
 
-		let desired_state = Arc::new(NotifiableMutex::new(true));
+		let desired_state =
+			Arc::new((Mutex::new(true), Condvar::new()));
 		let current_state = Arc::new(AtomicBool::new(true));
 		let aborted = Arc::new(AtomicBool::new(false));
 
@@ -74,17 +74,23 @@ impl Input {
 
 	///
 	pub fn set_polling(&self, enabled: bool) {
-		self.desired_state.set_and_notify(enabled);
+		if let Ok(mut guard) = self.desired_state.0.lock() {
+			*guard = enabled;
+			self.desired_state.1.notify_all();
+		}
 	}
 
 	fn shall_poll(&self) -> bool {
-		self.desired_state.get()
+		self.desired_state
+			.0
+			.lock()
+			.map_or(true, |guard| *guard)
 	}
 
 	///
 	pub fn is_state_changing(&self) -> bool {
 		self.shall_poll()
-			!= self.current_state.load(Ordering::Relaxed)
+			!= self.current_state.load(Ordering::Acquire)
 	}
 
 	pub fn is_aborted(&self) -> bool {
@@ -100,23 +106,27 @@ impl Input {
 	}
 
 	fn input_loop(
-		arc_desired: &Arc<NotifiableMutex<bool>>,
+		arc_desired: &Arc<(Mutex<bool>, Condvar)>,
 		arc_current: &Arc<AtomicBool>,
 		tx: &Sender<InputEvent>,
 	) -> Result<()> {
-		let mut poll_duration = SLOW_POLL_DURATION;
+		let mut poll_duration = IDLE_POLL_DURATION;
 		loop {
-			if arc_desired.get() {
-				if !arc_current.load(Ordering::Relaxed) {
-					log::info!("input polling resumed");
+			let desired = arc_desired
+				.0
+				.lock()
+				.map_or(true, |guard| *guard);
 
+			if desired {
+				if !arc_current.load(Ordering::Acquire) {
+					log::info!("input polling resumed");
 					tx.send(InputEvent::State(InputState::Polling))?;
 				}
-				arc_current.store(true, Ordering::Relaxed);
+				arc_current.store(true, Ordering::Release);
 
 				if let Some(e) = Self::poll(poll_duration)? {
-					// windows sends key release too; ignore release while
-					// preserving key repeat for terminals that emit it
+					// Windows sends key release too; ignore release while
+					// preserving key repeat for terminals that emit it.
 					if let Key(key) = e {
 						if !matches!(
 							key.kind,
@@ -127,23 +137,26 @@ impl Input {
 					}
 
 					tx.send(InputEvent::Input(e))?;
-					//Note: right after an input event we might have a reason to stop
-					// polling (external editor opening) so lets do a quick poll until the next input
-					// this fixes https://github.com/gitui-org/gitui/issues/1506
 					poll_duration = FAST_POLL_DURATION;
 				} else {
-					poll_duration = SLOW_POLL_DURATION;
+					poll_duration = IDLE_POLL_DURATION;
 				}
 			} else {
-				if arc_current.load(Ordering::Relaxed) {
+				if arc_current.load(Ordering::Acquire) {
 					log::info!("input polling suspended");
-
 					tx.send(InputEvent::State(InputState::Paused))?;
 				}
 
-				arc_current.store(false, Ordering::Relaxed);
+				arc_current.store(false, Ordering::Release);
 
-				arc_desired.wait(true);
+				if let Ok(mut guard) = arc_desired.0.lock() {
+					while !*guard {
+						guard = match arc_desired.1.wait(guard) {
+							Ok(g) => g,
+							Err(poisoned) => poisoned.into_inner(),
+						};
+					}
+				}
 			}
 		}
 	}

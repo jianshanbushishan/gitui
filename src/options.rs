@@ -1,5 +1,6 @@
 use crate::{
-	args::get_app_config_path, components::DiffMode, i18n::UiLanguage,
+	args::get_app_config_path, components::DiffMode,
+	i18n::UiLanguage, ui::style::ThemePreset,
 };
 use anyhow::{bail, Result};
 use asyncgit::sync::{
@@ -15,7 +16,7 @@ use std::{
 	cell::RefCell,
 	fs::{self, File},
 	io::{Read, Write},
-	path::PathBuf,
+	path::{Path, PathBuf},
 	rc::Rc,
 };
 
@@ -59,6 +60,7 @@ impl ExternalDiffTool {
 		ExternalDiffCommand {
 			command: command.to_owned(),
 			args: args.into_iter().map(str::to_owned).collect(),
+			terminal: (self == Self::Nvim).then_some(true),
 		}
 	}
 }
@@ -68,6 +70,16 @@ impl ExternalDiffTool {
 pub struct ExternalDiffCommand {
 	pub command: String,
 	pub args: Vec<String>,
+	/// Set `Some(true)` for terminal/TUI viewers (e.g. `nvim`, `vimdiff`) that
+	/// need raw mode released; defaults to `true` only for `ExternalDiffTool::Nvim`.
+	#[serde(default)]
+	pub terminal: Option<bool>,
+}
+
+impl ExternalDiffCommand {
+	pub fn is_terminal(&self, tool: ExternalDiffTool) -> bool {
+		self.terminal.unwrap_or(tool == ExternalDiffTool::Nvim)
+	}
 }
 
 /// Command used to generate a commit message from history and a staged diff on stdin.
@@ -92,49 +104,61 @@ impl AiCommitBackend {
 	pub const ALL: [Self; 3] =
 		[Self::Disabled, Self::Pi, Self::Command];
 
-	pub const fn label(self) -> &'static str {
+	pub fn label(self) -> &'static str {
 		match self {
-			Self::Disabled => "Disabled",
-			Self::Pi => "Pi coding agent",
-			Self::Command => "Custom command",
+			Self::Disabled => crate::i18n::tr("Disabled", "已禁用"),
+			Self::Pi => {
+				crate::i18n::tr("Pi coding agent", "Pi 编程助手")
+			}
+			Self::Command => {
+				crate::i18n::tr("Custom command", "自定义命令")
+			}
 		}
 	}
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 struct ExternalDiffTools {
 	pub beyondcompare: Option<ExternalDiffCommand>,
 	pub nvim: Option<ExternalDiffCommand>,
 	pub vscode: Option<ExternalDiffCommand>,
 }
 
-/// Global config options loaded from ~/.config/gitui/config.ron
+/// Unified global configuration stored in `~/.config/gitui/config.ron`.
 #[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
 #[allow(clippy::struct_field_names)]
-struct GlobalOptions {
+struct GlobalConfig {
 	pub external_diff_tool: Option<ExternalDiffTool>,
 	pub external_diff_tools: Option<ExternalDiffTools>,
 	pub ai_commit_backend: Option<AiCommitBackend>,
 	pub ai_commit_command: Option<AiCommitCommand>,
+	pub diff: DiffOptions,
+	pub status_show_untracked: Option<ShowUntrackedFilesConfig>,
+	pub diff_mode: DiffMode,
+	pub mouse_support: bool,
 	pub ui_language: Option<UiLanguage>,
+	pub theme_preset: ThemePreset,
 	pub status_left_ratio: Option<u16>,
 	pub log_left_ratio: Option<u16>,
 	pub detail_left_ratio: Option<u16>,
 	/// Max recursion depth of the directory tree shown in the Files
-	/// preview when a folder is focused (`eza --tree --level=N`).
-	/// Defaults to 2; clamped to `[1, 10]`.
+	/// preview when a folder is focused. Defaults to 2; clamped to `[1, 10]`.
 	pub preview_tree_depth: Option<u16>,
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+/// Legacy schema for `~/.config/gitui/options.ron`, read once during automatic
+/// migration into `config.ron` and then backed up to `options.ron.bak`.
+#[derive(Default, Clone, Deserialize)]
 #[serde(default)]
-struct GlobalPreferences {
+struct LegacyOptionsFile {
 	external_diff_tool: Option<ExternalDiffTool>,
 	ai_commit_backend: Option<AiCommitBackend>,
-	diff: DiffOptions,
+	diff: Option<DiffOptions>,
 	status_show_untracked: Option<ShowUntrackedFilesConfig>,
-	diff_mode: DiffMode,
-	mouse_support: bool,
+	diff_mode: Option<DiffMode>,
+	mouse_support: Option<bool>,
 	ui_language: Option<UiLanguage>,
 	status_left_ratio: Option<u16>,
 	log_left_ratio: Option<u16>,
@@ -143,7 +167,7 @@ struct GlobalPreferences {
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct OptionsData {
+struct RepoLocalState {
 	pub tab: usize,
 	pub commit_msgs: Vec<String>,
 	pub commit_draft: Option<String>,
@@ -151,25 +175,34 @@ struct OptionsData {
 }
 
 const COMMIT_MSG_HISTORY_LENGTH: usize = 20;
+const MIN_SPLIT_RATIO: u16 = 15;
+const MAX_SPLIT_RATIO: u16 = 75;
+
+const fn clamp_ratio(ratio: u16) -> u16 {
+	if ratio < MIN_SPLIT_RATIO {
+		MIN_SPLIT_RATIO
+	} else if ratio > MAX_SPLIT_RATIO {
+		MAX_SPLIT_RATIO
+	} else {
+		ratio
+	}
+}
 
 const fn adjust_ratio(current: u16, delta: i16) -> u16 {
-	let adjusted = current.saturating_add_signed(delta);
-	if adjusted < 15 {
-		15
-	} else if adjusted > 75 {
-		75
-	} else {
-		adjusted
-	}
+	clamp_ratio(current.saturating_add_signed(delta))
 }
 
 #[derive(Clone)]
 pub struct Options {
 	repo: RepoPathRef,
-	data: OptionsData,
-	preferences: GlobalPreferences,
-	global: GlobalOptions,
+	data: RepoLocalState,
+	config: GlobalConfig,
 	config_dir: Option<PathBuf>,
+	config_corrupt: bool,
+	startup_warning: Option<String>,
+	pending_status_ratio: Option<u16>,
+	pending_log_ratio: Option<u16>,
+	pending_detail_ratio: Option<u16>,
 	#[cfg(test)]
 	_test_dir: Option<Rc<tempfile::TempDir>>,
 }
@@ -182,9 +215,13 @@ impl Options {
 		Self {
 			repo: RefCell::new(dir.path().to_path_buf().into()),
 			data: Default::default(),
-			preferences: GlobalPreferences::default(),
-			global: GlobalOptions::default(),
+			config: GlobalConfig::default(),
 			config_dir: Some(dir.path().join("config")),
+			config_corrupt: false,
+			startup_warning: None,
+			pending_status_ratio: None,
+			pending_log_ratio: None,
+			pending_detail_ratio: None,
 			_test_dir: Some(dir),
 		}
 	}
@@ -202,50 +239,69 @@ impl Options {
 		config_dir: Option<PathBuf>,
 	) -> SharedOptions {
 		let mut options = Self {
-			data: Self::read(&repo).unwrap_or_default(),
+			data: Self::read_repo_state(&repo).unwrap_or_default(),
 			repo,
-			preferences: GlobalPreferences::default(),
-			global: GlobalOptions::default(),
+			config: GlobalConfig::default(),
 			config_dir,
+			config_corrupt: false,
+			startup_warning: None,
+			pending_status_ratio: None,
+			pending_log_ratio: None,
+			pending_detail_ratio: None,
 			#[cfg(test)]
 			_test_dir: None,
 		};
-		if let Ok(global) = options.read_global() {
-			options.global = global;
+
+		if let Err(err) = options.migrate_legacy_options_if_needed() {
+			log::warn!("legacy options.ron migration failed: {err}");
 		}
-		match options.read_preferences() {
-			Ok(preferences) => options.preferences = preferences,
+
+		match options.read_config() {
+			Ok(cfg) => options.config = cfg,
 			Err(error) => {
-				log::error!("global options read error: {error}");
+				log::error!("global config.ron read error: {error}");
+				options.config_corrupt = true;
+				options.startup_warning = Some(format!(
+					"{}: {error}",
+					crate::i18n::tr(
+						"config.ron parse error (using defaults)",
+						"config.ron 解析失败（已回退默认配置）"
+					)
+				));
 			}
 		}
+
 		Rc::new(RefCell::new(options))
 	}
 
+	pub const fn take_startup_warning(&mut self) -> Option<String> {
+		self.startup_warning.take()
+	}
+
 	pub fn external_diff_tool(&self) -> ExternalDiffTool {
-		self.preferences
-			.external_diff_tool
-			.or(self.global.external_diff_tool)
-			.unwrap_or_default()
+		self.config.external_diff_tool.unwrap_or_default()
 	}
 
 	pub fn set_external_diff_tool(&mut self, tool: ExternalDiffTool) {
-		self.update_preferences(|preferences| {
-			preferences.external_diff_tool = Some(tool);
+		self.update_config(|cfg| {
+			cfg.external_diff_tool = Some(tool);
 		});
 	}
 
 	pub fn external_diff_command(
 		&self,
 	) -> Result<ExternalDiffCommand> {
-		let path = self.global_file("config.ron")?;
-		let global = if path.try_exists()? {
-			self.read_global()?
-		} else {
-			GlobalOptions::default()
+		let global = match self.read_config() {
+			Ok(cfg) => cfg,
+			Err(err) => {
+				if self.config_corrupt {
+					return Err(err);
+				}
+				self.config.clone()
+			}
 		};
 		let tool = self
-			.preferences
+			.config
 			.external_diff_tool
 			.or(global.external_diff_tool)
 			.unwrap_or_default();
@@ -261,18 +317,15 @@ impl Options {
 	}
 
 	pub fn ai_commit_backend(&self) -> AiCommitBackend {
-		self.preferences
-			.ai_commit_backend
-			.or(self.global.ai_commit_backend)
-			.unwrap_or_default()
+		self.config.ai_commit_backend.unwrap_or_default()
 	}
 
 	pub fn set_ai_commit_backend(
 		&mut self,
 		backend: AiCommitBackend,
 	) {
-		self.update_preferences(|preferences| {
-			preferences.ai_commit_backend = Some(backend);
+		self.update_config(|cfg| {
+			cfg.ai_commit_backend = Some(backend);
 		});
 	}
 
@@ -281,6 +334,8 @@ impl Options {
 			AiCommitBackend::Disabled => {
 				bail!("AI commit message generation is disabled")
 			}
+			// Prompt + recent history + staged diff are supplied via stdin by
+			// `ai_commit::build_input`; do not duplicate PROMPT in CLI args.
 			AiCommitBackend::Pi => Ok(AiCommitCommand {
 				command: "pi".to_owned(),
 				args: [
@@ -292,19 +347,13 @@ impl Options {
 					"--no-prompt-templates",
 					"--no-context-files",
 					"--no-approve",
-					crate::ai_commit::PROMPT,
 				]
 				.into_iter()
 				.map(str::to_owned)
 				.collect(),
 			}),
 			AiCommitBackend::Command => {
-				let path = self.global_file("config.ron")?;
-				let global = if path.try_exists()? {
-					self.read_global()?
-				} else {
-					GlobalOptions::default()
-				};
+				let global = self.read_config()?;
 				let command = global
 					.ai_commit_command
 					.ok_or_else(|| anyhow::anyhow!(
@@ -323,7 +372,7 @@ impl Options {
 			return;
 		}
 		self.data.tab = tab;
-		self.save();
+		self.save_repo_state();
 	}
 
 	pub const fn current_tab(&self) -> usize {
@@ -331,77 +380,79 @@ impl Options {
 	}
 
 	pub const fn diff_options(&self) -> DiffOptions {
-		self.preferences.diff
+		self.config.diff
 	}
 
 	pub const fn status_show_untracked(
 		&self,
 	) -> Option<ShowUntrackedFilesConfig> {
-		self.preferences.status_show_untracked
+		self.config.status_show_untracked
 	}
 
 	pub fn set_status_show_untracked(
 		&mut self,
 		value: Option<ShowUntrackedFilesConfig>,
 	) {
-		self.update_preferences(|preferences| {
-			preferences.status_show_untracked = value;
+		self.update_config(|cfg| {
+			cfg.status_show_untracked = value;
 		});
 	}
 
 	pub fn diff_context_change(&mut self, increase: bool) {
-		self.update_preferences(|preferences| {
-			preferences.diff.context = if increase {
-				preferences.diff.context.saturating_add(1)
+		self.update_config(|cfg| {
+			cfg.diff.context = if increase {
+				cfg.diff.context.saturating_add(1)
 			} else {
-				preferences.diff.context.saturating_sub(1)
+				cfg.diff.context.saturating_sub(1)
 			};
 		});
 	}
 
 	pub fn diff_hunk_lines_change(&mut self, increase: bool) {
-		self.update_preferences(|preferences| {
-			preferences.diff.interhunk_lines = if increase {
-				preferences.diff.interhunk_lines.saturating_add(1)
+		self.update_config(|cfg| {
+			cfg.diff.interhunk_lines = if increase {
+				cfg.diff.interhunk_lines.saturating_add(1)
 			} else {
-				preferences.diff.interhunk_lines.saturating_sub(1)
+				cfg.diff.interhunk_lines.saturating_sub(1)
 			};
 		});
 	}
 
 	pub fn diff_toggle_whitespace(&mut self) {
-		self.update_preferences(|preferences| {
-			preferences.diff.ignore_whitespace =
-				!preferences.diff.ignore_whitespace;
+		self.update_config(|cfg| {
+			cfg.diff.ignore_whitespace = !cfg.diff.ignore_whitespace;
 		});
 	}
 
 	pub const fn diff_mode(&self) -> DiffMode {
-		self.preferences.diff_mode
+		self.config.diff_mode
+	}
+
+	pub fn set_diff_mode(&mut self, mode: DiffMode) {
+		self.update_config(|cfg| {
+			cfg.diff_mode = mode;
+		});
 	}
 
 	pub const fn mouse_support(&self) -> bool {
-		self.preferences.mouse_support
+		self.config.mouse_support
 	}
 
 	pub fn toggle_mouse_support(&mut self) -> bool {
-		let next = !self.preferences.mouse_support;
-		self.update_preferences(|preferences| {
-			preferences.mouse_support = next;
+		let next = !self.config.mouse_support;
+		self.update_config(|cfg| {
+			cfg.mouse_support = next;
 		});
 		next
 	}
 
 	pub fn ui_language(&self) -> UiLanguage {
-		self.preferences
-			.ui_language
-			.or(self.global.ui_language)
-			.unwrap_or_default()
+		self.config.ui_language.unwrap_or_default()
 	}
 
 	pub fn set_ui_language(&mut self, language: UiLanguage) {
-		self.update_preferences(|preferences| {
-			preferences.ui_language = Some(language);
+		self.update_config(|cfg| {
+			cfg.ui_language = Some(language);
 		});
 		crate::i18n::set_current_language(language);
 	}
@@ -412,99 +463,121 @@ impl Options {
 		next
 	}
 
+	pub const fn theme_preset(&self) -> ThemePreset {
+		self.config.theme_preset
+	}
+
+	pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+		self.update_config(|cfg| {
+			cfg.theme_preset = preset;
+		});
+	}
+
 	pub fn status_left_ratio(&self) -> u16 {
-		self.preferences
+		self.config
 			.status_left_ratio
-			.or(self.global.status_left_ratio)
-			.map_or(50, |r| r.clamp(10, 90))
+			.map_or(50, clamp_ratio)
 	}
 
 	pub fn adjust_status_left_ratio(&mut self, delta: i16) -> u16 {
-		let current = self.status_left_ratio();
-		let next = adjust_ratio(current, delta);
-		self.update_preferences(|preferences| {
-			preferences.status_left_ratio = Some(next);
+		let next = adjust_ratio(self.status_left_ratio(), delta);
+		self.pending_status_ratio = None;
+		self.update_config(|cfg| {
+			cfg.status_left_ratio = Some(next);
 		});
 		next
 	}
 
 	/// Update the status split ratio in-memory (for live mouse drag
 	/// without writing to disk on every pointer event).
-	pub fn set_status_left_ratio_preview(&mut self, ratio: u16) -> u16 {
-		let clamped = ratio.clamp(15, 75);
-		self.preferences.status_left_ratio = Some(clamped);
+	pub const fn set_status_left_ratio_preview(
+		&mut self,
+		ratio: u16,
+	) -> u16 {
+		let clamped = clamp_ratio(ratio);
+		self.config.status_left_ratio = Some(clamped);
+		self.pending_status_ratio = Some(clamped);
 		clamped
 	}
 
 	pub fn log_left_ratio(&self) -> u16 {
-		self.preferences
-			.log_left_ratio
-			.or(self.global.log_left_ratio)
-			.map_or(60, |r| r.clamp(10, 90))
+		self.config.log_left_ratio.map_or(60, clamp_ratio)
 	}
 
 	pub fn adjust_log_left_ratio(&mut self, delta: i16) -> u16 {
-		let current = self.log_left_ratio();
-		let next = adjust_ratio(current, delta);
-		self.update_preferences(|preferences| {
-			preferences.log_left_ratio = Some(next);
+		let next = adjust_ratio(self.log_left_ratio(), delta);
+		self.pending_log_ratio = None;
+		self.update_config(|cfg| {
+			cfg.log_left_ratio = Some(next);
 		});
 		next
 	}
 
-	pub fn set_log_left_ratio_preview(&mut self, ratio: u16) -> u16 {
-		let clamped = ratio.clamp(15, 75);
-		self.preferences.log_left_ratio = Some(clamped);
+	pub const fn set_log_left_ratio_preview(
+		&mut self,
+		ratio: u16,
+	) -> u16 {
+		let clamped = clamp_ratio(ratio);
+		self.config.log_left_ratio = Some(clamped);
+		self.pending_log_ratio = Some(clamped);
 		clamped
 	}
 
 	pub fn detail_left_ratio(&self) -> u16 {
-		self.preferences
+		self.config
 			.detail_left_ratio
-			.or(self.global.detail_left_ratio)
-			.map_or(50, |r| r.clamp(10, 90))
+			.map_or(50, clamp_ratio)
 	}
 
 	pub fn adjust_detail_left_ratio(&mut self, delta: i16) -> u16 {
-		let current = self.detail_left_ratio();
-		let next = adjust_ratio(current, delta);
-		self.update_preferences(|preferences| {
-			preferences.detail_left_ratio = Some(next);
+		let next = adjust_ratio(self.detail_left_ratio(), delta);
+		self.pending_detail_ratio = None;
+		self.update_config(|cfg| {
+			cfg.detail_left_ratio = Some(next);
 		});
 		next
 	}
 
-	pub fn set_detail_left_ratio_preview(&mut self, ratio: u16) -> u16 {
-		let clamped = ratio.clamp(15, 75);
-		self.preferences.detail_left_ratio = Some(clamped);
+	pub const fn set_detail_left_ratio_preview(
+		&mut self,
+		ratio: u16,
+	) -> u16 {
+		let clamped = clamp_ratio(ratio);
+		self.config.detail_left_ratio = Some(clamped);
+		self.pending_detail_ratio = Some(clamped);
 		clamped
 	}
 
-	/// Persist the current global preferences to disk (used after a
-	/// live mouse-drag resize completes).
+	/// Persist only the fields modified by live preview drags so concurrent
+	/// `gitui` instances cannot have unrelated settings overwritten.
 	pub fn save_preferences_now(&mut self) {
-		let current = self.preferences.clone();
-		self.update_preferences(|preferences| {
-			*preferences = current;
+		let status = self.pending_status_ratio.take();
+		let log = self.pending_log_ratio.take();
+		let detail = self.pending_detail_ratio.take();
+		if status.is_none() && log.is_none() && detail.is_none() {
+			return;
+		}
+		self.update_config(|cfg| {
+			if let Some(r) = status {
+				cfg.status_left_ratio = Some(r);
+			}
+			if let Some(r) = log {
+				cfg.log_left_ratio = Some(r);
+			}
+			if let Some(r) = detail {
+				cfg.detail_left_ratio = Some(r);
+			}
 		});
 	}
 
 	/// Recursion depth for the directory tree shown in the Files preview
-	/// when a folder is focused. Defaults to 2; clamped to `[1, 10]` so a
-	/// misconfigured value can't flood the preview pane. The clamp also
-	/// guarantees the `u16` fits in a `u8` without truncation.
+	/// when a folder is focused. Defaults to 2; clamped to `[1, 10]`.
 	pub fn preview_tree_depth(&self) -> u8 {
 		let depth = self
-			.global
+			.config
 			.preview_tree_depth
-			.map_or(2u16, |d| d.clamp(1, 10));
+			.map_or(2_u16, |d| d.clamp(1, 10));
 		u8::try_from(depth).unwrap_or(2)
-	}
-
-	pub fn set_diff_mode(&mut self, mode: DiffMode) {
-		self.update_preferences(|preferences| {
-			preferences.diff_mode = mode;
-		});
 	}
 
 	pub fn add_commit_msg(&mut self, msg: &str) {
@@ -513,7 +586,7 @@ impl Options {
 		{
 			self.data.commit_msgs.remove(0);
 		}
-		self.save();
+		self.save_repo_state();
 	}
 
 	pub const fn has_commit_msg_history(&self) -> bool {
@@ -545,22 +618,32 @@ impl Options {
 		self.data.commit_draft_cursor
 	}
 
+	/// Atomically persist both draft text and cursor position in a single write.
+	pub fn set_commit_draft_with_cursor(
+		&mut self,
+		msg: Option<String>,
+		cursor: Option<(u16, u16)>,
+	) {
+		let msg = msg.filter(|s| !s.is_empty());
+		self.data.commit_draft_cursor =
+			if msg.is_some() { cursor } else { None };
+		self.data.commit_draft = msg;
+		self.save_repo_state();
+	}
+
 	/// Set the draft message. When `msg` is `None` or empty, both the
-	/// draft text and its saved cursor are cleared — they are treated
-	/// as a single logical unit so a stale cursor can never outlive its
-	/// text.
+	/// draft text and its saved cursor are cleared.
 	pub fn set_commit_draft(&mut self, msg: Option<String>) {
 		let msg = msg.filter(|s| !s.is_empty());
 		if msg.is_none() {
 			self.data.commit_draft_cursor = None;
 		}
 		self.data.commit_draft = msg;
-		self.save();
+		self.save_repo_state();
 	}
 
-	/// Set the draft cursor. Should only be called alongside a
-	/// non-empty `set_commit_draft`; clearing the draft text already
-	/// clears the cursor.
+	/// Set the draft cursor. Clearing the draft text already clears the cursor.
+	#[cfg(test)]
 	pub fn set_commit_draft_cursor(
 		&mut self,
 		cursor: Option<(u16, u16)>,
@@ -569,19 +652,18 @@ impl Options {
 			return;
 		}
 		self.data.commit_draft_cursor = cursor;
-		self.save();
+		self.save_repo_state();
 	}
 
-	fn save(&self) {
-		if let Err(e) = self.save_failable() {
-			log::error!("options save error: {e}");
+	fn save_repo_state(&self) {
+		if let Err(e) = self.save_repo_state_failable() {
+			log::error!("repo state save error: {e}");
 		}
 	}
 
-	fn read(repo: &RepoPathRef) -> Result<OptionsData> {
-		let dir = Self::options_file(repo)?;
-
-		let mut f = File::open(dir)?;
+	fn read_repo_state(repo: &RepoPathRef) -> Result<RepoLocalState> {
+		let path = Self::repo_state_file(repo)?;
+		let mut f = File::open(path)?;
 		let mut buffer = Vec::new();
 		f.read_to_end(&mut buffer)?;
 		Ok(from_bytes(&buffer)?)
@@ -596,96 +678,184 @@ impl Options {
 			})
 	}
 
-	fn read_global(&self) -> Result<GlobalOptions> {
-		let path = self.global_file("config.ron")?;
-		let mut f = File::open(path)?;
-		let mut buffer = Vec::new();
-		f.read_to_end(&mut buffer)?;
-		Ok(from_bytes(&buffer)?)
-	}
-
-	fn read_preferences(&self) -> Result<GlobalPreferences> {
-		match fs::read(self.global_file("options.ron")?) {
+	fn read_config(&self) -> Result<GlobalConfig> {
+		match fs::read(self.global_file("config.ron")?) {
 			Ok(buffer) => Ok(from_bytes(&buffer)?),
 			Err(error)
 				if error.kind() == std::io::ErrorKind::NotFound =>
 			{
-				Ok(GlobalPreferences::default())
+				Ok(GlobalConfig::default())
 			}
 			Err(error) => Err(error.into()),
 		}
 	}
 
-	fn update_preferences(
-		&mut self,
-		update: impl FnOnce(&mut GlobalPreferences),
-	) {
-		if let Err(error) = self.update_preferences_failable(update) {
-			log::error!("global options save error: {error}");
-		}
-	}
-
-	fn update_preferences_failable(
-		&mut self,
-		update: impl FnOnce(&mut GlobalPreferences),
-	) -> Result<()> {
-		let path = self.global_file("options.ron")?;
-		let dir = path
-			.parent()
-			.ok_or_else(|| anyhow::anyhow!("invalid options path"))?;
+	fn acquire_config_lock(dir: &Path) -> Result<File> {
 		fs::create_dir_all(dir)?;
-		// Lock a stable sidecar: options.ron itself is replaced on each save.
-		// Keep the lock across the entire read/modify/write transaction so
-		// simultaneous instances cannot overwrite each other's changes.
 		let lock = fs::OpenOptions::new()
 			.read(true)
 			.write(true)
 			.create(true)
 			.truncate(false)
-			.open(dir.join("options.lock"))?;
+			.open(dir.join("config.lock"))?;
 		fs2::FileExt::lock_exclusive(&lock)?;
-		let mut preferences = self.read_preferences()?;
-		update(&mut preferences);
+		Ok(lock)
+	}
+
+	fn write_config_atomic(
+		dir: &Path,
+		path: &Path,
+		config: &GlobalConfig,
+	) -> Result<()> {
 		let data =
-			to_string_pretty(&preferences, PrettyConfig::default())?;
+			to_string_pretty(config, PrettyConfig::default())?;
 		let mut file = tempfile::NamedTempFile::new_in(dir)?;
 		file.write_all(data.as_bytes())?;
 		file.as_file().sync_all()?;
 		file.persist(path)?;
-		self.preferences = preferences;
 		Ok(())
 	}
 
-	fn save_failable(&self) -> Result<()> {
-		let dir = Self::options_file(&self.repo)?;
+	/// One-time migration: merge legacy `options.ron` into `config.ron` and
+	/// back up the old file to `options.ron.bak`.
+	fn migrate_legacy_options_if_needed(&self) -> Result<()> {
+		let Ok(legacy_path) = self.global_file("options.ron") else {
+			return Ok(());
+		};
+		if !legacy_path.try_exists()? {
+			return Ok(());
+		}
 
-		let mut file = File::create(dir)?;
+		let config_path = self.global_file("config.ron")?;
+		let dir = config_path
+			.parent()
+			.ok_or_else(|| anyhow::anyhow!("invalid config path"))?;
+		let _lock = Self::acquire_config_lock(dir)?;
+
+		// Re-check under the lock in case another instance migrated first.
+		if !legacy_path.try_exists()? {
+			return Ok(());
+		}
+
+		let legacy_bytes = fs::read(&legacy_path)?;
+		let legacy: LegacyOptionsFile = ron::Options::default()
+			.with_default_extension(
+				ron::extensions::Extensions::IMPLICIT_SOME,
+			)
+			.from_bytes(&legacy_bytes)?;
+		let mut merged = self.read_config()?;
+
+		if legacy.external_diff_tool.is_some() {
+			merged.external_diff_tool = legacy.external_diff_tool;
+		}
+		if legacy.ai_commit_backend.is_some() {
+			merged.ai_commit_backend = legacy.ai_commit_backend;
+		}
+		if let Some(diff) = legacy.diff {
+			merged.diff = diff;
+		}
+		if legacy.status_show_untracked.is_some() {
+			merged.status_show_untracked =
+				legacy.status_show_untracked;
+		}
+		if let Some(diff_mode) = legacy.diff_mode {
+			merged.diff_mode = diff_mode;
+		}
+		if let Some(mouse_support) = legacy.mouse_support {
+			merged.mouse_support = mouse_support;
+		}
+		if legacy.ui_language.is_some() {
+			merged.ui_language = legacy.ui_language;
+		}
+		if legacy.status_left_ratio.is_some() {
+			merged.status_left_ratio = legacy.status_left_ratio;
+		}
+		if legacy.log_left_ratio.is_some() {
+			merged.log_left_ratio = legacy.log_left_ratio;
+		}
+		if legacy.detail_left_ratio.is_some() {
+			merged.detail_left_ratio = legacy.detail_left_ratio;
+		}
+
+		Self::write_config_atomic(dir, &config_path, &merged)?;
+
+		let backup_path = dir.join("options.ron.bak");
+		if backup_path.try_exists()? {
+			let _ = fs::remove_file(&backup_path);
+		}
+		fs::rename(&legacy_path, &backup_path)?;
+		log::info!(
+			"Migrated legacy options.ron into config.ron (backup at {})",
+			backup_path.display()
+		);
+		Ok(())
+	}
+
+	fn update_config(
+		&mut self,
+		mut update: impl FnMut(&mut GlobalConfig),
+	) {
+		if self.config_corrupt {
+			// Apply in memory for the current session without clobbering the
+			// user's unparseable config.ron on disk.
+			update(&mut self.config);
+			return;
+		}
+		if let Err(error) = self.update_config_failable(&mut update) {
+			log::error!("global config.ron save error: {error}");
+			// Still apply in memory so the active session reflects the toggle.
+			update(&mut self.config);
+		}
+	}
+
+	fn update_config_failable(
+		&mut self,
+		mut update: impl FnMut(&mut GlobalConfig),
+	) -> Result<()> {
+		let path = self.global_file("config.ron")?;
+		let dir = path
+			.parent()
+			.ok_or_else(|| anyhow::anyhow!("invalid config path"))?;
+		// Lock a stable sidecar: config.ron itself is atomically replaced on save.
+		let _lock = Self::acquire_config_lock(dir)?;
+		let mut config = self.read_config()?;
+		update(&mut config);
+		Self::write_config_atomic(dir, &path, &config)?;
+		self.config = config;
+		Ok(())
+	}
+
+	fn save_repo_state_failable(&self) -> Result<()> {
+		let path = Self::repo_state_file(&self.repo)?;
+		let parent = path
+			.parent()
+			.ok_or_else(|| anyhow::anyhow!("invalid repo state path"))?;
 		let data =
 			to_string_pretty(&self.data, PrettyConfig::default())?;
+		let mut file = tempfile::NamedTempFile::new_in(parent)?;
 		file.write_all(data.as_bytes())?;
-
+		file.persist(path)?;
 		Ok(())
 	}
 
-	fn options_file(repo: &RepoPathRef) -> Result<PathBuf> {
+	fn repo_state_file(repo: &RepoPathRef) -> Result<PathBuf> {
 		let dir = repo_dir(&repo.borrow())?;
-		let dir = dir.join("gitui");
-		Ok(dir)
+		Ok(dir.join("gitui"))
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{Options, OptionsData};
-	use crate::app::Environment;
+	use super::{Options, RepoLocalState};
+	use crate::{app::Environment, ui::style::ThemePreset};
 	use asyncgit::sync::RepoPath;
 	use std::cell::RefCell;
 	use tempfile::TempDir;
 
 	#[test]
 	fn external_diff_example_and_defaults() {
-		use super::{ExternalDiffTool, GlobalOptions};
-		let config: GlobalOptions =
+		use super::{ExternalDiffTool, GlobalConfig};
+		let config: GlobalConfig =
 			ron::from_str(include_str!("../external-diff.ron"))
 				.unwrap();
 		assert_eq!(
@@ -701,15 +871,21 @@ mod tests {
 			beyondcompare,
 			ExternalDiffTool::BeyondCompare.default_command()
 		);
+		let nvim = tools.nvim.unwrap();
 		assert_eq!(
-			tools.nvim.unwrap(),
-			ExternalDiffTool::Nvim.default_command()
+			nvim.command,
+			ExternalDiffTool::Nvim.default_command().command
 		);
+		assert_eq!(
+			nvim.args,
+			ExternalDiffTool::Nvim.default_command().args
+		);
+		assert!(nvim.is_terminal(ExternalDiffTool::Nvim));
 		assert_eq!(
 			tools.vscode.unwrap(),
 			ExternalDiffTool::Vscode.default_command()
 		);
-		let old: GlobalOptions =
+		let old: GlobalConfig =
 			ron::from_str("(status_left_ratio: Some(40))").unwrap();
 		assert_eq!(old.external_diff_tool, None);
 		assert!(old.external_diff_tools.is_none());
@@ -740,9 +916,9 @@ mod tests {
 	#[test]
 	fn ai_commit_configuration_and_default_command() {
 		use super::{
-			AiCommitBackend, AiCommitCommand, GlobalOptions,
+			AiCommitBackend, AiCommitCommand, GlobalConfig,
 		};
-		let config: GlobalOptions = ron::from_str(
+		let config: GlobalConfig = ron::from_str(
 			r#"(
 				ai_commit_backend: Some(Command),
 				ai_commit_command: Some((
@@ -773,6 +949,10 @@ mod tests {
 		assert_eq!(command.command, "pi");
 		assert!(command.args.contains(&"--print".to_owned()));
 		assert!(command.args.contains(&"--no-tools".to_owned()));
+		// PROMPT is sent on stdin by ai_commit::build_input, never duplicated in args.
+		assert!(!command
+			.args
+			.contains(&crate::ai_commit::PROMPT.to_owned()));
 	}
 
 	#[test]
@@ -793,6 +973,93 @@ mod tests {
 				.borrow()
 				.ai_commit_backend(),
 			AiCommitBackend::Pi
+		);
+	}
+
+	#[test]
+	fn migrates_legacy_options_ron_into_config_ron_and_backs_up() {
+		use super::{AiCommitBackend, ExternalDiffTool};
+		use crate::components::DiffMode;
+
+		let td = TempDir::new().unwrap();
+		init_repo(&td);
+		let config_dir = td.path().join("config");
+		std::fs::create_dir_all(&config_dir).unwrap();
+
+		std::fs::write(
+			config_dir.join("config.ron"),
+			"(preview_tree_depth: Some(4), ai_commit_command: Some((command: \"custom-ai\", args: [\"--fast\"])))",
+		)
+		.unwrap();
+		std::fs::write(
+			config_dir.join("options.ron"),
+			"(external_diff_tool: Some(Vscode), ai_commit_backend: Some(Command), diff_mode: Unified, mouse_support: true, status_left_ratio: Some(38))",
+		)
+		.unwrap();
+
+		let repo =
+			RefCell::new(RepoPath::Path(td.path().to_path_buf()));
+		let opts = Options::with_config_dir(
+			repo.clone(),
+			Some(config_dir.clone()),
+		);
+		{
+			let o = opts.borrow();
+			assert_eq!(
+				o.external_diff_tool(),
+				ExternalDiffTool::Vscode
+			);
+			assert_eq!(
+				o.ai_commit_backend(),
+				AiCommitBackend::Command
+			);
+			assert_eq!(o.ai_commit_command().unwrap().command, "custom-ai");
+			assert_eq!(o.diff_mode(), DiffMode::Unified);
+			assert!(o.mouse_support());
+			assert_eq!(o.status_left_ratio(), 38);
+			assert_eq!(o.preview_tree_depth(), 4);
+		}
+
+		// Legacy file moved to .bak and config.ron is unified.
+		assert!(!config_dir.join("options.ron").exists());
+		assert!(config_dir.join("options.ron.bak").exists());
+
+		// Second open is idempotent and reads directly from unified config.ron.
+		let opts2 = Options::with_config_dir(repo, Some(config_dir));
+		assert_eq!(
+			opts2.borrow().external_diff_tool(),
+			ExternalDiffTool::Vscode
+		);
+		assert_eq!(opts2.borrow().preview_tree_depth(), 4);
+	}
+
+	#[test]
+	fn malformed_config_ron_records_warning_and_is_not_overwritten() {
+		let td = TempDir::new().unwrap();
+		init_repo(&td);
+		let config_dir = td.path().join("config");
+		std::fs::create_dir_all(&config_dir).unwrap();
+		let broken = "(this is not valid ron :::";
+		std::fs::write(config_dir.join("config.ron"), broken)
+			.unwrap();
+
+		let repo =
+			RefCell::new(RepoPath::Path(td.path().to_path_buf()));
+		let opts = Options::with_config_dir(
+			repo,
+			Some(config_dir.clone()),
+		);
+		assert!(opts.borrow_mut().take_startup_warning().is_some());
+		// Updating in-memory preference must not overwrite the user's broken file.
+		opts.borrow_mut().set_theme_preset(ThemePreset::HighContrast);
+		assert_eq!(
+			opts.borrow().theme_preset(),
+			ThemePreset::HighContrast
+		);
+		assert_eq!(
+			std::fs::read_to_string(config_dir.join("config.ron"))
+				.unwrap(),
+			broken
 		);
 	}
 
@@ -871,11 +1138,11 @@ mod tests {
 			assert_eq!(diff.interhunk_lines, 1);
 			assert_eq!(options.status_left_ratio(), 41);
 		}
-		let first_state = Options::read(&RefCell::new(
+		let first_state = Options::read_repo_state(&RefCell::new(
 			first_dir.path().to_path_buf().into(),
 		));
 		assert!(first_state.is_err());
-		let second_state = Options::read(&RefCell::new(
+		let second_state = Options::read_repo_state(&RefCell::new(
 			second_dir.path().to_path_buf().into(),
 		))
 		.unwrap();
@@ -891,13 +1158,15 @@ mod tests {
 		.unwrap();
 		assert!(!saved_state.contains("ai_commit_backend"));
 		assert!(!saved_state.contains("diff_mode"));
-		assert_eq!(
-			std::fs::read_to_string(
-				config_dir.path().join("config.ron")
-			)
-			.unwrap(),
-			config
-		);
+
+		// Unified config.ron preserves custom command alongside updated preferences.
+		let saved_global = std::fs::read_to_string(
+			config_dir.path().join("config.ron"),
+		)
+		.unwrap();
+		assert!(saved_global.contains("my-agent"));
+		assert!(saved_global.contains("Vscode"));
+		assert!(!config_dir.path().join("options.ron").exists());
 	}
 
 	#[test]
@@ -916,9 +1185,8 @@ mod tests {
 			let mut options = Options::test_env();
 			options.config_dir = Some(first_path);
 			options
-				.update_preferences_failable(|preferences| {
-					preferences.ai_commit_backend =
-						Some(AiCommitBackend::Pi);
+				.update_config_failable(|cfg| {
+					cfg.ai_commit_backend = Some(AiCommitBackend::Pi);
 					first_entered_tx.send(()).unwrap();
 					release_rx
 						.recv_timeout(Duration::from_secs(5))
@@ -934,8 +1202,8 @@ mod tests {
 			options.config_dir = Some(second_path);
 			second_started_tx.send(()).unwrap();
 			options
-				.update_preferences_failable(|preferences| {
-					preferences.external_diff_tool =
+				.update_config_failable(|cfg| {
+					cfg.external_diff_tool =
 						Some(ExternalDiffTool::Vscode);
 					second_entered_tx.send(()).unwrap();
 				})
@@ -955,13 +1223,10 @@ mod tests {
 		assert!(second_was_blocked);
 		let mut options = Options::test_env();
 		options.config_dir = Some(config_dir.path().to_path_buf());
-		let preferences = options.read_preferences().unwrap();
+		let cfg = options.read_config().unwrap();
+		assert_eq!(cfg.ai_commit_backend, Some(AiCommitBackend::Pi));
 		assert_eq!(
-			preferences.ai_commit_backend,
-			Some(AiCommitBackend::Pi)
-		);
-		assert_eq!(
-			preferences.external_diff_tool,
+			cfg.external_diff_tool,
 			Some(ExternalDiffTool::Vscode)
 		);
 	}
@@ -997,8 +1262,6 @@ mod tests {
 		assert_eq!(opts.commit_draft(), None);
 	}
 
-	/// Clearing the draft text must also clear the saved cursor, so a
-	/// stale cursor can never outlive its text.
 	#[test]
 	fn clearing_draft_clears_cursor() {
 		let mut opts = Options::test_env();
@@ -1006,19 +1269,14 @@ mod tests {
 		opts.set_commit_draft_cursor(Some((2, 5)));
 		assert_eq!(opts.commit_draft_cursor(), Some((2, 5)));
 
-		// clearing via empty string clears the cursor too
 		opts.set_commit_draft(Some(String::new()));
 		assert_eq!(opts.commit_draft(), None);
 		assert_eq!(opts.commit_draft_cursor(), None);
 
-		// setting a cursor without a draft text is a no-op
 		opts.set_commit_draft_cursor(Some((1, 1)));
 		assert_eq!(opts.commit_draft_cursor(), None);
 	}
 
-	/// Options files written by older gitui versions lack the
-	/// `commit_draft` field. Deserialization must treat it as `None`
-	/// (via `#[derive(Default)]`), not error.
 	#[test]
 	fn commit_draft_absent_in_old_options_file_defaults_to_none() {
 		let old_ron = r#"(
@@ -1032,16 +1290,12 @@ mod tests {
             commit_msgs: [],
             diff_mode: Unified,
         )"#;
-		let data: OptionsData = ron::from_str(old_ron).unwrap();
+		let data: RepoLocalState = ron::from_str(old_ron).unwrap();
 		assert_eq!(data.commit_draft, None);
 		assert_eq!(data.commit_draft_cursor, None);
 		assert_eq!(data.tab, 1);
 	}
 
-	/// Draft should round-trip through the on-disk options file in a
-	/// real repo, so a fresh `Options` instance picks it up. This
-	/// covers the "reopen gitui after restart" path — both text and
-	/// saved cursor position.
 	#[test]
 	fn commit_draft_persists_to_disk() {
 		let td = TempDir::new().unwrap();
@@ -1050,15 +1304,13 @@ mod tests {
 		let repo =
 			RefCell::new(RepoPath::Path(td.path().to_path_buf()));
 
-		// first instance: set a draft + cursor, which writes to disk
 		let opts1 = Options::new(repo);
-		opts1
-			.borrow_mut()
-			.set_commit_draft(Some("wip: from disk".to_string()));
-		opts1.borrow_mut().set_commit_draft_cursor(Some((1, 3)));
+		opts1.borrow_mut().set_commit_draft_with_cursor(
+			Some("wip: from disk".to_string()),
+			Some((1, 3)),
+		);
 		drop(opts1);
 
-		// second instance over the same repo: should read both back
 		let opts2 = Options::new(RefCell::new(RepoPath::Path(
 			td.path().to_path_buf(),
 		)));
@@ -1071,7 +1323,6 @@ mod tests {
 			Some((1, 3))
 		);
 
-		// clearing also persists (and clears the cursor)
 		opts2.borrow_mut().set_commit_draft(None);
 		drop(opts2);
 
@@ -1082,15 +1333,6 @@ mod tests {
 		assert_eq!(opts3.borrow().commit_draft_cursor(), None);
 	}
 
-	// The two tests below exercise `CommitPopup` (in `popups/commit.rs`)
-	// rather than `Options` directly. They live here because they verify
-	// the draft persistence round-trip — the contract `Options` exposes
-	// to the popup — and `commit.rs` has no `mod tests` of its own.
-	// `init_repo` above is reused by both.
-
-	/// Smoke test that `CommitPopup::open` restores a previously-saved
-	/// draft into the input field in Normal mode. Verifies the wiring
-	/// (draft → input text) without driving the full TUI.
 	#[test]
 	fn commit_popup_open_restores_draft() {
 		use crate::popups::CommitPopup;
@@ -1102,13 +1344,10 @@ mod tests {
 		env.repo =
 			RefCell::new(RepoPath::Path(td.path().to_path_buf()));
 
-		// seed a draft + cursor on disk via the options shared with the popup
-		env.options
-			.borrow_mut()
-			.set_commit_draft(Some("wip: popup restore".to_string()));
-		env.options
-			.borrow_mut()
-			.set_commit_draft_cursor(Some((0, 5)));
+		env.options.borrow_mut().set_commit_draft_with_cursor(
+			Some("wip: popup restore".to_string()),
+			Some((0, 5)),
+		);
 
 		let mut popup = CommitPopup::new(&env);
 		popup.open(None).unwrap();
@@ -1125,10 +1364,6 @@ mod tests {
 		);
 	}
 
-	/// Within a single session, c-q close preserves the in-memory
-	/// draft text but destroys the textarea (resetting cursor to
-	/// 0,0 on re-show). Reopening should restore the cursor that was
-	/// cached at hide time — not just the text.
 	#[test]
 	fn commit_popup_reopen_in_same_session_restores_cursor() {
 		use crate::popups::CommitPopup;
@@ -1142,19 +1377,13 @@ mod tests {
 
 		let mut popup = CommitPopup::new(&env);
 		popup.open(None).unwrap();
-		// type some text and move cursor to (0, 3)
 		popup.text_input_mut().set_text("wip".to_string());
 		popup.text_input_mut().set_cursor(0, 3);
 		assert_eq!(popup.cursor(), Some((0, 3)));
 
-		// simulate c-q: persist draft (saves text + cursor), then the
-		// textarea is hidden. CommitPopup::persist_draft reads the
-		// cursor via input.cursor() which falls back to the cache.
 		popup.persist_draft();
 		popup.hide_for_test();
 
-		// reopen in the same session — input still has text, so we
-		// hit the "same-session reopen" path. Cursor must come back.
 		popup.open(None).unwrap();
 		assert_eq!(popup.get_text(), "wip");
 		assert_eq!(
@@ -1165,25 +1394,32 @@ mod tests {
 	}
 
 	#[test]
-	fn save_preferences_now_persists_preview_ratios() {
+	fn save_preferences_now_persists_preview_ratios_without_clobbering_other_fields()
+	{
+		use super::ExternalDiffTool;
+
 		let td = TempDir::new().unwrap();
 		init_repo(&td);
 		let repo =
 			RefCell::new(RepoPath::Path(td.path().to_path_buf()));
 		let config_dir = Some(td.path().join("config"));
-		let opts = Options::with_config_dir(
+		let opts1 = Options::with_config_dir(
+			repo.clone(),
+			config_dir.clone(),
+		);
+		let opts2 = Options::with_config_dir(
 			repo.clone(),
 			config_dir.clone(),
 		);
 
-		// Seed initial persisted ratios on disk
-		opts.borrow_mut().adjust_status_left_ratio(0);
-		opts.borrow_mut().adjust_log_left_ratio(0);
-		opts.borrow_mut().adjust_detail_left_ratio(0);
+		// Another instance changes external_diff_tool on disk after opts1 loaded.
+		opts2
+			.borrow_mut()
+			.set_external_diff_tool(ExternalDiffTool::Vscode);
 
-		// Simulate live mouse drag updates followed by MouseUp -> save_preferences_now
+		// opts1 drags split ratios and saves: must NOT revert external_diff_tool!
 		{
-			let mut o = opts.borrow_mut();
+			let mut o = opts1.borrow_mut();
 			assert_eq!(o.set_status_left_ratio_preview(35), 35);
 			assert_eq!(o.set_log_left_ratio_preview(42), 42);
 			assert_eq!(o.set_detail_left_ratio_preview(28), 28);
@@ -1193,10 +1429,13 @@ mod tests {
 			assert_eq!(o.detail_left_ratio(), 28);
 		}
 
-		// Reload from disk to verify persistence
 		let reloaded = Options::with_config_dir(repo, config_dir);
 		assert_eq!(reloaded.borrow().status_left_ratio(), 35);
 		assert_eq!(reloaded.borrow().log_left_ratio(), 42);
 		assert_eq!(reloaded.borrow().detail_left_ratio(), 28);
+		assert_eq!(
+			reloaded.borrow().external_diff_tool(),
+			ExternalDiffTool::Vscode
+		);
 	}
 }

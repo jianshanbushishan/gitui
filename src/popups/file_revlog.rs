@@ -12,7 +12,7 @@ use crate::{
 	ui::{
 		draw_scrollbar,
 		style::SharedTheme,
-		Orientation,
+		Orientation, SplitPane, SplitSlot,
 	},
 };
 use anyhow::Result;
@@ -116,6 +116,7 @@ pub struct FileRevlogPopup {
 	options: SharedOptions,
 	current_width: std::cell::Cell<usize>,
 	current_height: std::cell::Cell<usize>,
+	split: SplitPane,
 }
 
 impl FileRevlogPopup {
@@ -142,6 +143,7 @@ impl FileRevlogPopup {
 			current_width: std::cell::Cell::new(0),
 			current_height: std::cell::Cell::new(0),
 			options: env.options.clone(),
+			split: SplitPane::new(SplitSlot::Detail),
 		}
 	}
 
@@ -231,9 +233,6 @@ impl FileRevlogPopup {
 				AsyncGitNotification::CommitFiles
 				| AsyncGitNotification::Log => self.update()?,
 				AsyncGitNotification::Diff => self.update_diff()?,
-				AsyncGitNotification::Delta => {
-					self.diff.apply_delta();
-				}
 				_ => (),
 			}
 		}
@@ -259,7 +258,7 @@ impl FileRevlogPopup {
 					};
 
 					if let Some((params, last)) =
-						self.git_diff.last()?
+						self.git_diff.last_arc()?
 					{
 						if params == diff_params {
 							self.diff.update(
@@ -273,8 +272,19 @@ impl FileRevlogPopup {
 						}
 					}
 
-					self.git_diff.request(diff_params)?;
-					self.diff.clear(true);
+					let diff_type = diff_params.diff_type.clone();
+					if let Some(diff) =
+						self.git_diff.request_arc(diff_params)?
+					{
+						self.diff.update(
+							open_request.file_path.clone(),
+							false,
+							diff,
+							diff_type,
+						);
+					} else {
+						self.diff.clear(true);
+					}
 
 					return Ok(());
 				}
@@ -302,6 +312,19 @@ impl FileRevlogPopup {
 			line,
 			matching_lines,
 		);
+	}
+
+	pub fn goto_line(&mut self, line: usize) {
+		self.diff
+			.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		self.diff.start_goto_line()
+	}
+
+	pub fn refresh_theme(&mut self) {
+		self.diff.rebuild_model();
 	}
 
 	fn fetch_commits(
@@ -439,7 +462,7 @@ impl FileRevlogPopup {
 						.title(Span::styled(
 							format!(
 								"{} {}",
-								strings::POPUP_TITLE_LOG_SEARCH,
+								strings::popup_title_log_search(),
 								title
 							),
 							self.theme.title(true),
@@ -770,33 +793,31 @@ impl DrawableComponent for FileRevlogPopup {
 			let history_area = search_chunks
 				.as_ref()
 				.map_or(area, |chunks| chunks[0]);
-			let left_ratio =
-				self.options.borrow().detail_left_ratio();
 			let is_directory = self
 				.open_request
 				.as_ref()
 				.is_some_and(|request| request.is_directory);
-			let percentages = if is_directory {
-				(100, 0)
-			} else if self.diff.focused() {
-				(0, 100)
-			} else {
-				(left_ratio, 100 - left_ratio)
-			};
-
-			let chunks = Layout::default()
-				.direction(Direction::Horizontal)
-				.constraints([
-					Constraint::Percentage(percentages.0),
-					Constraint::Percentage(percentages.1),
-				])
-				.split(history_area);
+			let right_zoomed = !is_directory && self.diff.focused();
+			let (left_rect, right_rect) = self.split.split(
+				history_area,
+				&self.options,
+				!is_directory,
+				right_zoomed,
+			);
 
 			f.render_widget(Clear, area);
 
-			self.draw_revlog(f, chunks[0]);
+			if !right_zoomed {
+				self.draw_revlog(f, left_rect);
+			}
 			if !is_directory {
-				self.diff.draw(f, chunks[1])?;
+				self.diff.draw(f, right_rect)?;
+				self.split.draw_handle(
+					f.buffer_mut(),
+					&self.options,
+					&self.theme,
+					!right_zoomed,
+				);
 			}
 			if let Some(chunks) = search_chunks {
 				self.draw_search(f, chunks[1]);
@@ -810,6 +831,22 @@ impl DrawableComponent for FileRevlogPopup {
 impl Component for FileRevlogPopup {
 	fn event(&mut self, event: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if let Event::Mouse(mouse) = event {
+				let is_directory = self
+					.open_request
+					.as_ref()
+					.is_some_and(|request| request.is_directory);
+				let split_visible =
+					!is_directory && !self.diff.focused();
+				if self
+					.split
+					.handle_mouse(*mouse, &self.options, split_visible)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
+			}
+
 			if event_pump(
 				event,
 				self.components_mut().as_mut_slice(),

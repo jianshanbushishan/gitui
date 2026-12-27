@@ -117,20 +117,26 @@ impl PullPopup {
 
 	///
 	pub fn update_git(&mut self, ev: AsyncGitNotification) {
-		if self.pending
-			&& self.is_visible()
-			&& ev == AsyncGitNotification::Pull
+		if ev == AsyncGitNotification::Pull
+			&& (self.pending || self.is_visible())
 		{
 			if self.cancelled {
-				self.pending = false;
+				self.pending =
+					self.git_fetch.is_pending().unwrap_or(false);
+				if !self.pending {
+					let _ = self.git_fetch.last_result();
+					self.started_at = None;
+				}
 				return;
 			}
-			if let Err(error) = self.update() {
-				self.pending = false;
-				self.hide();
-				self.queue.push(InternalEvent::ShowErrorMsg(
-					format!("pull failed:\n{error}"),
-				));
+			if self.pending && self.is_visible() {
+				if let Err(error) = self.update() {
+					self.pending = false;
+					self.hide();
+					self.queue.push(InternalEvent::ShowErrorMsg(
+						format!("pull failed:\n{error}"),
+					));
+				}
 			}
 		}
 	}
@@ -214,7 +220,7 @@ impl DrawableComponent for PullPopup {
 							.title(Span::styled(
 								format!(
 									" {} · [Esc] {} ",
-									strings::PULL_POPUP_MSG,
+									strings::pull_popup_msg(),
 									crate::i18n::tr("Cancel", "取消"),
 								),
 								self.theme.title(true),
@@ -398,7 +404,7 @@ mod tests {
 		.unwrap();
 		assert_eq!(
 			receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
-			AsyncAppNotification::RepoOperation
+			AsyncAppNotification::RepoOperation(pending.id)
 		);
 		pending.result()
 	}

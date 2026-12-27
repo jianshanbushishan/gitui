@@ -97,11 +97,13 @@ impl RemoteProgress {
 						for newer in receiver.try_iter() {
 							update = newer;
 						}
-						Self::set_progress(
+						if let Err(err) = Self::set_progress(
 							&progress,
 							Some(update.clone()),
-						)
-						.expect("set progress failed");
+						) {
+							log::error!("set progress failed: {err}");
+							break;
+						}
 
 						let done = update.is_done();
 						let now = Instant::now();
@@ -111,9 +113,10 @@ impl RemoteProgress {
 									>= notification_interval
 							});
 						if should_notify {
-							sender
-								.send(notification_type)
-								.expect("Notification error");
+							if sender.send(notification_type).is_err()
+							{
+								break;
+							}
 							last_notification = Some(now);
 						}
 

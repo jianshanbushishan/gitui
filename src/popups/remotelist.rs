@@ -61,7 +61,7 @@ impl DrawableComponent for RemoteListPopup {
 			f.render_widget(
 				Block::default()
 					.title(Span::styled(
-						strings::POPUP_TITLE_REMOTES,
+						strings::popup_title_remotes(),
 						self.theme.title(true),
 					))
 					.border_type(BorderType::Rounded)
@@ -363,7 +363,7 @@ impl RemoteListPopup {
 		f.render_widget(
 			Block::default()
 				.title(Span::styled(
-					strings::POPUP_SUBTITLE_REMOTES,
+					strings::popup_subtitle_remotes(),
 					self.theme.title(false),
 				))
 				.border_style(self.theme.block(false))

@@ -20,11 +20,6 @@ pub enum SignBuilderError {
 	/// No signing signature could be built from the configuration data present
 	#[error("Failed to build signing signature: {0}")]
 	Signature(String),
-
-	/// Failure on unimplemented signing methods
-	/// to be removed once all methods have been implemented
-	#[error("Select signing method '{0}' has not been implemented")]
-	MethodNotImplemented(String),
 }
 
 /// Error type for [`Sign`], used to sign data
@@ -212,8 +207,11 @@ impl SignBuilder {
 				// A literal public key has to be written to a temp
 				// file so `ssh-keygen -f` can read it; the file must
 				// outlive the signer, hence it is kept in the struct.
+				let is_inline_key = signing_key.starts_with("ssh-")
+					|| signing_key.starts_with("ecdsa-sha2-")
+					|| signing_key.starts_with("sk-");
 				let (signing_key_path, pub_key_temp_file) =
-					if signing_key.starts_with("ssh-") {
+					if is_inline_key {
 						let temp_file =
 							Self::write_signing_key_to_temp_file(
 								&signing_key,
@@ -221,6 +219,14 @@ impl SignBuilder {
 						let path =
 							temp_file.path().display().to_string();
 						(path, Some(temp_file))
+					} else if let Some(rest) =
+						signing_key.strip_prefix("~/")
+					{
+						let expanded = dirs::home_dir().map_or_else(
+							|| signing_key.clone(),
+							|home| home.join(rest).display().to_string(),
+						);
+						(expanded, None)
 					} else {
 						(signing_key, None)
 					};
@@ -278,15 +284,23 @@ impl Sign for GPGSign {
 			.map_err(|e| SignError::Spawn(e.to_string()))?;
 
 		let mut stdin = child.stdin.take().ok_or(SignError::Stdin)?;
-
-		stdin
-			.write_all(commit)
-			.map_err(|e| SignError::WriteBuffer(e.to_string()))?;
-		drop(stdin); // close stdin to not block indefinitely
-
-		let output = child
-			.wait_with_output()
-			.map_err(|e| SignError::Output(e.to_string()))?;
+		let payload = commit.to_vec();
+		// Feed stdin on a scoped thread so >64 KiB payloads cannot deadlock
+		// against stdout/stderr pipe buffers.
+		let (write_res, output) = std::thread::scope(|scope| {
+			let writer = scope.spawn(move || {
+				let res = stdin.write_all(&payload);
+				drop(stdin);
+				res
+			});
+			let output = child.wait_with_output();
+			let write_res = writer.join().unwrap_or_else(|_| {
+				Err(std::io::Error::other("stdin writer panicked"))
+			});
+			(write_res, output)
+		});
+		let output =
+			output.map_err(|e| SignError::Output(e.to_string()))?;
 
 		if !output.status.success() {
 			return Err(SignError::Shellout(format!(
@@ -296,11 +310,16 @@ impl Sign for GPGSign {
 					.unwrap_or("[error could not be read from stderr]")
 			)));
 		}
+		write_res
+			.map_err(|e| SignError::WriteBuffer(e.to_string()))?;
 
 		let stderr = std::str::from_utf8(&output.stderr)
 			.map_err(|e| SignError::Shellout(e.to_string()))?;
 
-		if !stderr.contains("\n[GNUPG:] SIG_CREATED ") {
+		if !stderr
+			.lines()
+			.any(|line| line.starts_with("[GNUPG:] SIG_CREATED "))
+		{
 			return Err(SignError::Shellout(
 				format!("failed to sign data, program '{}' failed, SIG_CREATED not seen in stderr", self.program),
 			));
@@ -355,7 +374,11 @@ impl Sign for SSHSign {
 		// `-P ""` avoids a passphrase prompt without forcing agent-only signing
 		// (`-U` breaks on-disk keys, see #2464). Third-party signers such as
 		// 1Password's op-ssh-sign reject the flag, so pass it to ssh-keygen only.
-		if &self.program == "ssh-keygen" {
+		let program_stem = std::path::Path::new(&self.program)
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.unwrap_or(&self.program);
+		if program_stem.eq_ignore_ascii_case("ssh-keygen") {
 			cmd.arg("-P").arg("");
 		}
 
@@ -366,15 +389,21 @@ impl Sign for SSHSign {
 			.map_err(|e| SignError::Spawn(e.to_string()))?;
 
 		let mut stdin = child.stdin.take().ok_or(SignError::Stdin)?;
-
-		stdin
-			.write_all(commit)
-			.map_err(|e| SignError::WriteBuffer(e.to_string()))?;
-		drop(stdin);
-
-		let output = child
-			.wait_with_output()
-			.map_err(|e| SignError::Output(e.to_string()))?;
+		let payload = commit.to_vec();
+		let (write_res, output) = std::thread::scope(|scope| {
+			let writer = scope.spawn(move || {
+				let res = stdin.write_all(&payload);
+				drop(stdin);
+				res
+			});
+			let output = child.wait_with_output();
+			let write_res = writer.join().unwrap_or_else(|_| {
+				Err(std::io::Error::other("stdin writer panicked"))
+			});
+			(write_res, output)
+		});
+		let output =
+			output.map_err(|e| SignError::Output(e.to_string()))?;
 
 		if !output.status.success() {
 			let error_msg = std::str::from_utf8(&output.stderr)
@@ -387,6 +416,8 @@ impl Sign for SSHSign {
 				self.program, error_msg
 			)));
 		}
+		write_res
+			.map_err(|e| SignError::WriteBuffer(e.to_string()))?;
 
 		let signed_commit = std::str::from_utf8(&output.stdout)
 			.map_err(|e| SignError::Shellout(e.to_string()))?;

@@ -8,9 +8,14 @@ use crate::{
 	keys::{key_match, SharedKeyConfig},
 	queue::{AppTabs, InternalEvent, Queue},
 	strings,
-	tabs::StashingOptions,
 	ui::style::SharedTheme,
 };
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct StashingOptions {
+	pub stash_untracked: bool,
+	pub keep_index: bool,
+}
 use anyhow::Result;
 use asyncgit::sync::{self, RepoPathRef};
 use crossterm::event::{Event, KeyCode, KeyModifiers};

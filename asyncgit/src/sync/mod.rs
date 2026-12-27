@@ -72,8 +72,7 @@ pub use diff::get_diff_commit;
 pub use git2::BranchType;
 pub use hooks::{
 	hooks_commit_msg, hooks_post_commit, hooks_pre_commit,
-	hooks_pre_push, hooks_prepare_commit_msg, HookResult,
-	PrePushTarget, PrepareCommitMsgSource,
+	hooks_prepare_commit_msg, HookResult, PrepareCommitMsgSource,
 };
 pub use hunks::{reset_hunk, stage_hunk, unstage_hunk};
 pub use ignore::add_to_ignore;
@@ -91,8 +90,8 @@ pub use remotes::{
 	get_remote_url, get_remotes, push::AsyncProgress, rename_remote,
 	tags::PushTagsProgress, update_remote_url, validate_remote_name,
 };
-pub(crate) use repository::{gix_repo, repo};
-pub use repository::{RepoPath, RepoPathRef};
+pub(crate) use repository::repo;
+pub use repository::{RepoPath, RepoPathRef, ResolvedRepo};
 pub use reset::{reset_repo, reset_stage, reset_workdir};
 pub use reword::reword;
 pub use staging::{
@@ -298,12 +297,12 @@ pub mod tests {
 	#[allow(unsafe_code)]
 	fn sandbox_config_files() {
 		use git2::{opts::set_search_path, ConfigLevel};
-		use std::sync::Once;
+		use std::sync::OnceLock;
 
-		static INIT: Once = Once::new();
+		static SANDBOX_DIR: OnceLock<TempDir> = OnceLock::new();
 
 		// Adapted from https://github.com/rust-lang/cargo/pull/9035
-		INIT.call_once(|| unsafe {
+		let _ = SANDBOX_DIR.get_or_init(|| unsafe {
 			let temp_dir = TempDir::new().unwrap();
 			let path = temp_dir.path();
 
@@ -311,6 +310,7 @@ pub mod tests {
 			set_search_path(ConfigLevel::Global, path).unwrap();
 			set_search_path(ConfigLevel::XDG, path).unwrap();
 			set_search_path(ConfigLevel::ProgramData, path).unwrap();
+			temp_dir
 		});
 	}
 

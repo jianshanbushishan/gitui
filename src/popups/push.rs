@@ -170,12 +170,20 @@ impl PushPopup {
 		&mut self,
 		ev: AsyncGitNotification,
 	) -> Result<()> {
-		if self.is_visible() && ev == AsyncGitNotification::Push {
+		if ev == AsyncGitNotification::Push
+			&& (self.is_visible() || self.pending)
+		{
 			if self.cancelled {
-				self.pending = false;
+				self.pending = self.git_push.is_pending()?;
+				if !self.pending {
+					let _ = self.git_push.last_result();
+					self.start_time = None;
+				}
 				return Ok(());
 			}
-			self.update()?;
+			if self.is_visible() {
+				self.update()?;
+			}
 		}
 
 		Ok(())
@@ -218,7 +226,7 @@ impl PushPopup {
 		progress: Option<&RemoteProgress>,
 	) -> (String, u8) {
 		progress.as_ref().map_or_else(
-			|| (strings::PUSH_POPUP_PROGRESS_NONE.into(), 0),
+			|| (strings::push_popup_progress_none().into(), 0),
 			|progress| {
 				(
 					Self::progress_state_name(&progress.state),
@@ -231,19 +239,19 @@ impl PushPopup {
 	fn progress_state_name(state: &RemoteProgressState) -> String {
 		match state {
 			RemoteProgressState::PackingAddingObject => {
-				strings::PUSH_POPUP_STATES_ADDING
+				strings::push_popup_states_adding()
 			}
 			RemoteProgressState::PackingDeltafiction => {
-				strings::PUSH_POPUP_STATES_DELTAS
+				strings::push_popup_states_deltas()
 			}
 			RemoteProgressState::Pushing => {
-				strings::PUSH_POPUP_STATES_PUSHING
+				strings::push_popup_states_pushing()
 			}
 			RemoteProgressState::Transfer => {
-				strings::PUSH_POPUP_STATES_TRANSFER
+				strings::push_popup_states_transfer()
 			}
 			RemoteProgressState::Done => {
-				strings::PUSH_POPUP_STATES_DONE
+				strings::push_popup_states_done()
 			}
 		}
 		.into()
@@ -262,7 +270,7 @@ impl PushPopup {
 			return ("Pre-push / LFS".into(), 0);
 		}
 		self.progress.as_ref().map_or_else(
-			|| (strings::PUSH_POPUP_PROGRESS_NONE.into(), 0),
+			|| (strings::push_popup_progress_none().into(), 0),
 			|progress| {
 				// libgit2 reports no total while counting objects
 				let percent = if progress.total == 0
@@ -374,9 +382,9 @@ impl DrawableComponent for PushPopup {
 			let title = format!(
 				" {} · [Esc] {} ",
 				if self.modifier.force() {
-					strings::FORCE_PUSH_POPUP_MSG
+					strings::force_push_popup_msg()
 				} else {
-					strings::PUSH_POPUP_MSG
+					strings::push_popup_msg()
 				},
 				crate::i18n::tr("Cancel", "取消"),
 			);

@@ -8,7 +8,7 @@ use crossbeam_channel::Sender;
 use std::{
 	hash::Hash,
 	sync::{
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicU64, AtomicUsize, Ordering},
 		Arc, Mutex,
 	},
 };
@@ -22,23 +22,25 @@ pub struct BlameParams {
 	pub commit_id: Option<CommitId>,
 }
 
-struct Request<R, A>(R, Option<A>);
-
 #[derive(Default, Clone)]
 struct LastResult<P, R> {
 	params: P,
 	result: R,
 }
 
-type LastBlame =
-	Arc<Mutex<Option<LastResult<BlameParams, Arc<FileBlame>>>>>;
+struct BlameState {
+	current_hash: u64,
+	current_result: Option<Arc<FileBlame>>,
+	last: Option<LastResult<BlameParams, Arc<FileBlame>>>,
+	desired: Option<(u64, u64, BlameParams)>,
+}
 
 ///
 pub struct AsyncBlame {
-	current: Arc<Mutex<Request<u64, Arc<FileBlame>>>>,
-	last: LastBlame,
+	state: Arc<Mutex<BlameState>>,
 	sender: Sender<AsyncGitNotification>,
 	pending: Arc<AtomicUsize>,
+	generation: Arc<AtomicU64>,
 	repo: RepoPath,
 }
 
@@ -50,18 +52,23 @@ impl AsyncBlame {
 	) -> Self {
 		Self {
 			repo,
-			current: Arc::new(Mutex::new(Request(0, None))),
-			last: Arc::new(Mutex::new(None)),
+			state: Arc::new(Mutex::new(BlameState {
+				current_hash: 0,
+				current_result: None,
+				last: None,
+				desired: None,
+			})),
 			sender: sender.clone(),
 			pending: Arc::new(AtomicUsize::new(0)),
+			generation: Arc::new(AtomicU64::new(0)),
 		}
 	}
 
 	///
 	pub fn last(&self) -> Result<Option<(BlameParams, FileBlame)>> {
-		let last = self.last.lock()?;
+		let state = self.state.lock()?;
 
-		Ok(last.as_ref().map(|last_result| {
+		Ok(state.last.as_ref().map(|last_result| {
 			(
 				last_result.params.clone(),
 				(*last_result.result).clone(),
@@ -73,14 +80,8 @@ impl AsyncBlame {
 	pub fn refresh(&self) -> Result<()> {
 		if let Ok(Some(param)) = self.get_last_param() {
 			if self.is_pending() {
-				// A request with the same params is already in-flight.
-				// Do NOT clear the hash — that would invalidate the
-				// pending result and cause a livelock for large files
-				// where the blame takes long enough for a file-watcher
-				// notification to trigger another refresh() before the
-				// first one completes.
-				let mut current = self.current.lock()?;
-				current.1 = None;
+				let mut state = self.state.lock()?;
+				state.current_result = None;
 			} else {
 				self.clear_current()?;
 				self.request(param)?;
@@ -91,10 +92,11 @@ impl AsyncBlame {
 
 	///
 	pub fn is_pending(&self) -> bool {
-		self.pending.load(Ordering::Relaxed) > 0
+		self.pending.load(Ordering::Acquire) > 0
 	}
 
 	///
+	#[allow(clippy::too_many_lines)]
 	pub fn request(
 		&self,
 		params: BlameParams,
@@ -102,39 +104,85 @@ impl AsyncBlame {
 		log::trace!("request");
 
 		let hash = hash(&params);
+		let gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
 
 		{
-			let mut current = self.current.lock()?;
-
-			if current.0 == hash {
-				return Ok(current
-					.1
+			let mut state = self.state.lock()?;
+			if state.current_hash == hash {
+				if let Some(blame) = state
+					.current_result
 					.as_ref()
-					.map(|blame| (**blame).clone()));
+					.map(|blame| (**blame).clone())
+				{
+					state.desired = None;
+					return Ok(Some(blame));
+				}
 			}
-
-			current.0 = hash;
-			current.1 = None;
+			state.current_hash = hash;
+			state.current_result = None;
+			state.desired = Some((gen, hash, params));
 		}
 
-		let arc_current = Arc::clone(&self.current);
-		let arc_last = Arc::clone(&self.last);
+		// Coalesce onto a single worker so rapid requests never flood the
+		// shared rayon pool or race on `last`.
+		if self
+			.pending
+			.compare_exchange(
+				0,
+				1,
+				Ordering::AcqRel,
+				Ordering::Acquire,
+			)
+			.is_err()
+		{
+			return Ok(None);
+		}
+
+		let arc_state = Arc::clone(&self.state);
 		let sender = self.sender.clone();
 		let arc_pending = Arc::clone(&self.pending);
+		let arc_gen = Arc::clone(&self.generation);
 		let repo = self.repo.clone();
 
-		self.pending.fetch_add(1, Ordering::Relaxed);
+		rayon_core::spawn(move || loop {
+			let next = arc_state
+				.lock()
+				.ok()
+				.and_then(|mut s| s.desired.take());
 
-		rayon_core::spawn(move || {
-			let notify = Self::get_blame_helper(
+			let Some((target_gen, target_hash, target_params)) = next
+			else {
+				arc_pending.store(0, Ordering::Release);
+				let has_more = arc_state
+					.lock()
+					.is_ok_and(|s| s.desired.is_some());
+				if has_more
+					&& arc_pending
+						.compare_exchange(
+							0,
+							1,
+							Ordering::AcqRel,
+							Ordering::Acquire,
+						)
+						.is_ok()
+				{
+					continue;
+				}
+				return;
+			};
+
+			if arc_gen.load(Ordering::Acquire) != target_gen {
+				continue;
+			}
+
+			let notify = match Self::get_blame_helper(
 				&repo,
-				params,
-				&arc_last,
-				&arc_current,
-				hash,
-			);
-
-			let notify = match notify {
+				target_params,
+				&arc_state,
+				&arc_gen,
+				target_gen,
+				target_hash,
+			) {
 				Err(err) => {
 					log::error!("get_blame_helper error: {err}");
 					true
@@ -142,15 +190,32 @@ impl AsyncBlame {
 				Ok(notify) => notify,
 			};
 
-			arc_pending.fetch_sub(1, Ordering::Relaxed);
-
-			sender
-				.send(if notify {
+			let has_more =
+				arc_state.lock().is_ok_and(|s| s.desired.is_some());
+			if !has_more {
+				arc_pending.store(0, Ordering::Release);
+				let _ = sender.send(if notify {
 					AsyncGitNotification::Blame
 				} else {
 					AsyncGitNotification::FinishUnchanged
-				})
-				.expect("error sending blame");
+				});
+				let raced = arc_state
+					.lock()
+					.is_ok_and(|s| s.desired.is_some());
+				if raced
+					&& arc_pending
+						.compare_exchange(
+							0,
+							1,
+							Ordering::AcqRel,
+							Ordering::Acquire,
+						)
+						.is_ok()
+				{
+					continue;
+				}
+				return;
+			}
 		});
 
 		Ok(None)
@@ -159,8 +224,9 @@ impl AsyncBlame {
 	fn get_blame_helper(
 		repo_path: &RepoPath,
 		params: BlameParams,
-		arc_last: &LastBlame,
-		arc_current: &Arc<Mutex<Request<u64, Arc<FileBlame>>>>,
+		arc_state: &Arc<Mutex<BlameState>>,
+		arc_gen: &AtomicU64,
+		target_gen: u64,
 		hash: u64,
 	) -> Result<bool> {
 		let file_blame = Arc::new(sync::blame::blame_file(
@@ -169,38 +235,35 @@ impl AsyncBlame {
 			params.commit_id,
 		)?);
 
-		let mut notify = false;
+		// Atomic single-lock update eliminates the lock-gap race between
+		// `current` and `last`.
+		let mut state = arc_state.lock()?;
+		if arc_gen.load(Ordering::Acquire) != target_gen
+			|| state.current_hash != hash
 		{
-			let mut current = arc_current.lock()?;
-			if current.0 == hash {
-				current.1 = Some(Arc::clone(&file_blame));
-				notify = true;
-			}
+			return Ok(false);
 		}
-
-		if notify {
-			let mut last = arc_last.lock()?;
-			*last = Some(LastResult {
-				result: file_blame,
-				params,
-			});
-		}
-
-		Ok(notify)
+		state.current_result = Some(Arc::clone(&file_blame));
+		state.last = Some(LastResult {
+			result: file_blame,
+			params,
+		});
+		Ok(true)
 	}
 
 	fn get_last_param(&self) -> Result<Option<BlameParams>> {
 		Ok(self
-			.last
+			.state
 			.lock()?
+			.last
 			.as_ref()
 			.map(|last_result| last_result.params.clone()))
 	}
 
 	fn clear_current(&self) -> Result<()> {
-		let mut current = self.current.lock()?;
-		current.0 = 0;
-		current.1 = None;
+		let mut state = self.state.lock()?;
+		state.current_hash = 0;
+		state.current_result = None;
 		Ok(())
 	}
 }

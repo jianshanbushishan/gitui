@@ -221,7 +221,7 @@ impl Component for TagListPopup {
 					self.filter_input.show()?;
 					return Ok(EventState::Consumed);
 				}
-				return self.handle_action_key(key);
+				return Ok(self.handle_action_key(key));
 			}
 
 			Ok(EventState::Consumed)
@@ -387,7 +387,7 @@ impl TagListPopup {
 	fn handle_action_key(
 		&mut self,
 		key: &crossterm::event::KeyEvent,
-	) -> Result<EventState> {
+	) -> EventState {
 		if key_match(key, self.key_config.keys.exit_popup) {
 			if self.filter_input.get_text().is_empty() {
 				self.hide();
@@ -441,7 +441,7 @@ impl TagListPopup {
 			));
 		}
 
-		Ok(EventState::Consumed)
+		EventState::Consumed
 	}
 
 	fn handle_filter_key(
@@ -704,7 +704,7 @@ impl TagListPopup {
 
 	pub fn update_missing_remote_tags(&self) {
 		if self.has_remotes {
-			self.async_remote_tags.spawn(AsyncRemoteTagsJob::new(
+			self.async_remote_tags.spawn_io(AsyncRemoteTagsJob::new(
 				self.repo.borrow().clone(),
 				self.basic_credential.clone(),
 			));

@@ -71,6 +71,7 @@ impl FileTree {
 		if !self.is_empty() {
 			self.items.collapse(0, true);
 			self.items.expand(0, false);
+			self.visual_selection = self.calc_visual_selection();
 		}
 	}
 
@@ -80,13 +81,29 @@ impl FileTree {
 		start_index_visual: usize,
 		max_amount: usize,
 	) -> TreeIterator<'_> {
-		let start = self
-			.visual_index_to_absolute(start_index_visual)
-			.unwrap_or_default();
 		TreeIterator::new(
-			self.items.iterate(start, max_amount),
+			self.items.iterate(start_index_visual, max_amount),
 			self.selection,
 		)
+	}
+
+	/// Select the item at `visual_index` in O(1) time.
+	pub fn select_visual_index(
+		&mut self,
+		visual_index: usize,
+	) -> bool {
+		let Some(&abs) =
+			self.items.visible_indices().get(visual_index)
+		else {
+			return false;
+		};
+		let changed = self.selection != Some(abs);
+		self.selection = Some(abs);
+		self.visual_selection = Some(VisualSelection {
+			index: visual_index,
+			count: self.items.visible_indices().len(),
+		});
+		changed
 	}
 
 	///
@@ -125,6 +142,7 @@ impl FileTree {
 	pub fn collapse_recursive(&mut self) {
 		if let Some(selection) = self.selection {
 			self.items.collapse(selection, true);
+			self.visual_selection = self.calc_visual_selection();
 		}
 	}
 
@@ -132,6 +150,7 @@ impl FileTree {
 	pub fn expand_recursive(&mut self) {
 		if let Some(selection) = self.selection {
 			self.items.expand(selection, true);
+			self.visual_selection = self.calc_visual_selection();
 		}
 	}
 
@@ -146,20 +165,25 @@ impl FileTree {
 			return None;
 		}
 
+		let step = page_size.saturating_sub(1).max(1);
 		if direction == Direction::Up {
-			let pos = visible.partition_point(|&i| i <= current_index);
+			let pos = visible.partition_point(|&i| i < current_index);
 			if pos == 0 {
 				None
 			} else {
-				Some(visible[pos.saturating_sub(page_size)])
+				Some(visible[pos.saturating_sub(step)])
 			}
 		} else {
 			let pos = visible.partition_point(|&i| i < current_index);
 			if pos >= visible.len() {
 				None
 			} else {
-				let target = (pos + page_size - 1).min(visible.len() - 1);
-				Some(visible[target])
+				let target = (pos + step).min(visible.len() - 1);
+				if visible[target] == current_index {
+					None
+				} else {
+					Some(visible[target])
+				}
 			}
 		}
 	}
@@ -192,8 +216,8 @@ impl FileTree {
 			let changed_index =
 				new_index.is_some_and(|i| i != selection);
 
-			if changed_index {
-				self.selection = new_index;
+			if let Some(idx) = new_index {
+				self.selection = Some(idx);
 				self.visual_selection = self.calc_visual_selection();
 			}
 
@@ -221,13 +245,6 @@ impl FileTree {
 		changed
 	}
 
-	fn visual_index_to_absolute(
-		&self,
-		visual_index: usize,
-	) -> Option<usize> {
-		self.items.visible_indices().get(visual_index).copied()
-	}
-
 	fn calc_visual_selection(&self) -> Option<VisualSelection> {
 		self.selection.map(|selection_absolute| {
 			let visible = self.items.visible_indices();
@@ -253,8 +270,7 @@ impl FileTree {
 	) -> Option<usize> {
 		let visible = self.items.visible_indices();
 		if direction == Direction::Up {
-			let upper = current_index.saturating_sub(1);
-			let pos = visible.partition_point(|&i| i <= upper);
+			let pos = visible.partition_point(|&i| i < current_index);
 			pos.checked_sub(1).map(|p| visible[p])
 		} else {
 			let pos = visible.partition_point(|&i| i <= current_index);
@@ -574,5 +590,69 @@ mod test {
 		assert_eq!(tree.selection, Some(2));
 		assert!(tree.move_selection(MoveSelection::PageUp));
 		assert_eq!(tree.selection, Some(0));
+	}
+
+	#[test]
+	fn test_initial_collapsed_hides_descendants_and_refreshes_visual() {
+		let items = vec![
+			Path::new("a/b/c.txt"),
+			Path::new("a/d.txt"),
+			Path::new("e.txt"),
+		];
+		let collapsed_key = String::from("a");
+		let mut collapsed = BTreeSet::new();
+		collapsed.insert(&collapsed_key);
+
+		let tree = FileTree::new(&items, &collapsed).unwrap();
+		let visible: Vec<_> = tree.iterate(0, 10).collect();
+		// Only collapsed `a` and sibling `e.txt` should be visible initially.
+		assert_eq!(visible.len(), 2);
+		assert_eq!(tree.visual_selection().unwrap().count, 2);
+	}
+
+	#[test]
+	fn test_fold_paths_does_not_confuse_sibling_prefixes() {
+		let items = vec![
+			Path::new("a/b/file.txt"),
+			Path::new("a/b2/other.txt"),
+		];
+		let tree = FileTree::new(&items, &BTreeSet::new()).unwrap();
+		let visible: Vec<_> = tree
+			.iterate(0, 10)
+			.map(|(it, _)| {
+				(it.info().full_path_str().to_owned(), it.info().indent())
+			})
+			.collect();
+		// `a/b2` must NOT inherit unindent from `a/b`'s fold.
+		let b_indent = visible
+			.iter()
+			.find(|(p, _)| p == "a/b")
+			.unwrap()
+			.1;
+		let b2_indent = visible
+			.iter()
+			.find(|(p, _)| p == "a/b2")
+			.unwrap()
+			.1;
+		assert_eq!(b_indent, b2_indent);
+	}
+
+	#[test]
+	fn test_select_visual_index_and_in_place_collapse_refresh() {
+		let items = vec![
+			Path::new("a/b/c.txt"),
+			Path::new("a/d.txt"),
+		];
+		let mut tree =
+			FileTree::new(&items, &BTreeSet::new()).unwrap();
+		assert_eq!(tree.visual_selection().unwrap().count, 4);
+		assert!(tree.select_visual_index(1)); // `a/b`
+		assert!(tree.move_selection(MoveSelection::Left)); // collapses `a/b` in place
+		assert_eq!(tree.visual_selection().unwrap().count, 3);
+		assert!(tree.select_visual_index(2)); // `a/d.txt`
+		assert_eq!(
+			tree.selected_file().unwrap().full_path_str(),
+			"a/d.txt"
+		);
 	}
 }

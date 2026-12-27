@@ -61,7 +61,7 @@ impl DrawableComponent for SubmodulesListPopup {
 
 			f.render_widget(
 				Block::default()
-					.title(strings::POPUP_TITLE_SUBMODULES)
+					.title(strings::popup_title_submodules())
 					.border_type(ratatui::widgets::BorderType::Rounded)
 					.borders(Borders::ALL),
 				area,
@@ -155,13 +155,13 @@ impl Component for SubmodulesListPopup {
 				|| key_match(e, self.key_config.keys.popup_down)
 			{
 				return self
-					.move_selection(ScrollType::Up)
+					.move_selection(ScrollType::Down)
 					.map(Into::into);
 			} else if key_match(e, self.key_config.keys.move_up)
 				|| key_match(e, self.key_config.keys.popup_up)
 			{
 				return self
-					.move_selection(ScrollType::Down)
+					.move_selection(ScrollType::Up)
 					.map(Into::into);
 			} else if key_match(e, self.key_config.keys.page_down) {
 				return self
@@ -300,8 +300,8 @@ impl SubmodulesListPopup {
 	//TODO: dedup this almost identical with BranchListComponent
 	fn move_selection(&mut self, scroll: ScrollType) -> Result<bool> {
 		let new_selection = match scroll {
-			ScrollType::Up => self.selection.saturating_add(1),
-			ScrollType::Down => self.selection.saturating_sub(1),
+			ScrollType::Down => self.selection.saturating_add(1),
+			ScrollType::Up => self.selection.saturating_sub(1),
 			ScrollType::PageDown => self
 				.selection
 				.saturating_add(self.current_height.get()),
@@ -364,11 +364,14 @@ impl SubmodulesListPopup {
 				.to_string_lossy()
 				.to_string();
 
-			if module_path.len() > name_length {
-				module_path.unicode_truncate(
+			if unicode_width::UnicodeWidthStr::width(
+				module_path.as_str(),
+			) > name_length
+			{
+				let (truncated, _) = module_path.unicode_truncate(
 					name_length.saturating_sub(THREE_DOTS_LENGTH),
 				);
-				module_path += THREE_DOTS;
+				module_path = format!("{truncated}{THREE_DOTS}");
 			}
 
 			let selected = (self.selection as usize

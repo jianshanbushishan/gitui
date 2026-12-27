@@ -23,7 +23,7 @@
 
 > [!NOTE]
 > **This is a personal fork** of [gitui](https://github.com/gitui-org/gitui) (maintained by [@jianshanbushishan](https://github.com/jianshanbushishan), regularly merged with upstream `master`).
-> On top of upstream it adds `delta`-powered diffs, `bat`/`eza` file previews, inline image previews, in-file content search, large-repo performance work, and many UX refinements — see [Fork Enhancements](#fork-enhancements) for the full list.
+> On top of upstream it adds native in-process side-by-side & unified diffs with syntect highlighting and word-diff, built-in conflict resolver, global Go-to-Line, live theme switching, inline raster image previews, in-file content search, unified `config.ron`, large-repo performance work, and many UX refinements — see [Fork Enhancements](#fork-enhancements) for the full list.
 
 ![](demo.gif)
 
@@ -65,23 +65,22 @@
 
 Everything in this section is added or changed on top of upstream gitui (the fork is regularly merged with upstream `master`). Detailed per-release notes live in [CHANGELOG.md](./CHANGELOG.md).
 
-#### Delta-powered diffs
+#### Native in-process diffs (Side-by-Side & Unified)
 
-- Diffs are rendered by [delta](https://github.com/dandavison/delta) when it is on `PATH` — **delta side-by-side is the default diff mode**, and `Alt+P` cycles between it and the built-in unified view (toggling into delta without the binary installed shows a hint to install it).
-- Press `/` while the diff pane is focused to **search within the diff** with inline match highlighting in both built-in Unified and Delta modes (active match bold + reversed); jump between matches, and press `[` / `]` in the Status diff pane to step to the previous/next changed file without leaving the diff.
-- The built-in Unified diff view renders **word-level diff highlighting** on paired deleted/added lines, line numbers, and `0`/`$` horizontal line start/end jumps.
-- Horizontal scrolling and wrapping work across both Delta and built-in Unified modes, including CJK/double-width characters (wrapping uses unicode display width, not char count).
-- Delta rendering is async with an LRU cache and request dedupe; same-file stage/unstage re-renders synchronously, so the cursor never jumps and the view never flickers or shows stale content after staging hunks/lines.
-- All gitui workflows work inside the delta preview: stage/unstage hunk & lines, reset hunk, per-file `(+added -deleted)` line counters in the diff title, and correct rendering of deleted files.
-- delta (and bat) previews follow the **OS light/dark theme**, detected once at startup (on Windows via the `AppsUseLightTheme` registry key, and on Linux via the desktop portal or `gsettings`), so gitui's piped delta/bat output matches direct terminal runs.
+- Diffs are rendered natively in-process with `syntect` (`two-face`) syntax highlighting and cached per-hunk LCS **word-level diff highlighting** — **native Side-by-Side is the default diff mode**, and `Alt+P` cycles between Side-by-Side and Unified (no external `delta` subprocess required).
+- Press `/` while the diff pane is focused to **search within the diff** with inline match highlighting (active match bold + reversed); press `Shift+L` (`GotoLine`) to jump directly to any 1-based line number (`-1` for last line); press `[` / `]` in the Status diff pane to step to the previous/next changed file without leaving the diff.
+- Horizontal scrolling and CJK/double-width clipping work across both Side-by-Side and Unified modes using Unicode grapheme display width, with `0`/`$` horizontal line start/end jumps.
+- All gitui workflows work identically in Side-by-Side and Unified views: stage/unstage hunk & lines, reset hunk & lines, clean gutter-free copy, exact source-line jump into external editor, and per-file `(+added -deleted)` counters in the diff title.
+- Native diff tints and syntax themes automatically follow the active **Live Theme** (`Auto` / `Dark` / `Light` / `High Contrast` / `Custom`), with OS light/dark detection on Windows, macOS, and Linux.
 
-#### File previews: bat, eza, images, in-content search
+#### Built-in File Previews, Images & Conflict Resolver
 
-- File previews are syntax-highlighted by [bat](https://github.com/sharkdp/bat) when available (ANSI output rendered through gitui's own pipeline, `$BAT_THEME` respected), falling back to the built-in syntect highlighter — including bat line numbers in the file-history preview, and no plain-text flash before the highlighted result.
-- **Images render inline** in preview panes via [ratatui-image](https://github.com/benjajaja/ratatui-image) terminal image protocols; newly added files are previewed at full content, including images. SVG files are rasterized with [resvg](https://github.com/linebender/resvg), with system fonts and embedded images supported; external image files are omitted so previews stay consistent with Git blob content. Rendering and image encoding run on a background thread, with preview dimensions capped at 800 pixels per edge.
-- Focusing a folder shows a directory listing (`eza` renders a depth-limited tree configurable via `preview_tree_depth`; the `ls` fallback is flat).
-- Press `f` while the preview pane is focused to **search within the file content** and jump between matches.
-- bat's 256-color syntax output is expanded to exact RGB values so previews match direct bat output (notably on Windows), and external-tool discovery honors Windows `PATHEXT` (e.g. scoop's `bat.exe`).
+- File previews use the in-process `syntect` highlighter with a clean line-number gutter, 4 MiB memory guard, and in-memory directory tree listings (`preview_tree_depth`), requiring zero external `bat`/`eza`/`ls` subprocesses. `.svg` files preview directly as syntax-highlighted XML source without `resvg`.
+- **Raster images** (`png`, `jpeg`, `gif`, `webp`) render inline in preview panes via [ratatui-image](https://github.com/benjajaja/ratatui-image) terminal image protocols on a background thread (capped at 800 px per edge).
+- **Merge/Rebase Conflict Resolver (`R`)**: when a working-tree file has conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`, including `diff3`/`zdiff3`), press `R` in Status (or via Command Palette) to open the interactive side-by-side resolver (`1`/`o` Accept Ours, `2`/`t` Accept Theirs, `3`/`b` Accept Both, `O`/`T` Accept All, `n`/`p` Next/Prev conflict, `u` Undo, `e` External Editor at conflict line, `s` Mark Resolved & Stage).
+- **Global Go-to-Line (`Shift+L`)**: jump to any 1-based line number (or `-1` for last line) across Diff, File Preview, and Blame views.
+- **Live Theme Switching**: switch between `Auto`, `Dark`, `Light`, `High Contrast`, and `Custom` live in Options or Command Palette (`Ctrl+P`) with instant UI + syntax + diff repainting and zero restart.
+- Press `f` or `/` while the preview pane is focused to **search within the file content** and jump between matches.
 
 #### Editor integration
 
@@ -102,7 +101,7 @@ Everything in this section is added or changed on top of upstream gitui (the for
 - Press `Ctrl+P` to open a fuzzy-searchable **Command Palette** for tabs, popups, diff mode/zoom, split adjustments, mouse toggle, and common Git actions.
 - The **Help** popup supports `/` **filtering** and pressing `Enter` to execute supported commands directly.
 - Press `z` to **toggle full-pane zoom** on the right/preview pane across **Status**, **Logs**, **Stashes**, and **Files** views (including commit-inspect/compare/file-history popups).
-- Resize split panes with `<` / `>` (`5%` steps, clamped to `15%–75%`) or drag the divider with the mouse; when mouse support is enabled (or while hovering/dragging), a visible split drag handle (`┃`/`╋`) marks the seam, and adjusted ratios save globally to `options.ron`.
+- Resize split panes with `<` / `>` (`5%` steps, clamped to `15%–75%`) or drag the divider with the mouse; when mouse support is enabled (or while hovering/dragging), a visible split drag handle (`┃`/`╋`) marks the seam, and adjusted ratios save globally to `config.ron`.
 - Non-blocking bottom-right **toast notifications** confirm actions like copy or warn on missing signoff metadata (auto-dismissing or click-to-dismiss), alongside dimmed backdrops behind modal popups, styled command-bar keycaps, and higher-contrast light/dark theme colors.
 
 #### Revlog & commit details
@@ -131,23 +130,22 @@ Tuned on giant working trees such as Unreal Engine projects:
 #### Windows & CJK robustness
 
 - Wide (CJK/emoji) graphemes no longer visually overflow popup borders, truncate wrapped delta lines, or break layout — a class of fixes across the diff view and popups.
-- OS-theme detection for bat/delta, `PATHEXT`-aware tool discovery and true-color output as described above.
+- OS-theme detection (Windows, macOS, Linux) for the `Auto` theme preset and true-color output as described above.
 - SSH authentication falls back to default private keys when the agent has no usable key; Windows uses the OpenSSL-backed libssh2 build.
 
 #### New configuration options
 
-All Options popup settings are shared across repositories: **Show untracked**,
-**Diff Mode**, **Ignore whitespaces**, **Context lines**, **Inter hunk lines**,
-**External diff tool**, **AI Backend**, **Mouse support**, and split pane ratios
-(**Status split %**, **Revlog split %**, **Detail split %**). Selections are saved
-to `options.ron` in the user configuration directory (`%APPDATA%\gitui\options.ron`
-on Windows, typically `~/.config/gitui/options.ron` on Linux).
+All Options popup settings are unified in a single global `config.ron` in the
+user configuration directory (`%APPDATA%\gitui\config.ron` on Windows,
+`~/.config/gitui/config.ron` on Linux/macOS): **Show untracked**, **Diff Mode**,
+**Ignore whitespaces**, **Context lines**, **Inter hunk lines**, **External diff
+tool**, **AI Backend**, **Theme**, **Language**, **Mouse support**, and split
+pane ratios (**Status split %**, **Log split %**, **Detail split %**). Legacy
+`options.ron` files are automatically migrated into `config.ron` on first launch
+and backed up to `options.ron.bak`.
 
-`config.ron` keeps layout settings, external diff commands, and custom AI
-commands. Its tool/backend defaults apply until a selection is saved in
-`options.ron`. Repository state in `.git/gitui` keeps the last tab, commit
-message history, and commit draft. Old repository preferences are no longer
-read or migrated; set your preferences once in Options after upgrading.
+Repository state in `.git/gitui` keeps only per-repo session data (last tab,
+commit message history, and commit draft + cursor).
 
 In the global `config.ron` (all optional):
 
@@ -170,10 +168,11 @@ With a file diff focused, or a file selected in a list offering `Diff →`, pres
 `d` (`ExternalDiff`) to compare its complete old/new versions in
 Beyond Compare (default), Neovim, or VS Code. In Options, select **External diff
 tool** and use Left/Right to cycle through the tools. The choice is saved
-immediately and globally in `options.ron`.
+immediately and globally in `config.ron`.
 
 Merge the settings in [external-diff.ron](external-diff.ron) into your global
-`config.ron` to customize executable paths and argument arrays. `{left}` and
+`config.ron` to customize executable paths, argument arrays, and optional
+`terminal: Some(true)` (for TUI viewers that take over the terminal). `{left}` and
 `{right}` expand to temporary snapshots; keep the tool's wait behavior enabled.
 Beyond Compare and VS Code run in the background while GitUI remains usable.
 Neovim uses the current terminal and returns to GitUI when closed.
@@ -230,7 +229,7 @@ draft or staged changes changed while it was running.
 - The binary version starts with the Cargo package version; development builds append the current Git revision (and `-dirty` for tracked changes). Release builds use the package version alone.
 - The focused pane border and title, and the selected tab, use distinct theme colors.
 - Fetch and push show progress; force push checks the remote-tracking lease and reports when a fetch is needed.
-- Dependency stack kept ahead of upstream: `git2` 0.21, `gix` 0.86, ratatui 0.30.
+- Dependency stack consolidated on `git2` 0.21 + `ratatui` 0.30 + `syntect`/`two-face` (all `gix-*`, `resvg`, and external preview subprocess pipelines removed).
 
 ## 2. <a name="motivation"></a> Motivation <small><sup>[Top ▲](#table-of-contents)</sup></small>
 

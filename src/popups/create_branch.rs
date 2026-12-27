@@ -12,8 +12,7 @@ use crate::{
 use anyhow::Result;
 use asyncgit::sync::{self, RepoPathRef};
 use crossterm::event::{Event, KeyCode, KeyEvent};
-use easy_cast::Cast;
-use ratatui::{layout::Rect, widgets::Paragraph, Frame};
+use ratatui::{layout::Rect, Frame};
 use std::borrow::Cow;
 
 pub struct CreateBranchPopup {
@@ -136,10 +135,13 @@ impl CreateBranchPopup {
 
 	///
 	pub fn create_branch(&mut self) {
-		let res = sync::create_branch(
-			&self.repo.borrow(),
-			self.input.get_text(),
-		);
+		let name = self.input.get_text();
+		if name.is_empty()
+			|| !sync::validate_branch_name(name).unwrap_or_default()
+		{
+			return;
+		}
+		let res = sync::create_branch(&self.repo.borrow(), name);
 
 		self.input.clear();
 		self.hide();
@@ -161,32 +163,16 @@ impl CreateBranchPopup {
 
 	fn draw_warnings(&self, f: &mut Frame) {
 		let current_text = self.input.get_text();
-
-		if !current_text.is_empty() {
-			let valid = sync::validate_branch_name(current_text)
-				.unwrap_or_default();
-
-			if !valid {
-				let msg = strings::branch_name_invalid();
-				let msg_length: u16 = msg.len().cast();
-				let w = Paragraph::new(msg)
-					.style(self.theme.text_danger());
-
-				let rect = {
-					let mut rect = self.input.get_area();
-					rect.y += rect.height.saturating_sub(1);
-					rect.height = 1;
-					let offset =
-						rect.width.saturating_sub(msg_length + 1);
-					rect.width =
-						rect.width.saturating_sub(offset + 1);
-					rect.x += offset;
-
-					rect
-				};
-
-				f.render_widget(w, rect);
-			}
+		if !current_text.is_empty()
+			&& !sync::validate_branch_name(current_text)
+				.unwrap_or_default()
+		{
+			crate::ui::draw_input_warning(
+				f,
+				self.input.get_area(),
+				strings::branch_name_invalid(),
+				&self.theme,
+			);
 		}
 	}
 }

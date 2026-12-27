@@ -14,6 +14,10 @@ pub(super) enum PreviewResult {
 	Error(String),
 }
 
+/// Pre-read cap for worktree files (16 MiB matches raster image cap;
+/// non-image text files > 4 MiB are rejected in `SyntaxTextComponent`).
+const MAX_PREVIEW_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Read only the selected file, without building a diff. Reading and hashing
 /// both happen off the UI thread. A fresh index read also catches a staged
 /// addition being replaced while its status remains `New`.
@@ -23,6 +27,26 @@ fn read_preview(
 	staged: bool,
 	previous_hash: Option<u64>,
 ) -> PreviewResult {
+	if !staged {
+		if let Ok(workdir) = sync::utils::repo_work_dir(repo) {
+			let full = Path::new(&workdir).join(path);
+			if let Ok(meta) = std::fs::symlink_metadata(&full) {
+				if meta.is_file() && meta.len() > MAX_PREVIEW_FILE_BYTES
+				{
+					let size = bytesize::ByteSize::b(meta.len());
+					let limit =
+						bytesize::ByteSize::b(MAX_PREVIEW_FILE_BYTES);
+					return PreviewResult::Error(format!(
+						"{} ({size} > {limit})",
+						crate::i18n::tr(
+							"File too large to preview",
+							"文件过大，已跳过预览"
+						)
+					));
+				}
+			}
+		}
+	}
 	match sync::status_file_bytes(repo, Path::new(path), staged) {
 		Ok(bytes) => {
 			let hash = asyncgit::hash(&bytes);

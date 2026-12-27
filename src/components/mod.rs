@@ -35,13 +35,13 @@ but have function `hide()` from trait Component which does not know how
 to `draw()`.
 */
 
-mod async_delta;
 mod changes;
 mod command;
 mod commit_details;
 mod commitlist;
 mod cred;
 mod diff;
+mod diff_model;
 mod revision_files;
 mod status_tree;
 mod syntax_text;
@@ -50,7 +50,7 @@ mod utils;
 
 pub use self::status_tree::StatusTreeComponent;
 pub use changes::ChangesComponent;
-pub use command::{CommandInfo, CommandText};
+pub use command::{format_command_spans, CommandInfo, CommandText};
 pub use commit_details::CommitDetailsComponent;
 pub use commitlist::CommitList;
 pub use cred::CredComponent;
@@ -64,7 +64,7 @@ pub use utils::{
 	time_to_string,
 };
 
-use crate::ui::style::Theme;
+use crate::ui::style::SharedTheme;
 use anyhow::Result;
 use crossterm::event::Event;
 use ratatui::{
@@ -92,49 +92,6 @@ macro_rules! accessors {
                 $(&mut $self.$element,)+
             ]
         }
-    };
-}
-
-/// creates a function to determine if any popup is visible
-#[macro_export]
-macro_rules! any_popup_visible {
-    ($self:ident, [$($element:ident),+]) => {
-        fn any_popup_visible(& $self) -> bool{
-            ($($self.$element.is_visible()) || +)
-        }
-    };
-}
-
-/// creates the draw popup function
-#[macro_export]
-macro_rules! draw_popups {
-    ($self:ident, [$($element:ident),+]) => {
-        fn draw_popups(& $self, f: &mut Frame) -> Result<()>{
-            //TODO: move the layout part out and feed it into `draw_popups`
-            let size = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints(
-                [
-                    Constraint::Min(1),
-                    Constraint::Length($self.cmdbar.borrow().height()),
-                ],
-            )
-            .split(f.area())[0];
-
-            ($($self.$element.draw(&mut *f, size)?) , +);
-
-            return Ok(());
-        }
-    };
-}
-
-/// simply calls
-/// `any_popup_visible`!() and `draw_popups`!() macros
-#[macro_export]
-macro_rules! setup_popups {
-    ($self:ident, [$($element:ident),+]) => {
-        $crate::any_popup_visible!($self, [$($element),+]);
-        $crate::draw_popups!($self, [ $($element),+ ]);
     };
 }
 
@@ -295,7 +252,7 @@ pub trait Component {
 fn dialog_paragraph<'a>(
 	title: &'a str,
 	content: Text<'a>,
-	theme: &Theme,
+	theme: &SharedTheme,
 	focused: bool,
 ) -> Paragraph<'a> {
 	Paragraph::new(content)

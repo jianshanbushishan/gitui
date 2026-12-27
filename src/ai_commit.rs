@@ -98,6 +98,7 @@ fn read_limited(
 
 /// Pass the generation request on stdin and treat stdout as an editable commit message.
 /// Obsolete requests terminate their child process when `cancelled` becomes true.
+#[allow(clippy::too_many_lines)]
 pub fn run(
 	command: &AiCommitCommand,
 	cwd: &Path,
@@ -145,33 +146,51 @@ pub fn run(
 	let error_reader = thread::spawn(move || read_limited(stderr));
 
 	let deadline = Instant::now() + TIMEOUT;
+	let mut abort_reason: Option<String> = None;
 	let status = loop {
 		if cancelled() {
 			let _ = child.kill();
 			let _ = child.wait();
-			bail!("AI commit command cancelled");
+			abort_reason = Some("AI commit command cancelled".to_owned());
+			break None;
 		}
-		if let Some(status) = child.try_wait()? {
-			break status;
+		match child.try_wait() {
+			Ok(Some(status)) => break Some(status),
+			Ok(None) => {}
+			Err(err) => {
+				let _ = child.kill();
+				let _ = child.wait();
+				abort_reason = Some(format!(
+					"AI commit command wait failed: {err}"
+				));
+				break None;
+			}
 		}
 		if Instant::now() >= deadline {
 			let _ = child.kill();
 			let _ = child.wait();
-			bail!(
+			abort_reason = Some(format!(
 				"AI commit command timed out after {} seconds",
 				TIMEOUT.as_secs()
-			);
+			));
+			break None;
 		}
 		thread::sleep(Duration::from_millis(50));
 	};
-	let output = output_reader
-		.join()
+	// Always join I/O helper threads (child is already reaped so pipes reach EOF)
+	// so cancelling or timing out never leaks detached threads.
+	let output = output_reader.join();
+	let error = error_reader.join();
+	let write_result = writer.join();
+	if let Some(reason) = abort_reason {
+		bail!("{reason}");
+	}
+	let status = status.context("AI command exit status unavailable")?;
+	let output = output
 		.map_err(|_| anyhow::anyhow!("AI stdout reader failed"))??;
-	let error = error_reader
-		.join()
+	let error = error
 		.map_err(|_| anyhow::anyhow!("AI stderr reader failed"))??;
-	let write_result = writer
-		.join()
+	let write_result = write_result
 		.map_err(|_| anyhow::anyhow!("AI stdin writer failed"))?;
 	if !status.success() {
 		let detail = String::from_utf8_lossy(&error.0);
@@ -180,8 +199,13 @@ pub fn run(
 			detail.trim()
 		);
 	}
-	write_result
-		.context("failed to send generation request to AI command")?;
+	if let Err(err) = write_result {
+		if err.kind() != std::io::ErrorKind::BrokenPipe {
+			return Err(err).context(
+				"failed to send generation request to AI command",
+			);
+		}
+	}
 	if output.1 {
 		bail!("AI commit command output exceeds {MAX_OUTPUT_BYTES} bytes");
 	}

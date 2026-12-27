@@ -1436,7 +1436,7 @@ mod tests {
 			notification
 				.recv_timeout(Duration::from_secs(5))
 				.unwrap(),
-			AsyncAppNotification::RepoOperation
+			AsyncAppNotification::RepoOperation(pending.id)
 		);
 		assert!(matches!(
 			pending.result().unwrap(),

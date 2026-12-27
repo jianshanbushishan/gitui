@@ -8,7 +8,9 @@ use crate::{
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
 	queue::{InternalEvent, Queue, StackablePopupOpen},
-	strings, AsyncNotification,
+	strings,
+	ui::{style::SharedTheme, SplitPane, SplitSlot},
+	AsyncNotification,
 };
 use anyhow::Result;
 use asyncgit::{
@@ -17,11 +19,7 @@ use asyncgit::{
 	StatusItemType,
 };
 use crossterm::event::Event;
-use ratatui::{
-	layout::{Constraint, Direction, Layout, Rect},
-	widgets::Clear,
-	Frame,
-};
+use ratatui::{layout::Rect, widgets::Clear, Frame};
 
 use super::FileTreeOpen;
 
@@ -76,35 +74,37 @@ pub struct InspectCommitPopup {
 	visible: bool,
 	key_config: SharedKeyConfig,
 	options: SharedOptions,
+	theme: SharedTheme,
+	split: SplitPane,
 }
 
 impl DrawableComponent for InspectCommitPopup {
 	fn draw(&self, f: &mut Frame, rect: Rect) -> Result<()> {
 		if self.is_visible() {
-			let left_ratio =
-				self.options.borrow().detail_left_ratio();
-			let percentages = if self.right_focused() {
-				(0, 100)
-			} else {
-				(left_ratio, 100 - left_ratio)
-			};
-
-			let chunks = Layout::default()
-				.direction(Direction::Horizontal)
-				.constraints([
-					Constraint::Percentage(percentages.0),
-					Constraint::Percentage(percentages.1),
-				])
-				.split(rect);
+			let right_zoomed = self.right_focused();
+			let (left_rect, right_rect) = self.split.split(
+				rect,
+				&self.options,
+				true,
+				right_zoomed,
+			);
 
 			f.render_widget(Clear, rect);
 
-			self.details.draw(f, chunks[0])?;
-			if self.right_pane == RightPane::File {
-				self.file_preview.draw(f, chunks[1])?;
-			} else {
-				self.diff.draw(f, chunks[1])?;
+			if !right_zoomed {
+				self.details.draw(f, left_rect)?;
 			}
+			if self.right_pane == RightPane::File {
+				self.file_preview.draw(f, right_rect)?;
+			} else {
+				self.diff.draw(f, right_rect)?;
+			}
+			self.split.draw_handle(
+				f.buffer_mut(),
+				&self.options,
+				&self.theme,
+				!right_zoomed,
+			);
 			self.details.files().draw_popup(f)?;
 		}
 
@@ -184,8 +184,23 @@ impl Component for InspectCommitPopup {
 		visibility_blocking(self)
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if let Event::Mouse(mouse) = ev {
+				if self
+					.split
+					.handle_mouse(
+						*mouse,
+						&self.options,
+						!self.right_focused(),
+					)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
+			}
+
 			if event_pump(ev, self.components_mut().as_mut_slice())?
 				.is_consumed()
 			{
@@ -284,6 +299,7 @@ impl Component for InspectCommitPopup {
 	}
 	fn hide(&mut self) {
 		self.visible = false;
+		self.split.reset_interaction();
 	}
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
@@ -333,6 +349,8 @@ impl InspectCommitPopup {
 			visible: false,
 			key_config: env.key_config.clone(),
 			options: env.options.clone(),
+			theme: env.theme.clone(),
+			split: SplitPane::new(SplitSlot::Detail),
 		}
 	}
 
@@ -367,8 +385,6 @@ impl InspectCommitPopup {
 				self.update()?;
 			} else if ev == AsyncGitNotification::Diff {
 				self.update_diff()?;
-			} else if ev == AsyncGitNotification::Delta {
-				self.diff.apply_delta();
 			}
 		}
 
@@ -409,7 +425,7 @@ impl InspectCommitPopup {
 					};
 
 					if let Some((params, last)) =
-						self.git_diff.last()?
+						self.git_diff.last_arc()?
 					{
 						if params == diff_params {
 							self.diff.update(
@@ -422,8 +438,16 @@ impl InspectCommitPopup {
 						}
 					}
 
-					self.git_diff.request(diff_params)?;
-					self.diff.clear(true);
+					let diff_type = diff_params.diff_type.clone();
+					if let Some(diff) =
+						self.git_diff.request_arc(diff_params)?
+					{
+						self.diff.update(
+							f.path, false, diff, diff_type,
+						);
+					} else {
+						self.diff.clear(true);
+					}
 					return Ok(());
 				}
 			}
@@ -458,6 +482,27 @@ impl InspectCommitPopup {
 				.file_preview
 				.set_search_result(query, line, matching_lines),
 		}
+	}
+
+	pub fn goto_line(&mut self, line: usize) {
+		match self.right_pane {
+			RightPane::Diff => {
+				self.diff.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
+			}
+			RightPane::File => self.file_preview.goto_line(line),
+		}
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		match self.right_pane {
+			RightPane::Diff => self.diff.start_goto_line(),
+			RightPane::File => self.file_preview.start_goto_line(),
+		}
+	}
+
+	pub fn refresh_theme(&mut self) {
+		self.diff.rebuild_model();
+		self.file_preview.refresh_theme();
 	}
 
 	fn update(&mut self) -> Result<()> {

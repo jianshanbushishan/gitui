@@ -5,7 +5,11 @@ use std::{
 	collections::HashMap,
 	io::{BufRead, BufReader, Read},
 	path::{absolute, Path},
-	sync::mpsc::{self, RecvTimeoutError},
+	process::Stdio,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		mpsc,
+	},
 	thread,
 	time::Duration,
 };
@@ -38,6 +42,7 @@ pub(super) fn fetch(
 	args: &[&str],
 	tree: &Tree<'_>,
 	progress: &mut dyn FnMut(DownloadProgress),
+	cancelled: Option<&AtomicBool>,
 ) -> crate::error::Result<()> {
 	let Ok(mut file) = tempfile::NamedTempFile::new() else {
 		return git(repo, args, false).map(|_| ());
@@ -46,37 +51,95 @@ pub(super) fn fetch(
 		return git(repo, args, false).map(|_| ());
 	};
 	let mut command = git_cli::command(repo);
-	command.args(args).env("GIT_LFS_PROGRESS", path);
-	let output = thread::scope(|scope| {
-		let (done, wait) = mpsc::channel::<()>();
-		// Keep draining Git's output while polling its progress file. Git can
-		// block on a full output pipe if we only read it after the child exits.
-		let worker = thread::Builder::new()
-			.spawn_scoped(scope, || {
-				let output = command.output();
-				drop(done);
-				output
-			})
-			.ok()?;
-		let mut monitor = ProgressMonitor::new(file.as_file_mut());
-		while wait.recv_timeout(POLL_INTERVAL)
-			== Err(RecvTimeoutError::Timeout)
-		{
-			monitor.report(repo, tree, progress);
-		}
-		monitor.report(repo, tree, progress);
-		Some(
-			worker.join().unwrap_or_else(|panic| {
-				std::panic::resume_unwind(panic)
-			}),
-		)
-	});
-	let Some(output) = output else {
-		return git(repo, args, false).map(|_| ());
-	};
-	let output = output.map_err(|error| {
+	command
+		.args(args)
+		.env("GIT_LFS_PROGRESS", path)
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::piped());
+
+	let mut child = command.spawn().map_err(|error| {
 		Error::Generic(format!("Could not run Git: {error}"))
 	})?;
+	let child_stdout = child.stdout.take();
+	let child_stderr = child.stderr.take();
+
+	let (stdout_buf, stderr_buf, status) = thread::scope(|scope| {
+		// Drain stdout and stderr concurrently so Git never blocks on a full pipe.
+		let out_reader = thread::Builder::new()
+			.spawn_scoped(scope, move || {
+				let mut buf = Vec::new();
+				if let Some(mut s) = child_stdout {
+					let _ = s.read_to_end(&mut buf);
+				}
+				buf
+			})
+			.ok();
+		let err_reader = thread::Builder::new()
+			.spawn_scoped(scope, move || {
+				let mut buf = Vec::new();
+				if let Some(mut s) = child_stderr {
+					let _ = s.read_to_end(&mut buf);
+				}
+				buf
+			})
+			.ok();
+
+		let (done, wait) = mpsc::channel::<()>();
+		let mut monitor = ProgressMonitor::new(file.as_file_mut());
+		let exit_status = loop {
+			if cancelled
+				.is_some_and(|flag| flag.load(Ordering::Relaxed))
+			{
+				let _ = child.kill();
+				let _ = child.wait();
+				drop(done);
+				return (
+					out_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
+					err_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
+					None,
+				);
+			}
+			match child.try_wait() {
+				Ok(Some(status)) => {
+					drop(done);
+					break Some(status);
+				}
+				Ok(None) => {
+					monitor.report(repo, tree, progress);
+					let _ = wait.recv_timeout(POLL_INTERVAL);
+				}
+				Err(_) => {
+					drop(done);
+					break None;
+				}
+			}
+		};
+		monitor.report(repo, tree, progress);
+		(
+			out_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
+			err_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
+			exit_status,
+		)
+	});
+
+	let Some(status) = status else {
+		if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+		{
+			return Err(Error::Generic(
+				"Git LFS download cancelled.".into(),
+			));
+		}
+		return Err(Error::Generic(
+			"Git LFS process terminated unexpectedly.".into(),
+		));
+	};
+
+	let output = std::process::Output {
+		status,
+		stdout: stdout_buf,
+		stderr: stderr_buf,
+	};
 	git_cli::checked(output).map(|_| ())
 }
 
@@ -113,6 +176,8 @@ impl<R: Read> ProgressMonitor<R> {
 				// The writer may have appended only part of the line so far.
 				break;
 			};
+			// Strip optional Windows CR (`\r\n`) so record names never retain `\r`.
+			let line = line.strip_suffix(b"\r").unwrap_or(line);
 			if let Some(record) = parse_record(line) {
 				updated = true;
 				self.transfers.update(record, || {

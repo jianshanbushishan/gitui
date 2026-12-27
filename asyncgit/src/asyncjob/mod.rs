@@ -131,6 +131,32 @@ impl<J: 'static + AsyncJob> AsyncSingleJob<J> {
 		true
 	}
 
+	/// Like [`Self::spawn`], but runs blocking network or external-process I/O
+	/// on a dedicated OS thread instead of consuming a slot in the shared
+	/// `rayon_core` compute pool.
+	pub fn spawn_io(&self, task: J) -> bool {
+		let Ok(mut queue) = self.queue.lock() else {
+			return false;
+		};
+		queue.next = Some(task);
+		if queue.pending {
+			return false;
+		}
+		queue.pending = true;
+		drop(queue);
+
+		let worker = self.clone();
+		let fallback = self.clone();
+		if std::thread::Builder::new()
+			.name("gitui-async-io".into())
+			.spawn(move || worker.run_jobs())
+			.is_err()
+		{
+			rayon_core::spawn(move || fallback.run_jobs());
+		}
+		true
+	}
+
 	///
 	pub fn progress(&self) -> Option<J::Progress> {
 		self.progress.read().ok().map(|d| (*d).clone())

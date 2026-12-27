@@ -1,8 +1,7 @@
 use anyhow::Result;
 use asyncgit::sync::{self, RepoPathRef};
 use crossterm::event::Event;
-use easy_cast::Cast;
-use ratatui::{layout::Rect, widgets::Paragraph, Frame};
+use ratatui::{layout::Rect, Frame};
 
 use crate::{
 	app::Environment,
@@ -121,42 +120,31 @@ impl RenameRemotePopup {
 
 	fn draw_warnings(&self, f: &mut Frame) {
 		let current_text = self.input.get_text();
-
-		if !current_text.is_empty() {
-			let valid = sync::validate_remote_name(current_text);
-
-			if !valid {
-				let msg = strings::branch_name_invalid();
-				let msg_length: u16 = msg.len().cast();
-				let w = Paragraph::new(msg)
-					.style(self.theme.text_danger());
-
-				let rect = {
-					let mut rect = self.input.get_area();
-					rect.y += rect.height.saturating_sub(1);
-					rect.height = 1;
-					let offset =
-						rect.width.saturating_sub(msg_length + 1);
-					rect.width =
-						rect.width.saturating_sub(offset + 1);
-					rect.x += offset;
-
-					rect
-				};
-
-				f.render_widget(w, rect);
-			}
+		if !current_text.is_empty()
+			&& !sync::validate_remote_name(current_text)
+		{
+			crate::ui::draw_input_warning(
+				f,
+				self.input.get_area(),
+				strings::remote_name_invalid(),
+				&self.theme,
+			);
 		}
 	}
 
 	///
 	pub fn rename_remote(&mut self) {
+		let new_name = self.input.get_text();
+		if new_name.is_empty() || !sync::validate_remote_name(new_name)
+		{
+			return;
+		}
 		if let Some(init_name) = &self.initial_name {
-			if init_name != self.input.get_text() {
+			if init_name != new_name {
 				let res = sync::rename_remote(
 					&self.repo.borrow(),
 					init_name,
-					self.input.get_text(),
+					new_name,
 				);
 				match res {
 					Ok(()) => {

@@ -134,7 +134,7 @@ impl PushTagsPopup {
 		progress: Option<&PushTagsProgress>,
 	) -> (String, u8) {
 		progress.as_ref().map_or_else(
-			|| (strings::PUSH_POPUP_PROGRESS_NONE.into(), 0),
+			|| (strings::push_popup_progress_none().into(), 0),
 			|progress| {
 				(
 					Self::progress_state_name(progress),
@@ -147,12 +147,12 @@ impl PushTagsPopup {
 	fn progress_state_name(progress: &PushTagsProgress) -> String {
 		match progress {
 			PushTagsProgress::CheckRemote => {
-				strings::PUSH_TAGS_STATES_FETCHING
+				strings::push_tags_states_fetching()
 			}
 			PushTagsProgress::Push { .. } => {
-				strings::PUSH_TAGS_STATES_PUSHING
+				strings::push_tags_states_pushing()
 			}
-			PushTagsProgress::Done => strings::PUSH_TAGS_STATES_DONE,
+			PushTagsProgress::Done => strings::push_tags_states_done(),
 		}
 		.to_string()
 	}
@@ -182,7 +182,7 @@ impl DrawableComponent for PushTagsPopup {
 					.block(
 						Block::default()
 							.title(Span::styled(
-								strings::PUSH_TAGS_POPUP_MSG,
+								strings::push_tags_popup_msg(),
 								self.theme.title(true),
 							))
 							.borders(Borders::ALL)

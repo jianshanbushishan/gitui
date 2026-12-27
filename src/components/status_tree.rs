@@ -22,7 +22,6 @@ use asyncgit::{
 };
 use crossterm::event::Event;
 use ratatui::{layout::Rect, text::Span, Frame};
-use std::fmt::Write;
 use std::{
 	borrow::Cow,
 	cell::{Cell, RefCell},
@@ -300,26 +299,10 @@ impl StatusTreeComponent {
 
 		let selection_idx = self.tree.selection?;
 		let tree_items = self.tree.tree.items();
-		let mut idx = selection_idx;
-
-		while idx < tree_items.len().saturating_sub(1)
-			&& tree_items[idx].info.indent
-				< tree_items[idx + 1].info.indent
-		{
-			idx += 1;
-
-			// don't fold files up
-			if let FileTreeItemKind::File(_) = &tree_items[idx].kind {
-				break;
-			}
-
-			// don't fold up if more than one folder in folder
-			if self.tree.tree.multiple_items_at_path(idx) {
-				break;
-			}
-
-			write!(path, "/{}", tree_items[idx].info.path)
-				.expect("writing to String cannot fail");
+		let folded = self.tree.tree.folded_child_count(selection_idx);
+		for item in &tree_items[(selection_idx + 1)..=(selection_idx + folded)] {
+			path.push('/');
+			path.push_str(&item.info.path);
 		}
 
 		Some(path)
@@ -419,7 +402,7 @@ impl StatusTreeComponent {
 				let file = Path::new(&status_item.path)
 					.file_name()
 					.and_then(std::ffi::OsStr::to_str)
-					.expect("invalid path.");
+					.unwrap_or(status_item.path.as_str());
 				let file =
 					if self.lfs_paths.contains(&status_item.path) {
 						Cow::Owned(format!("[LFS] {file}"))
@@ -490,33 +473,7 @@ impl StatusTreeComponent {
 				continue;
 			}
 
-			let mut idx_temp = index;
-
-			while idx_temp < tree_items.len().saturating_sub(2)
-				&& tree_items[idx_temp].info.indent
-					< tree_items[idx_temp + 1].info.indent
-			{
-				// fold up the folder/file
-				idx_temp += 1;
-				should_skip_over += 1;
-
-				// don't fold files up
-				if let FileTreeItemKind::File(_) =
-					&tree_items[idx_temp].kind
-				{
-					should_skip_over -= 1;
-					break;
-				}
-				// don't fold up if more than one folder in folder
-				else if self
-					.tree
-					.tree
-					.multiple_items_at_path(idx_temp)
-				{
-					should_skip_over -= 1;
-					break;
-				}
-			}
+			should_skip_over = self.tree.tree.folded_child_count(index);
 
 			if !item.info.visible {
 				continue;
@@ -566,7 +523,7 @@ impl StatusTreeComponent {
 				.is_err()
 			{
 				self.queue.push(InternalEvent::ShowErrorMsg(
-					strings::POPUP_FAIL_COPY.to_string(),
+					strings::popup_fail_copy().to_string(),
 				));
 			}
 		}

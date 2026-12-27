@@ -32,9 +32,9 @@ struct Request<R, A>(R, Option<A>);
 ///
 /// Both counts are computed together in one background `rayon` job so
 /// the per-status-refresh cost stays off the UI thread. The request is
-/// keyed by [`DiffOptions`] (plus a generation counter, like
-/// [`crate::AsyncStatus`]), so toggling e.g. `ignore_whitespace` raises
-/// a fresh request and the displayed `(+.. -..)` follows.
+/// keyed by [`DiffOptions`] plus a monotonic generation counter, so toggling
+/// e.g. `ignore_whitespace` raises a fresh request and the displayed `(+.. -..)`
+/// follows.
 pub struct AsyncLineStats {
 	current: Arc<Mutex<Request<u64, LineStats>>>,
 	latest_params: Mutex<Option<(DiffOptions, bool, bool)>>,
@@ -72,7 +72,7 @@ impl AsyncLineStats {
 
 	///
 	pub fn is_pending(&self) -> bool {
-		self.pending.load(Ordering::Relaxed) > 0
+		self.pending.load(Ordering::Acquire) > 0
 	}
 
 	/// Request a fresh computation for both panes. A caller requesting while
@@ -138,7 +138,7 @@ impl AsyncLineStats {
 		let arc_pending = Arc::clone(&self.pending);
 		let repo = self.repo.clone();
 
-		self.pending.fetch_add(1, Ordering::Relaxed);
+		self.pending.fetch_add(1, Ordering::AcqRel);
 
 		rayon_core::spawn(move || {
 			let res = Self::fetch_helper(
@@ -158,11 +158,9 @@ impl AsyncLineStats {
 				log::error!("linestats fetch_helper: {e}");
 			}
 
-			arc_pending.fetch_sub(1, Ordering::Relaxed);
+			arc_pending.fetch_sub(1, Ordering::AcqRel);
 
-			sender
-				.send(AsyncGitNotification::LineStats)
-				.expect("error sending linestats");
+			let _ = sender.send(AsyncGitNotification::LineStats);
 		});
 
 		Ok(None)

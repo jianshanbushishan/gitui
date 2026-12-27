@@ -27,20 +27,32 @@ pub fn amend(
 	let tree_id = index.write_tree()?;
 	let tree = repo.find_tree(tree_id)?;
 
-	if config.get_bool("commit.gpgsign").unwrap_or(false) {
-		// HACK: we undo the last commit and create a new one
-		use crate::sync::utils::undo_last_commit;
+	let committer = signature_allow_undefined_name(&repo)?;
 
+	if config.get_bool("commit.gpgsign").unwrap_or(false) {
 		let head = get_head_repo(&repo)?;
-		if head == commit.id().into() {
-			undo_last_commit(repo_path)?;
-			return self::commit(repo_path, msg);
+		if head != commit.id().into() {
+			return Err(Error::SignAmendNonLastCommit);
 		}
 
-		return Err(Error::SignAmendNonLastCommit);
-	}
+		let signer = SignBuilder::from_gitconfig(&repo, &config)?;
+		let parents: Vec<_> = commit.parents().collect();
+		let parent_refs: Vec<_> = parents.iter().collect();
+		let author = commit.author();
+		let commit_id = create_signed_commit(
+			&repo,
+			signer.as_ref(),
+			&author,
+			&committer,
+			msg,
+			&tree,
+			parent_refs.as_slice(),
+		)?;
 
-	let committer = signature_allow_undefined_name(&repo)?;
+		let mut head_ref = repo.head()?;
+		head_ref.set_target(commit_id, msg)?;
+		return Ok(CommitId::new(commit_id));
+	}
 
 	let new_id = commit.amend(
 		Some("HEAD"),
@@ -114,19 +126,26 @@ pub fn commit(repo_path: &RepoPath, msg: &str) -> Result<CommitId> {
 
 			// manually advance to the new commit ID
 			// repo.commit does that on its own, repo.commit_signed does not
-			// if there is no head, read default branch or default to "master"
+			// if HEAD is unborn, follow its symbolic target before falling back to init.defaultBranch
 			if let Ok(mut head) = repo.head() {
 				head.set_target(commit_id, msg)?;
 			} else {
-				let default_branch_name = config
-					.get_str("init.defaultBranch")
-					.unwrap_or("master");
-				repo.reference(
-					&format!("refs/heads/{default_branch_name}"),
-					commit_id,
-					true,
-					msg,
-				)?;
+				let target_ref = repo
+					.find_reference("HEAD")
+					.ok()
+					.and_then(|r| {
+						r.symbolic_target()
+							.ok()
+							.flatten()
+							.map(str::to_owned)
+					})
+					.unwrap_or_else(|| {
+						let default_branch_name = config
+							.get_str("init.defaultBranch")
+							.unwrap_or("master");
+						format!("refs/heads/{default_branch_name}")
+					});
+				repo.reference(&target_ref, commit_id, true, msg)?;
 			}
 
 			commit_id

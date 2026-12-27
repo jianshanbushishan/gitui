@@ -3,6 +3,18 @@
 default on light terminal:
 ![](assets/light-theme.png)
 
+## Live Theme Switching
+
+You can switch between built-in and custom theme presets **live without restarting** via **Global Options (`o`) → Theme** or the **Command Palette (`Ctrl+P` → Switch theme preset)**:
+
+- **Auto** (default): automatically detects OS Light/Dark mode (Windows, macOS, Linux) and applies any `theme.ron` overrides.
+- **Dark**: built-in WCAG AA dark palette with `base16-eighties.dark` syntax highlighting.
+- **Light**: built-in WCAG AA light ("Paper") palette with `InspiredGitHub` syntax highlighting.
+- **High Contrast**: WCAG AAA high-contrast accessibility palette.
+- **Custom**: dark base with your `theme.ron` patch overrides.
+
+The selected preset is persisted in `config.ron` (`theme_preset`).
+
 ## Configuration
 
 To change the colors of the default theme you need to add a `theme.ron` file that contains the colors you want to override. Note that you don’t have to specify the full theme anymore (as of 0.23). Instead, it is sufficient to override just the values that you want to differ from their default values.

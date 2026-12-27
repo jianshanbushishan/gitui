@@ -89,6 +89,25 @@ pub fn tree_file_content(
 	Ok(content)
 }
 
+/// Maximum raw blob size read for previews (16 MiB covers raster images
+/// while preventing OOM stalls on huge tracked binary/media blobs).
+const MAX_PREVIEW_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_blob_bounded(
+	repo: &Repository,
+	oid: git2::Oid,
+) -> Result<Vec<u8>> {
+	if let Ok((len, _kind)) = repo.odb()?.read_header(oid) {
+		if len > MAX_PREVIEW_BLOB_BYTES {
+			return Err(Error::Generic(format!(
+				"blob too large to preview ({len} bytes > {MAX_PREVIEW_BLOB_BYTES} bytes)"
+			)));
+		}
+	}
+	let blob = repo.find_blob(oid)?;
+	Ok(blob.content().to_vec())
+}
+
 /// Return the raw bytes stored for a file in a commit tree.
 ///
 /// Unlike [`tree_file_content`], this also supports binary blobs. It is used
@@ -99,8 +118,7 @@ pub fn tree_file_bytes(
 	file: &TreeFile,
 ) -> Result<Vec<u8>> {
 	let repo = repo(repo_path)?;
-	let blob = repo.find_blob(file.id)?;
-	Ok(blob.content().to_vec())
+	read_blob_bounded(&repo, file.id)
 }
 
 /// Return the raw bytes for `path` as stored in `commit`.
@@ -113,8 +131,7 @@ pub fn commit_file_bytes(
 	let commit = repo.find_commit(commit.into())?;
 	let tree = commit.tree()?;
 	let entry = tree.get_path(path)?;
-	let blob = repo.find_blob(entry.id())?;
-	Ok(blob.content().to_vec())
+	read_blob_bounded(&repo, entry.id())
 }
 
 /// Return the bytes represented by a status entry.
@@ -136,8 +153,7 @@ pub fn status_file_bytes(
 				path.display()
 			))
 		})?;
-		let blob = repo.find_blob(entry.id)?;
-		Ok(blob.content().to_vec())
+		read_blob_bounded(&repo, entry.id)
 	} else {
 		let workdir = repo.workdir().ok_or(Error::NoWorkDir)?;
 		Ok(std::fs::read(workdir.join(path))?)

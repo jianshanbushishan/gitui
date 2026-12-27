@@ -104,19 +104,20 @@ impl AsyncPull {
 				Some(progress_sender.clone()),
 			);
 
-			progress_sender
-				.send(ProgressNotification::Done)
-				.expect("closing send failed");
+			let _ = progress_sender.send(ProgressNotification::Done);
 
-			handle.join().expect("joining thread failed");
+			if let Err(err) = handle.join() {
+				log::error!("pull progress thread panicked: {err:?}");
+			}
 
-			Self::set_result(&arc_res, res).expect("result error");
+			if let Err(err) = Self::set_result(&arc_res, res) {
+				log::error!("pull set_result error: {err}");
+			}
+			if let Err(err) = Self::clear_request(&arc_state) {
+				log::error!("pull clear_request error: {err}");
+			}
 
-			Self::clear_request(&arc_state).expect("clear error");
-
-			sender
-				.send(AsyncGitNotification::Pull)
-				.expect("AsyncNotification error");
+			let _ = sender.send(AsyncGitNotification::Pull);
 		});
 
 		Ok(())

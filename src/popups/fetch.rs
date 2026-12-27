@@ -86,7 +86,7 @@ impl FetchPopup {
 		self.pending = true;
 		self.started_at = Some(std::time::Instant::now());
 		self.progress = Some(FetchProgress::default());
-		self.async_fetch.spawn(AsyncFetchJob::new(
+		self.async_fetch.spawn_io(AsyncFetchJob::new(
 			self.repo.borrow().clone(),
 			cred,
 		));
@@ -111,10 +111,23 @@ impl FetchPopup {
 
 		if !self.pending {
 			self.hide();
-			self.queue
-				.push(InternalEvent::Update(NeedsUpdate::BRANCHES));
-			self.queue
-				.push(InternalEvent::ShowToast("Fetch complete".to_owned()));
+			let fetch_result = self
+				.async_fetch
+				.take_last()
+				.and_then(|job| job.result());
+			if let Some(Err(error)) = fetch_result {
+				self.queue.push(InternalEvent::ShowErrorMsg(format!(
+					"fetch failed:\n{error}"
+				)));
+			} else {
+				self.queue.push(InternalEvent::Update(
+					NeedsUpdate::BRANCHES,
+				));
+				self.queue.push(InternalEvent::ShowToast(
+					crate::i18n::tr("Fetch complete", "抓取完成")
+						.to_owned(),
+				));
+			}
 		}
 	}
 }
@@ -137,13 +150,13 @@ impl DrawableComponent for FetchPopup {
 			let title = if progress.remote.is_empty() {
 				format!(
 					" {} · [Esc] {} ",
-					strings::FETCH_POPUP_MSG,
+					strings::fetch_popup_msg(),
 					crate::i18n::tr("Cancel", "取消"),
 				)
 			} else {
 				format!(
 					" {} {} ({}/{}) · [Esc] {} ",
-					strings::FETCH_POPUP_MSG,
+					strings::fetch_popup_msg(),
 					progress.remote,
 					progress.current,
 					progress.total,

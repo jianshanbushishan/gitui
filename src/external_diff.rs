@@ -26,9 +26,16 @@ struct Snapshots {
 fn repository_diff<'repo>(
 	repo: &'repo Repository,
 	kind: &DiffType,
+	pathspec: Option<&str>,
+	detect_renames: bool,
 ) -> Result<git2::Diff<'repo>> {
 	let mut opts = DiffOptions::new();
-	opts.include_untracked(true).recurse_untracked_dirs(true);
+	if let Some(p) = pathspec {
+		opts.include_untracked(true)
+			.recurse_untracked_dirs(true)
+			.pathspec(p)
+			.disable_pathspec_match(true);
+	}
 	let mut diff = match kind {
 		DiffType::WorkDir => {
 			repo.diff_index_to_workdir(None, Some(&mut opts))?
@@ -72,9 +79,11 @@ fn repository_diff<'repo>(
 			Some(&mut opts),
 		)?,
 	};
-	diff.find_similar(Some(
-		git2::DiffFindOptions::new().renames(true),
-	))?;
+	if detect_renames {
+		diff.find_similar(Some(
+			git2::DiffFindOptions::new().renames(true),
+		))?;
+	}
 	Ok(diff)
 }
 
@@ -91,14 +100,29 @@ fn snapshots(
 	if let Some(workdir) = repo_path.workdir() {
 		repo.set_workdir(workdir, false)?;
 	}
-	let diff = repository_diff(&repo, kind)?;
-	let delta = diff
-		.deltas()
-		.find(|delta| {
+	// Fast path: scope diff to the single requested path first without
+	// scanning the entire repo or running O(N^2) rename similarity.
+	// Fall back to full rename detection only if the delta is a pure
+	// addition/deletion (which might be one half of a rename).
+	let fast_diff = repository_diff(&repo, kind, Some(path), false)?;
+	let fast_match = fast_diff.deltas().find(|delta| {
+		delta.new_file().path() == Some(Path::new(path))
+			|| delta.old_file().path() == Some(Path::new(path))
+	});
+	let needs_rename_scan = fast_match.as_ref().is_none_or(|d| {
+		matches!(d.status(), Delta::Added | Delta::Deleted)
+	});
+	let full_diff;
+	let delta = if needs_rename_scan {
+		full_diff = repository_diff(&repo, kind, None, true)?;
+		full_diff.deltas().find(|delta| {
 			delta.new_file().path() == Some(Path::new(path))
 				|| delta.old_file().path() == Some(Path::new(path))
 		})
-		.context("The selected file no longer has a difference")?;
+	} else {
+		fast_match
+	}
+	.context("The selected file no longer has a difference")?;
 	if delta.status() == Delta::Conflicted {
 		bail!("Resolve the file's index conflict before opening a two-way external diff");
 	}
@@ -370,6 +394,7 @@ mod tests {
 				"{right}".into(),
 				"--left={left}".into(),
 			],
+			terminal: None,
 		};
 		let args = arguments(&config, &files);
 		assert_eq!(args.len(), 4);

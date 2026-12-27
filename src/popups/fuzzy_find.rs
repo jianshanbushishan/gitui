@@ -445,7 +445,7 @@ impl DrawableComponent for FuzzyFindPopup {
 					.border_type(ratatui::widgets::BorderType::Rounded)
 					.border_style(self.theme.block(true))
 					.title(Span::styled(
-						strings::POPUP_TITLE_FUZZY_FIND,
+						strings::popup_title_fuzzy_find(),
 						self.theme.title(true),
 					)),
 				area,
@@ -489,6 +489,41 @@ impl DrawableComponent for FuzzyFindPopup {
 			}
 		}
 		Ok(())
+	}
+}
+
+impl FuzzyFindPopup {
+	fn nav_scroll(
+		key: &crossterm::event::KeyEvent,
+		key_config: &SharedKeyConfig,
+	) -> Option<ScrollType> {
+		let non_text = crate::keys::is_non_text_key(key);
+		if (non_text
+			&& (key_match(key, key_config.keys.move_down)
+				|| key_match(key, key_config.keys.popup_down)))
+			|| (key.code == KeyCode::Char('n')
+				&& key.modifiers == KeyModifiers::CONTROL)
+		{
+			Some(ScrollType::Down)
+		} else if (non_text
+			&& (key_match(key, key_config.keys.move_up)
+				|| key_match(key, key_config.keys.popup_up)))
+			|| (key.code == KeyCode::Char('p')
+				&& key.modifiers == KeyModifiers::CONTROL)
+		{
+			Some(ScrollType::Up)
+		} else if non_text && key_match(key, key_config.keys.page_down)
+		{
+			Some(ScrollType::PageDown)
+		} else if non_text && key_match(key, key_config.keys.page_up) {
+			Some(ScrollType::PageUp)
+		} else if non_text && key_match(key, key_config.keys.home) {
+			Some(ScrollType::Home)
+		} else if non_text && key_match(key, key_config.keys.end) {
+			Some(ScrollType::End)
+		} else {
+			None
+		}
 	}
 }
 
@@ -573,39 +608,10 @@ impl Component for FuzzyFindPopup {
 				{
 					self.hide();
 					return Ok(EventState::Consumed);
-				} else if key_match(
-					key,
-					self.key_config.keys.move_down,
-				) || key_match(
-					key,
-					self.key_config.keys.popup_down,
-				) || (key.code == KeyCode::Char('n')
-					&& key.modifiers == KeyModifiers::CONTROL)
+				} else if let Some(scroll) =
+					Self::nav_scroll(key, &self.key_config)
 				{
-					self.move_selection(ScrollType::Down);
-					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.move_up)
-					|| key_match(key, self.key_config.keys.popup_up)
-					|| (key.code == KeyCode::Char('p')
-						&& key.modifiers == KeyModifiers::CONTROL)
-				{
-					self.move_selection(ScrollType::Up);
-					return Ok(EventState::Consumed);
-				} else if key_match(
-					key,
-					self.key_config.keys.page_down,
-				) {
-					self.move_selection(ScrollType::PageDown);
-					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.page_up)
-				{
-					self.move_selection(ScrollType::PageUp);
-					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.home) {
-					self.move_selection(ScrollType::Home);
-					return Ok(EventState::Consumed);
-				} else if key_match(key, self.key_config.keys.end) {
-					self.move_selection(ScrollType::End);
+					self.move_selection(scroll);
 					return Ok(EventState::Consumed);
 				}
 			}

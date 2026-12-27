@@ -162,18 +162,23 @@ impl AsyncPushTags {
 			// Ensure the receiver finishes when the hook or transfer fails.
 			let _ = progress_sender.send(PushTagsProgress::Done);
 
-			handle.join().expect("joining thread failed");
+			if let Err(err) = handle.join() {
+				log::error!(
+					"push_tags progress thread panicked: {err:?}"
+				);
+			}
 
 			if let Ok(mut state) = hook_progress.lock() {
 				*state = None;
 			}
-			Self::set_result(&arc_res, res).expect("result error");
+			if let Err(err) = Self::set_result(&arc_res, res) {
+				log::error!("push_tags set_result error: {err}");
+			}
+			if let Err(err) = Self::clear_request(&arc_state) {
+				log::error!("push_tags clear_request error: {err}");
+			}
 
-			Self::clear_request(&arc_state).expect("clear error");
-
-			sender
-				.send(AsyncGitNotification::PushTags)
-				.expect("error sending push");
+			let _ = sender.send(AsyncGitNotification::PushTags);
 		});
 
 		Ok(())

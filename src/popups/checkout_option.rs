@@ -48,11 +48,14 @@ impl CheckoutOptionPopup {
 
 		txt.push(Line::from(vec![
 			Span::styled(
-				String::from("Switch to: "),
+				crate::i18n::tr("Switch to: ", "切换到："),
 				self.theme.text(true, false),
 			),
 			Span::styled(
-				self.branch.as_ref().expect("No branch").name.clone(),
+				self.branch
+					.as_ref()
+					.map_or("", |b| b.name.as_str())
+					.to_owned(),
 				self.theme.commit_hash(false),
 			),
 		]));
@@ -61,7 +64,7 @@ impl CheckoutOptionPopup {
 
 		txt.push(Line::from(vec![
 			Span::styled(
-				String::from("How: "),
+				crate::i18n::tr("How: ", "方式："),
 				self.theme.text(true, false),
 			),
 			Span::styled(kind_name, self.theme.text(true, true)),
@@ -88,7 +91,7 @@ impl CheckoutOptionPopup {
 					check_changes: false,
 					discard: matches!(
 						self.option,
-						CheckoutOptions::DiscardAllLocalChagnes
+						CheckoutOptions::DiscardAllLocalChanges
 					),
 				},
 			));
@@ -123,7 +126,10 @@ impl DrawableComponent for CheckoutOptionPopup {
 				.borders(Borders::ALL)
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.title(Span::styled(
-					"Checkout options",
+					crate::i18n::tr(
+						"Checkout options",
+						"检出分支选项",
+					),
 					self.theme.title(true),
 				))
 				.border_style(self.theme.block(true));
@@ -157,7 +163,9 @@ impl Component for CheckoutOptionPopup {
 
 			out.push(
 				CommandInfo::new(
-					strings::commands::reset_commit(&self.key_config),
+					strings::commands::confirm_action(
+						&self.key_config,
+					),
 					true,
 					true,
 				)
@@ -166,7 +174,25 @@ impl Component for CheckoutOptionPopup {
 
 			out.push(
 				CommandInfo::new(
-					strings::commands::reset_type(&self.key_config),
+					crate::components::CommandText::with_key(
+						crate::i18n::tr("Switch Mode", "切换选项"),
+						&format!(
+							"{}{}",
+							self.key_config
+								.get_hint(self.key_config.keys.move_up),
+							self.key_config.get_hint(
+								self.key_config.keys.move_down
+							),
+						),
+						crate::i18n::tr(
+							"choose how to handle local changes",
+							"选择如何处理本地未提交变更",
+						),
+						crate::i18n::tr(
+							"-- Branches --",
+							"-- 分支 --",
+						),
+					),
 					true,
 					true,
 				)

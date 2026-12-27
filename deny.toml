@@ -38,14 +38,9 @@ skip-tree = [
   # * `iana-time-zone v0.1.60`
   { name = "windows-core" },
   # currently needed due to:
-  # * `parking_lot_core v0.9.10`
   # * `filetime v0.2.23`
   { name = "redox_syscall" },
-  # currently needed due to:
-  # * `gix-hashtable v0.6.0`
   { name = "hashbrown" },
-  # 2022-10-26 `getrandom` and `rustix` were added when `gitoxide` was
-  # upgraded from 0.71.0 to 0.74.1.
   # currently needed due to:
   # * `tempfile v3.23.0`
   # * `rand_core v0.6.4`
@@ -54,10 +49,6 @@ skip-tree = [
   # currently needed due to:
   # * `crossterm v0.28.1`
   # * `which v7.0.2`
-  # * `gix-index v0.42.1`
   # * `tempfile v3.23.0`
   { name = "rustix" },
-  # 2026-06-18 `gix-hash` still needs `sha1-checked` 0.10 while `ssh-key` 0.7
-  # already needs `sha1-checked` 0.11.
-  { name = "sha1-checked" },
 ]

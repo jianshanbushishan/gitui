@@ -446,9 +446,9 @@ impl ConfirmPopup {
 				),
 				Action::ForcePush(branch, force) => {
 					let branch_name = branch
-                        .rsplit('/')
-                        .next()
-                        .expect("There was no / in the head reference which is impossible in git");
+						.rsplit('/')
+						.next()
+						.unwrap_or(branch.as_str());
 					if *force {
 						(
 							strings::confirm_title_force_push(

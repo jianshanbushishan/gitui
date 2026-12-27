@@ -125,7 +125,7 @@ impl PartialOrd for FileTreeItem {
 
 impl Ord for FileTreeItem {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-		self.info.path.cmp(&other.info.path)
+		self.info.full_path.cmp(&other.info.full_path)
 	}
 }
 
@@ -244,9 +244,7 @@ impl FileTreeItems {
 
 		for &c in ancestors_buf.iter().rev() {
 			if paths_added.insert(c) {
-				//TODO: get rid of expect
-				let path_string =
-					String::from(c.to_str().expect("invalid path"));
+				let path_string = c.to_string_lossy().into_owned();
 				let is_collapsed = !collapsed.is_empty()
 					&& collapsed.contains(&path_string);
 				nodes.push(FileTreeItem::new_path(
@@ -265,6 +263,29 @@ impl FileTreeItems {
 			.get(index)
 			.copied()
 			.unwrap_or(false)
+	}
+
+	/// Number of consecutive single-child subdirectories folded into `index`.
+	/// Shared between selection navigation, path copying, and row rendering
+	/// so all three agree on folded chains.
+	pub fn folded_child_count(&self, index: usize) -> usize {
+		let mut folded = 0_usize;
+		let mut idx = index;
+		while idx + 1 < self.items.len()
+			&& self.items[idx].info.indent
+				< self.items[idx + 1].info.indent
+		{
+			idx += 1;
+			if matches!(
+				self.items[idx].kind,
+				FileTreeItemKind::File(_)
+			) || self.multiple_items_at_path(idx)
+			{
+				break;
+			}
+			folded += 1;
+		}
+		folded
 	}
 }
 

@@ -77,40 +77,16 @@ impl StatusTree {
 	///
 	/// It should be impossible to select a folder which has been folded into its parent
 	fn setup_available_selections(&self) -> Vec<usize> {
-		// use the same algorithm as in filetree build_vec_text_for_drawing function
 		let mut should_skip_over: usize = 0;
-		let mut vec_available_selections: Vec<usize> = vec![];
-		let tree_items = self.tree.items();
-		for index in 0..tree_items.len() {
+		let mut vec_available_selections: Vec<usize> =
+			Vec::with_capacity(self.tree.len());
+		for index in 0..self.tree.len() {
 			if should_skip_over > 0 {
 				should_skip_over -= 1;
 				continue;
 			}
-			let mut idx_temp = index;
 			vec_available_selections.push(index);
-
-			while idx_temp < tree_items.len().saturating_sub(2)
-				&& tree_items[idx_temp].info.indent
-					< tree_items[idx_temp + 1].info.indent
-			{
-				// fold up the folder/file
-				idx_temp += 1;
-				should_skip_over += 1;
-
-				// don't fold files up
-				if let FileTreeItemKind::File(_) =
-					&tree_items[idx_temp].kind
-				{
-					should_skip_over -= 1;
-					break;
-				}
-
-				// don't fold up if more than one folder in folder
-				if self.tree.multiple_items_at_path(idx_temp) {
-					should_skip_over -= 1;
-					break;
-				}
-			}
+			should_skip_over = self.tree.folded_child_count(index);
 		}
 		vec_available_selections
 	}
@@ -198,14 +174,26 @@ impl StatusTree {
 		if self.is_empty() {
 			return None;
 		}
-
-		let res = self.tree.items().binary_search_by(|e| {
-			e.info.full_path.as_str().cmp(last_selection)
-		});
-		match res {
-			Ok(i) => Some(i),
-			Err(i) => Some(cmp::min(i, self.tree.len() - 1)),
+		// Tree items are stored in hierarchical traversal order (folders
+		// interleaved before their children), not lexicographical order, so
+		// scan directly rather than binary-searching an unsorted slice.
+		if let Some(idx) = self
+			.tree
+			.items()
+			.iter()
+			.position(|e| e.info.full_path == last_selection)
+		{
+			return Some(idx);
 		}
+		// If the exact path disappeared, select the nearest item at or after
+		// its lexicographical position (clamped to the last item).
+		let fallback = self
+			.tree
+			.items()
+			.iter()
+			.position(|e| e.info.full_path.as_str() >= last_selection)
+			.unwrap_or_else(|| self.tree.len() - 1);
+		Some(fallback)
 	}
 
 	fn selection_updown(

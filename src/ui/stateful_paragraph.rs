@@ -279,7 +279,7 @@ impl StatefulWidget for StatefulParagraph<'_> {
 				}
 			}
 			y = y.saturating_add(1);
-			if y >= text_area.height + state.scroll.y {
+			if y >= text_area.height.saturating_add(state.scroll.y) {
 				break;
 			}
 		}

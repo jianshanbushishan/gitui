@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use asyncgit::{sync::utils::repo_work_dir, AsyncGitNotification};
+use asyncgit::AsyncGitNotification;
 use crossbeam_channel::{never, tick, unbounded, Receiver};
 use scopetime::scope_time;
 
@@ -15,7 +15,6 @@ use crate::{
 	input::{Input, InputEvent, InputState},
 	keys::KeyConfig,
 	select_event,
-	spinner::Spinner,
 	ui::style::Theme,
 	watcher::RepoWatcher,
 	AsyncAppNotification, AsyncNotification, QueueEvent, Updater,
@@ -45,11 +44,26 @@ impl Gitui {
 
 		let (rx_ticker, rx_watcher, watcher) = match updater {
 			Updater::NotifyWatcher => {
-				let repo_watcher = RepoWatcher::new(
-					repo_work_dir(&cliargs.repo_path)?.as_str(),
-				);
-				let rx = repo_watcher.receiver();
-				(never(), rx, Some(repo_watcher))
+				let resolved = cliargs.repo_path.resolve()?;
+				let watch_root = resolved
+					.work_dir
+					.as_deref()
+					.unwrap_or(&resolved.git_dir);
+				match RepoWatcher::new(
+					watch_root,
+					Some(&resolved.git_dir),
+				) {
+					Ok(repo_watcher) => {
+						let rx = repo_watcher.receiver();
+						(never(), rx, Some(repo_watcher))
+					}
+					Err(err) => {
+						log::warn!(
+							"filesystem watcher unavailable ({err}); falling back to periodic polling"
+						);
+						(tick(TICK_INTERVAL), never(), None)
+					}
+				}
 			}
 			Updater::Ticker => (tick(TICK_INTERVAL), never(), None),
 		};
@@ -74,6 +88,7 @@ impl Gitui {
 		})
 	}
 
+	#[allow(clippy::too_many_lines)]
 	pub(crate) fn run_main_loop<B: ratatui::backend::Backend>(
 		&mut self,
 		terminal: &mut ratatui::Terminal<B>,
@@ -84,7 +99,6 @@ impl Gitui {
 	{
 		let spinner_ticker = tick(SPINNER_INTERVAL);
 		let never_ticker: Receiver<Instant> = never();
-		let mut spinner = Spinner::default();
 		let mut first_update = true;
 
 		loop {
@@ -92,7 +106,9 @@ impl Gitui {
 				first_update = false;
 				QueueEvent::Notify
 			} else {
-				let active_spinner_ticker = if spinner.is_active()
+				let active_spinner_ticker = if self
+					.app
+					.is_spinner_active()
 					|| self.app.has_active_timers()
 					|| self.app.is_push_in_progress()
 				{
@@ -112,17 +128,21 @@ impl Gitui {
 
 			{
 				if matches!(event, QueueEvent::SpinnerUpdate) {
-					spinner.update();
+					let spinner_active =
+						self.app.is_spinner_active();
+					if spinner_active {
+						self.app.advance_spinner();
+					}
 					let timers_changed =
 						self.app.update_timers(Instant::now());
-					// keep the push popup alive (elapsed time,
-					// progress) even when git reports nothing
-					if self.app.is_push_in_progress()
+					// Keep spinner, toast timers, and push elapsed time live inside
+					// Ratatui's double buffer without raw escape-code bypasses.
+					if spinner_active
+						|| self.app.is_push_in_progress()
 						|| timers_changed
 					{
 						self.draw(terminal)?;
 					}
-					spinner.draw(terminal)?;
 					continue;
 				}
 
@@ -149,12 +169,12 @@ impl Gitui {
 								)
 							)
 						);
-						self.app.event(ev)?;
-						if is_mouse_move {
+						let consumed = self.app.event(ev)?;
+						if is_mouse_move && !consumed {
 							redraw = false;
 						}
 					}
-					QueueEvent::Tick | QueueEvent::Notify => {
+					QueueEvent::Notify => {
 						self.app.update()?;
 					}
 					QueueEvent::AsyncEvent(ev) => {
@@ -162,7 +182,6 @@ impl Gitui {
 							ev,
 							AsyncNotification::Git(
 								AsyncGitNotification::FinishUnchanged
-									| AsyncGitNotification::StatusUnchanged(_)
 									| AsyncGitNotification::StatusPairUnchanged
 							)
 						) {
@@ -174,12 +193,16 @@ impl Gitui {
 					QueueEvent::SpinnerUpdate => unreachable!(),
 				}
 
+				if self
+					.app
+					.set_spinner_active(self.app.any_work_pending())
+				{
+					redraw = true;
+				}
+
 				if redraw {
 					self.draw(terminal)?;
 				}
-
-				spinner.set_state(self.app.any_work_pending());
-				spinner.draw(terminal)?;
 
 				if self.app.is_quit() {
 					break;

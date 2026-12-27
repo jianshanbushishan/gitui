@@ -97,6 +97,11 @@ impl Component for CredComponent {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.visible {
+			if matches!(ev, Event::Paste(_)) {
+				let _ = self.input_username.event(ev)?;
+				let _ = self.input_password.event(ev)?;
+				return Ok(EventState::Consumed);
+			}
 			if let Event::Key(e) = ev {
 				if key_match(e, self.key_config.keys.exit_popup) {
 					self.hide();

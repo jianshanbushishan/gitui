@@ -1,6 +1,5 @@
 use crate::{
 	error::Result,
-	hash,
 	sync::{
 		self, status::StatusType, RepoPath, ShowUntrackedFilesConfig,
 	},
@@ -15,11 +14,6 @@ use std::{
 		Arc, Mutex,
 	},
 };
-
-#[derive(Default, Hash, Clone, PartialEq, Eq)]
-pub struct Status {
-	pub items: Arc<[StatusItem]>,
-}
 
 /// Staged and worktree status snapshots produced by one repository scan.
 #[derive(Default, Hash, Clone, PartialEq, Eq)]
@@ -47,166 +41,6 @@ impl StatusParams {
 			status_type,
 			config,
 		}
-	}
-}
-
-struct Request<R, A>(R, Option<A>);
-
-///
-pub struct AsyncStatus {
-	current: Arc<Mutex<Request<u64, Status>>>,
-	last: Arc<Mutex<Option<Status>>>,
-	sender: Sender<AsyncGitNotification>,
-	pending: Arc<AtomicUsize>,
-	repo: RepoPath,
-	/// Counter that increments after each completed fetch.
-	generation: Arc<AtomicU64>,
-}
-
-impl AsyncStatus {
-	///
-	pub fn new(
-		repo: RepoPath,
-		sender: Sender<AsyncGitNotification>,
-	) -> Self {
-		Self {
-			repo,
-			current: Arc::new(Mutex::new(Request(0, None))),
-			last: Arc::new(Mutex::new(None)),
-			sender,
-			pending: Arc::new(AtomicUsize::new(0)),
-			generation: Arc::new(AtomicU64::new(0)),
-		}
-	}
-
-	///
-	pub fn last(&self) -> Result<Status> {
-		let last = self.last.lock()?;
-		Ok(last.clone().unwrap_or_default())
-	}
-
-	///
-	pub fn is_pending(&self) -> bool {
-		self.pending.load(Ordering::Relaxed) > 0
-	}
-
-	///
-	pub fn fetch(
-		&self,
-		params: &StatusParams,
-	) -> Result<Option<Status>> {
-		if self.is_pending() {
-			log::trace!("request blocked, still pending");
-			return Ok(None);
-		}
-
-		let generation = self.generation.load(Ordering::Relaxed);
-		let hash_request = hash(&(params, generation));
-
-		log::trace!(
-			"request: [hash: {}] (type: {:?}, gen: {})",
-			hash_request,
-			params.status_type,
-			generation,
-		);
-
-		{
-			let mut current = self.current.lock()?;
-
-			if current.0 == hash_request {
-				return Ok(current.1.clone());
-			}
-
-			current.0 = hash_request;
-			current.1 = None;
-		}
-
-		let arc_current = Arc::clone(&self.current);
-		let arc_last = Arc::clone(&self.last);
-		let arc_generation = Arc::clone(&self.generation);
-		let sender = self.sender.clone();
-		let arc_pending = Arc::clone(&self.pending);
-		let status_type = params.status_type;
-		let config = params.config;
-		let repo = self.repo.clone();
-
-		self.pending.fetch_add(1, Ordering::Relaxed);
-
-		rayon_core::spawn(move || {
-			let changed = match Self::fetch_helper(
-				&repo,
-				status_type,
-				config,
-				hash_request,
-				&arc_current,
-				&arc_last,
-			) {
-				Ok(changed) => changed,
-				Err(e) => {
-					log::error!("fetch_helper: {e}");
-					false
-				}
-			};
-
-			// Increment generation to invalidate cache for next request
-			arc_generation.fetch_add(1, Ordering::Relaxed);
-			arc_pending.fetch_sub(1, Ordering::Relaxed);
-
-			if let Err(e) = sender.send(if changed {
-				AsyncGitNotification::StatusChanged(status_type)
-			} else {
-				AsyncGitNotification::StatusUnchanged(status_type)
-			}) {
-				log::error!("send status error: {e}");
-			}
-		});
-
-		Ok(None)
-	}
-
-	fn fetch_helper(
-		repo: &RepoPath,
-		status_type: StatusType,
-		config: Option<ShowUntrackedFilesConfig>,
-		hash_request: u64,
-		arc_current: &Arc<Mutex<Request<u64, Status>>>,
-		arc_last: &Arc<Mutex<Option<Status>>>,
-	) -> Result<bool> {
-		let res = Self::get_status(repo, status_type, config)?;
-		log::trace!(
-			"status fetched: {hash_request} (type: {status_type:?})",
-		);
-
-		{
-			let mut current = arc_current.lock()?;
-			if current.0 == hash_request {
-				current.1 = Some(res.clone());
-			}
-		}
-
-		let changed = {
-			let mut last = arc_last.lock()?;
-			let changed = last.as_ref() != Some(&res);
-			*last = Some(res);
-			changed
-		};
-
-		Ok(changed)
-	}
-
-	fn get_status(
-		repo: &RepoPath,
-		status_type: StatusType,
-		config: Option<ShowUntrackedFilesConfig>,
-	) -> Result<Status> {
-		Ok(Status {
-			items: sync::status::get_status(
-				repo,
-				status_type,
-				config,
-			)?
-			.into(),
-		})
 	}
 }
 

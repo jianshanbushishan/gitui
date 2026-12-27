@@ -1,8 +1,8 @@
-use super::{commits_info::gix_get_message, CommitId, RepoPath};
-use crate::{
-	error::Result,
-	sync::{gix_repo, repository::repo},
+use super::{
+	commit_details::get_author_of_commit, commits_info::get_message,
+	CommitId, RepoPath,
 };
+use crate::{error::Result, sync::repository::repo};
 use scopetime::scope_time;
 use std::collections::{BTreeMap, HashMap};
 
@@ -49,34 +49,30 @@ pub struct TagWithMetadata {
 
 static MAX_MESSAGE_WIDTH: usize = 100;
 
-fn peel_tag_reference(
-	mut reference: gix::Reference<'_>,
-) -> Option<(gix::Commit<'_>, String, Option<String>)> {
-	let target_id = reference.follow_to_object().ok()?;
-	let object = target_id.object().ok()?;
-	match object.kind {
-		gix::object::Kind::Tag => {
-			let (name, annotation) =
-				object.try_to_tag_ref().map_or_else(
-					|_| (reference.name().shorten().to_string(), None),
-					|decoded| {
-						(
-							decoded.name.to_string(),
-							Some(decoded.message.to_string()),
-						)
-					},
-				);
-			let commit = object
-				.peel_to_kind(gix::object::Kind::Commit)
-				.ok()?
-				.into_commit();
+fn peel_tag_reference<'a>(
+	repo: &'a git2::Repository,
+	reference: &git2::Reference<'a>,
+) -> Option<(git2::Commit<'a>, String, Option<String>)> {
+	let fallback_name = reference.shorthand().ok()?.to_owned();
+	let oid = reference.resolve().ok()?.target()?;
+	let object = repo.find_object(oid, None).ok()?;
+
+	match object.into_tag() {
+		Ok(tag) => {
+			let name = tag
+				.name()
+				.ok()
+				.map_or(fallback_name, ToOwned::to_owned);
+			let annotation = tag
+				.message_bytes()
+				.map(|b| String::from_utf8_lossy(b).into_owned());
+			let commit = tag.as_object().peel_to_commit().ok()?;
 			Some((commit, name, annotation))
 		}
-		gix::object::Kind::Commit => {
-			let name = reference.name().shorten().to_string();
-			Some((object.into_commit(), name, None))
+		Err(object) => {
+			let commit = object.peel_to_commit().ok()?;
+			Some((commit, fallback_name, None))
 		}
-		_ => None,
 	}
 }
 
@@ -85,15 +81,14 @@ pub fn get_tags(repo_path: &RepoPath) -> Result<Tags> {
 	scope_time!("get_tags");
 
 	let mut res = Tags::new();
+	let repo = repo(repo_path)?;
+	let references = repo.references_glob("refs/tags/*")?;
 
-	let mut repo: gix::Repository = gix_repo(repo_path)?;
-	repo.object_cache_size_if_unset(2_usize.pow(14));
-	let platform = repo.references()?;
-	for reference in (platform.tags()?).flatten() {
+	for reference in references.flatten() {
 		if let Some((commit, name, annotation)) =
-			peel_tag_reference(reference)
+			peel_tag_reference(&repo, &reference)
 		{
-			res.entry(commit.into())
+			res.entry(CommitId::new(commit.id()))
 				.or_default()
 				.push(Tag { name, annotation });
 		}
@@ -108,45 +103,36 @@ pub fn get_tags_with_metadata(
 ) -> Result<Vec<TagWithMetadata>> {
 	scope_time!("get_tags_with_metadata");
 
-	let mut repo: gix::Repository = gix_repo(repo_path)?;
-	repo.object_cache_size_if_unset(2_usize.pow(14));
-	let mailmap = repo.open_mailmap();
-	let platform = repo.references()?;
+	let repo = repo(repo_path)?;
+	let mailmap = repo.mailmap()?;
+	let references = repo.references_glob("refs/tags/*")?;
 
 	let mut commit_cache: HashMap<CommitId, (String, i64, String)> =
 		HashMap::new();
 	let mut tags: Vec<TagWithMetadata> = Vec::new();
 
-	for reference in (platform.tags()?).flatten() {
+	for reference in references.flatten() {
 		if let Some((commit, name, annotation)) =
-			peel_tag_reference(reference)
+			peel_tag_reference(&repo, &reference)
 		{
-			let commit_id: CommitId = commit.id.into();
-			let (author, time, message) =
-				if let Some(cached) = commit_cache.get(&commit_id) {
-					cached.clone()
-				} else if let Ok(commit_ref) = commit.decode() {
-					let author = commit_ref.author().map_or_else(
-						|_| String::from("<unknown>"),
-						|sig| {
-							mailmap
-								.resolve_cow(sig)
-								.name
-								.to_string()
-						},
-					);
-					let time =
-						commit_ref.time().map_or(0, |t| t.seconds);
-					let message = gix_get_message(
-						&commit_ref,
-						Some(MAX_MESSAGE_WIDTH),
-					);
+			let commit_id = CommitId::new(commit.id());
+			let (author, time, message) = commit_cache
+				.get(&commit_id)
+				.cloned()
+				.unwrap_or_else(|| {
+					let author_sig =
+						get_author_of_commit(&commit, &mailmap);
+					let author = String::from_utf8_lossy(
+						author_sig.name_bytes(),
+					)
+					.into_owned();
+					let time = commit.time().seconds();
+					let message =
+						get_message(&commit, Some(MAX_MESSAGE_WIDTH));
 					let entry = (author, time, message);
 					commit_cache.insert(commit_id, entry.clone());
 					entry
-				} else {
-					continue;
-				};
+				});
 
 			tags.push(TagWithMetadata {
 				name,

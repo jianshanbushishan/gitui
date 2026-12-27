@@ -218,7 +218,7 @@ impl LfsPopup {
 		self.summary.clear();
 		self.details.clear();
 		self.generation = self.generation.wrapping_add(1);
-		self.job.spawn(Diagnostics {
+		self.job.spawn_io(Diagnostics {
 			repo: self.repo.borrow().clone(),
 			generation: self.generation,
 			file: self.file.clone(),

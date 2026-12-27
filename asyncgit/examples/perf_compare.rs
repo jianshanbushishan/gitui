@@ -57,7 +57,7 @@ fn main() {
 				stage.len() + workdir.len()
 			},
 		);
-		measure(&format!("status_gix/{fixture}"), iterations, || {
+		measure(&format!("status_both/{fixture}"), iterations, || {
 			let count = get_status(
 				&path,
 				StatusType::Both,
@@ -85,18 +85,18 @@ fn main() {
 	});
 	let root_path = root.join("clean");
 	let path: RepoPath = root_path.clone().into();
-	measure("history/gix_walk_300", iterations * 2, || {
-		let mut repo = gix::open(&root_path).unwrap();
+	measure("history/git2_walk_300", iterations * 2, || {
+		let repo = git2::Repository::open(&root_path).unwrap();
 		let mut ids = Vec::new();
-		LogWalkerWithoutFilter::new(&mut repo, 300)
+		LogWalkerWithoutFilter::new(&repo, 300)
 			.unwrap()
 			.read(&mut ids)
 			.unwrap();
 		ids.len()
 	});
-	let mut repo = gix::open(&root_path).unwrap();
+	let repo = git2::Repository::open(&root_path).unwrap();
 	let mut ids = Vec::new();
-	LogWalkerWithoutFilter::new(&mut repo, 300)
+	LogWalkerWithoutFilter::new(&repo, 300)
 		.unwrap()
 		.read(&mut ids)
 		.unwrap();

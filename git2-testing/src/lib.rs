@@ -67,6 +67,8 @@ fn init_log() {
 pub fn repo_init_bare() -> (TempDir, Repository) {
 	init_log();
 
+	sandbox_config_files();
+
 	let tmp_repo_dir = TempDir::new().unwrap();
 	let bare_repo =
 		Repository::init_bare(tmp_repo_dir.path()).unwrap();
@@ -80,12 +82,14 @@ pub fn repo_init_bare() -> (TempDir, Repository) {
 #[allow(unsafe_code)]
 fn sandbox_config_files() {
 	use git2::{opts::set_search_path, ConfigLevel};
-	use std::sync::Once;
+	use std::sync::OnceLock;
 
-	static INIT: Once = Once::new();
+	// Retain the TempDir for the test process lifetime so the directory
+	// configured in libgit2 actually stays present and empty.
+	static SANDBOX_DIR: OnceLock<TempDir> = OnceLock::new();
 
 	// Adapted from https://github.com/rust-lang/cargo/pull/9035
-	INIT.call_once(|| unsafe {
+	let _ = SANDBOX_DIR.get_or_init(|| unsafe {
 		let temp_dir = TempDir::new().unwrap();
 		let path = temp_dir.path();
 
@@ -93,5 +97,6 @@ fn sandbox_config_files() {
 		set_search_path(ConfigLevel::Global, path).unwrap();
 		set_search_path(ConfigLevel::XDG, path).unwrap();
 		set_search_path(ConfigLevel::ProgramData, path).unwrap();
+		temp_dir
 	});
 }

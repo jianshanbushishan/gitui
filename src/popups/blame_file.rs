@@ -351,18 +351,7 @@ impl Component for BlameFilePopup {
 					key,
 					self.key_config.keys.goto_line,
 				) {
-					let maybe_blame_result = &self
-						.blame
-						.as_ref()
-						.and_then(|blame| blame.result());
-					if let Some(blame_result) = maybe_blame_result {
-						let max_line = blame_result.lines().len() - 1;
-						self.queue.push(
-							InternalEvent::OpenGotoLinePopup(
-								max_line,
-							),
-						);
-					}
+					self.start_goto_line();
 				}
 
 				return Ok(EventState::Consumed);
@@ -374,6 +363,11 @@ impl Component for BlameFilePopup {
 
 	fn is_visible(&self) -> bool {
 		self.visible
+	}
+
+	fn hide(&mut self) {
+		self.visible = false;
+		self.blame = None;
 	}
 
 	fn show(&mut self) -> Result<()> {
@@ -400,6 +394,49 @@ impl BlameFilePopup {
 			git_sender: env.sender_git.clone(),
 			blame: None,
 			repo: env.repo.clone(),
+		}
+	}
+
+	pub fn refresh_locale(&mut self) {
+		self.title = strings::blame_title(&self.key_config);
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		if let Some(blame_result) =
+			self.blame.as_ref().and_then(|blame| blame.result())
+		{
+			let max_line = blame_result.lines().len();
+			if max_line > 0 {
+				self.queue
+					.push(InternalEvent::OpenGotoLinePopup(max_line));
+				return true;
+			}
+		}
+		false
+	}
+
+	pub fn refresh_theme(&mut self) {
+		match self.blame.take() {
+			Some(
+				BlameProcess::Result(res)
+				| BlameProcess::SyntaxHighlighting {
+					unstyled_file_blame: res,
+					..
+				},
+			) => {
+				let unstyled = SyntaxFileBlame {
+					file_blame: res.file_blame,
+					styled_text: None,
+				};
+				self.blame = Some(BlameProcess::SyntaxHighlighting {
+					unstyled_file_blame: unstyled,
+					job: AsyncSingleJob::new(self.app_sender.clone()),
+				});
+				self.highlight_blame_lines();
+			}
+			other => {
+				self.blame = other;
+			}
 		}
 	}
 
@@ -532,7 +569,8 @@ impl BlameFilePopup {
 				if syntax.path()
 					== Path::new(unstyled_file_blame.path())
 				{
-					let styled_text = syntax.to_owned_text();
+					let styled_text = syntax
+						.to_owned_text(self.theme.text(false, false));
 					if let Some(BlameProcess::SyntaxHighlighting {
 						unstyled_file_blame,
 						..
@@ -679,21 +717,21 @@ impl BlameFilePopup {
 
 		let line_number_width = self.get_line_number_width();
 
-		let text_cell = styled_text.as_ref().map_or_else(
-			|| {
-				Cell::from(tabs_to_spaces(String::from(line)))
-					.style(self.theme.text(true, false))
-			},
-			|styled_text| {
-				let styled_text =
-					styled_text.lines[line_number].clone();
-				Cell::from(styled_text)
-			},
-		);
+		let text_cell = styled_text
+			.as_ref()
+			.and_then(|st| st.lines.get(line_number))
+			.map_or_else(
+				|| {
+					Cell::from(tabs_to_spaces(String::from(line)))
+						.style(self.theme.text(true, false))
+				},
+				|styled_line| Cell::from(styled_line.clone()),
+			);
 
 		cells.push(
 			Cell::from(format!(
-				"{line_number:>line_number_width$}{VERTICAL}",
+				"{:>line_number_width$}{VERTICAL}",
+				line_number + 1
 			))
 			.style(self.theme.text(true, false)),
 		);
@@ -744,11 +782,17 @@ impl BlameFilePopup {
 		self.blame
 			.as_ref()
 			.and_then(|blame| blame.result())
-			.map_or(0, |file_blame| file_blame.lines().len() - 1)
+			.map_or(0, |file_blame| {
+				file_blame.lines().len().saturating_sub(1)
+			})
 	}
 
 	fn get_line_number_width(&self) -> usize {
-		let max_line_number = self.get_max_line_number();
+		let max_line_number = self
+			.blame
+			.as_ref()
+			.and_then(|blame| blame.result())
+			.map_or(1, |file_blame| file_blame.lines().len().max(1));
 
 		number_of_digits(max_line_number)
 	}
@@ -789,7 +833,9 @@ impl BlameFilePopup {
 			self.open_request.as_ref().and_then(|req| req.selection)
 		{
 			let mut table_state = self.table_state.take();
-			table_state.select(Some(selection));
+			table_state.select(Some(
+				selection.min(self.get_max_line_number()),
+			));
 			self.table_state.set(table_state);
 		}
 	}
@@ -809,11 +855,13 @@ impl BlameFilePopup {
 			})
 	}
 
-	pub fn goto_line(&mut self, line: usize) {
+	pub fn goto_line(&mut self, line_1based: usize) {
 		self.visible = true;
 		let mut table_state = self.table_state.take();
-		table_state
-			.select(Some(line.clamp(0, self.get_max_line_number())));
+		let target = line_1based
+			.saturating_sub(1)
+			.clamp(0, self.get_max_line_number());
+		table_state.select(Some(target));
 		self.table_state.set(table_state);
 	}
 
@@ -826,9 +874,10 @@ impl BlameFilePopup {
 
 				let commit_id =
 					table_state.selected().and_then(|selected| {
-						file_blame.lines()[selected]
-							.0
-							.as_ref()
+						file_blame
+							.lines()
+							.get(selected)
+							.and_then(|(hunk, _)| hunk.as_ref())
 							.map(|hunk| hunk.commit_id)
 					});
 

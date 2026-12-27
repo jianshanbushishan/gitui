@@ -1,8 +1,7 @@
 use anyhow::Result;
 use asyncgit::sync::{self, validate_remote_name, RepoPathRef};
 use crossterm::event::Event;
-use easy_cast::Cast;
-use ratatui::{widgets::Paragraph, Frame};
+use ratatui::Frame;
 
 use crate::{
 	app::Environment,
@@ -143,39 +142,27 @@ impl CreateRemotePopup {
 			State::Name => self.input.get_text(),
 			State::Url { .. } => return,
 		};
-
-		if !remote_name.is_empty() {
-			let valid = validate_remote_name(remote_name);
-
-			if !valid {
-				let msg = strings::remote_name_invalid();
-				let msg_length: u16 = msg.len().cast();
-				let w = Paragraph::new(msg)
-					.style(self.theme.text_danger());
-
-				let rect = {
-					let mut rect = self.input.get_area();
-					rect.y += rect.height.saturating_sub(1);
-					rect.height = 1;
-					let offset =
-						rect.width.saturating_sub(msg_length + 1);
-					rect.width =
-						rect.width.saturating_sub(offset + 1);
-					rect.x += offset;
-
-					rect
-				};
-
-				f.render_widget(w, rect);
-			}
+		if !remote_name.is_empty()
+			&& !validate_remote_name(remote_name)
+		{
+			crate::ui::draw_input_warning(
+				f,
+				self.input.get_area(),
+				strings::remote_name_invalid(),
+				&self.theme,
+			);
 		}
 	}
 
 	fn handle_submit(&mut self) {
 		match &self.state {
 			State::Name => {
+				let name = self.input.get_text();
+				if name.is_empty() || !validate_remote_name(name) {
+					return;
+				}
 				self.state = State::Url {
-					name: self.input.get_text().to_string(),
+					name: name.to_string(),
 				};
 
 				self.input.clear();

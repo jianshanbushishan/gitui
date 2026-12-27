@@ -11,7 +11,7 @@ use crate::{
 	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
 	strings::{self, order},
 	try_or_popup,
-	ui::style::SharedTheme,
+	ui::{style::SharedTheme, SplitPane, SplitSlot},
 };
 use anyhow::Result;
 use asyncgit::{
@@ -26,7 +26,7 @@ use asyncgit::{
 };
 use crossbeam_channel::Sender;
 use crossterm::event::{
-	Event, KeyCode, MouseButton, MouseEventKind,
+	Event, MouseButton, MouseEventKind,
 };
 use indexmap::IndexSet;
 use ratatui::{
@@ -36,7 +36,6 @@ use ratatui::{
 	Frame,
 };
 use std::{
-	cell::Cell,
 	rc::Rc,
 	sync::{
 		atomic::{AtomicBool, Ordering},
@@ -81,12 +80,7 @@ pub struct Revlog {
 	sender: Sender<AsyncGitNotification>,
 	theme: SharedTheme,
 	options: SharedOptions,
-	total_area: Cell<Rect>,
-	list_area: Cell<Rect>,
-	details_area: Cell<Rect>,
-	dragging_split: bool,
-	hover_split: bool,
-	details_zoomed: bool,
+	split: SplitPane,
 }
 
 impl Revlog {
@@ -122,13 +116,18 @@ impl Revlog {
 			sender: env.sender_git.clone(),
 			theme: env.theme.clone(),
 			options: env.options.clone(),
-			total_area: Cell::new(Rect::default()),
-			list_area: Cell::new(Rect::default()),
-			details_area: Cell::new(Rect::default()),
-			dragging_split: false,
-			hover_split: false,
-			details_zoomed: false,
+			split: SplitPane::new(SplitSlot::Log),
 		}
+	}
+
+	pub fn refresh_locale(&mut self) {
+		if self.viewing_branch.is_none() {
+			self.list
+				.set_title(strings::log_title(&self.key_config));
+		}
+		self.list.set_empty_hint(
+			crate::i18n::tr("No commits", "暂无提交"),
+		);
 	}
 
 	pub fn copy_selected_commit_hash(&self) -> Result<()> {
@@ -488,7 +487,7 @@ impl Revlog {
 						.title(Span::styled(
 							format!(
 								"{} {}",
-								strings::POPUP_TITLE_LOG_SEARCH,
+								strings::popup_title_log_search(),
 								title
 							),
 							self.theme.title(true),
@@ -553,47 +552,31 @@ impl DrawableComponent for Revlog {
 			Rc::new([area])
 		};
 
-		self.total_area.set(area[0]);
-		let left_ratio = self.options.borrow().log_left_ratio();
-		let right_ratio = 100 - left_ratio;
+		let details_visible = self.commit_details.is_visible();
+		let zoomed = details_visible && self.split.is_zoomed();
+		let (list_rect, details_rect) = self.split.split(
+			area[0],
+			&self.options,
+			details_visible,
+			zoomed,
+		);
 
-		let chunks = Layout::default()
-			.direction(Direction::Horizontal)
-			.constraints([
-				Constraint::Percentage(left_ratio),
-				Constraint::Percentage(right_ratio),
-			])
-			.split(area[0]);
-
-		if self.commit_details.is_visible() {
-			if self.details_zoomed {
-				self.list_area.set(Rect::default());
-				self.details_area.set(area[0]);
-				self.commit_details.draw(f, area[0])?;
+		if details_visible {
+			if zoomed {
+				self.commit_details.draw(f, details_rect)?;
 			} else {
-				self.list_area.set(chunks[0]);
-				self.details_area.set(chunks[1]);
-				self.list.draw(f, chunks[0])?;
-				self.commit_details.draw(f, chunks[1])?;
-				if self.options.borrow().mouse_support()
-					|| self.dragging_split
-					|| self.hover_split
-				{
-					crate::ui::draw_split_handle(
-						f.buffer_mut(),
-						chunks[1].x,
-						area[0].y,
-						area[0].height,
-						self.dragging_split || self.hover_split,
-						&self.theme,
-					);
-				}
+				self.list.draw(f, list_rect)?;
+				self.commit_details.draw(f, details_rect)?;
+				self.split.draw_handle(
+					f.buffer_mut(),
+					&self.options,
+					&self.theme,
+					true,
+				);
 			}
 			self.commit_details.files().draw_popup(f)?;
 		} else {
-			self.list_area.set(area[0]);
-			self.details_area.set(Rect::default());
-			self.list.draw(f, area[0])?;
+			self.list.draw(f, list_rect)?;
 		}
 
 		if self.is_in_search_mode() {
@@ -612,20 +595,19 @@ impl Component for Revlog {
 			// CommitList handles checkout directly; intercept it before routing.
 			if let Event::Mouse(mouse) = ev {
 				let pos = Position::new(mouse.column, mouse.row);
-				let total = self.total_area.get();
-				let list_area = self.list_area.get();
-				let details_area = self.details_area.get();
+				let list_area = self.split.left_area();
+				let details_area = self.split.right_area();
+				let split_visible = self.commit_details.is_visible()
+					&& !self.split.is_zoomed();
+				if self
+					.split
+					.handle_mouse(*mouse, &self.options, split_visible)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
 				match mouse.kind {
 					MouseEventKind::Down(MouseButton::Left) => {
-						if !self.details_zoomed
-							&& self.commit_details.is_visible()
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(details_area.x) <= 1
-						{
-							self.dragging_split = true;
-							return Ok(EventState::Consumed);
-						}
 						if self.commit_details.is_visible()
 							&& details_area.contains(pos)
 							&& self.commit_details.handle_mouse(*mouse)
@@ -641,37 +623,6 @@ impl Component for Revlog {
 							}
 							return Ok(EventState::Consumed);
 						}
-					}
-					MouseEventKind::Drag(MouseButton::Left)
-						if self.dragging_split && total.width > 0 =>
-					{
-						let rel = mouse.column.saturating_sub(total.x);
-						let ratio = u16::try_from(
-							u32::from(rel) * 100
-								/ u32::from(total.width),
-						)
-						.unwrap_or(60);
-						self.options
-							.borrow_mut()
-							.set_log_left_ratio_preview(ratio);
-						return Ok(EventState::Consumed);
-					}
-					MouseEventKind::Moved => {
-						let hovering = self.commit_details.is_visible()
-							&& !self.details_zoomed
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(details_area.x) <= 1;
-						self.hover_split = hovering;
-					}
-					MouseEventKind::Up(MouseButton::Left)
-						if self.dragging_split =>
-					{
-						self.dragging_split = false;
-						self.options
-							.borrow_mut()
-							.save_preferences_now();
-						return Ok(EventState::Consumed);
 					}
 					MouseEventKind::ScrollDown
 					| MouseEventKind::ScrollUp => {
@@ -737,12 +688,10 @@ impl Component for Revlog {
 				{
 					return Ok(EventState::Consumed);
 				}
-				if k.modifiers.is_empty()
-					&& k.code == KeyCode::Char('z')
+				if key_match(k, self.key_config.keys.pane_zoom)
 					&& self.commit_details.is_visible()
 				{
-					self.details_zoomed = !self.details_zoomed;
-					if self.details_zoomed {
+					if self.split.toggle_zoom() {
 						self.commit_details.focus_details();
 					}
 					return Ok(EventState::Consumed);
@@ -752,7 +701,7 @@ impl Component for Revlog {
 					if self.commit_details.is_visible() {
 						self.commit_details.focus_details();
 					} else {
-						self.details_zoomed = false;
+						self.split.set_zoomed(false);
 					}
 					self.update()?;
 					return Ok(EventState::Consumed);
@@ -775,7 +724,7 @@ impl Component for Revlog {
 				} else if key_match(k, self.key_config.keys.copy) {
 					try_or_popup!(
 						self,
-						strings::POPUP_FAIL_COPY,
+						strings::popup_fail_copy(),
 						self.list.copy_commit_hash()
 					);
 					return Ok(EventState::Consumed);

@@ -8,7 +8,7 @@ use crate::{
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, Queue},
 	strings::{self, symbol},
-	ui::style::{SharedTheme, Theme},
+	ui::style::SharedTheme,
 	ui::{calc_scroll_top, draw_scrollbar, Orientation},
 };
 use anyhow::Result;
@@ -93,8 +93,13 @@ impl CommitList {
 			queue: env.queue.clone(),
 			key_config: env.key_config.clone(),
 			title: title.into(),
-			empty_hint: "No commits".to_owned(),
+			empty_hint: crate::i18n::tr("No commits", "暂无提交")
+				.to_owned(),
 		}
+	}
+
+	pub fn set_title(&mut self, title: impl Into<Box<str>>) {
+		self.title = title.into();
 	}
 
 	pub fn set_empty_hint(&mut self, hint: impl Into<String>) {
@@ -195,7 +200,7 @@ impl CommitList {
 		if let Some(yank) = self.concat_selected_commit_ids() {
 			crate::clipboard::copy_string(&yank)?;
 			self.queue.push(InternalEvent::ShowInfoLabeledMsg(
-				strings::POPUP_SUCCESS_COPY.to_string(),
+				strings::popup_success_copy().to_string(),
 				strings::copy_success(&yank),
 			));
 		}
@@ -607,7 +612,7 @@ impl CommitList {
 		tags: Option<String>,
 		local_branches: Option<String>,
 		remote_branches: Option<String>,
-		theme: &Theme,
+		theme: &SharedTheme,
 		width: usize,
 		now: DateTime<Local>,
 		marked: Option<bool>,

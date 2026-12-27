@@ -13,12 +13,10 @@ Enter or right-arrow. To close again, press ESC.
 
 mod files;
 mod revlog;
-mod stashing;
 mod stashlist;
 mod status;
 
 pub use files::FilesTab;
 pub use revlog::Revlog;
-pub use stashing::StashingOptions;
 pub use stashlist::StashList;
 pub use status::Status;

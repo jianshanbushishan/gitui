@@ -38,16 +38,22 @@ impl KeyConfig {
 		key_bindings_path: Option<&PathBuf>,
 		key_symbols_path: Option<&PathBuf>,
 	) -> Result<Self> {
-		let keys = KeysList::init(
-			key_bindings_path
-				.unwrap_or(&Self::get_config_file()?)
-				.clone(),
-		);
-		let symbols = KeySymbols::init(
-			key_symbols_path
-				.unwrap_or(&Self::get_symbols_file()?)
-				.clone(),
-		);
+		let resolve = |explicit: Option<&PathBuf>,
+		               default_fn: fn() -> Result<PathBuf>|
+		 -> Result<PathBuf> {
+			explicit.map_or_else(default_fn, |p| {
+				Ok(canonicalize(p).unwrap_or_else(|_| p.clone()))
+			})
+		};
+
+		let keys = KeysList::init(resolve(
+			key_bindings_path,
+			Self::get_config_file,
+		)?);
+		let symbols = KeySymbols::init(&resolve(
+			key_symbols_path,
+			Self::get_symbols_file,
+		)?);
 
 		Ok(Self { keys, symbols })
 	}
@@ -74,6 +80,7 @@ impl KeyConfig {
 	}
 
 	pub fn get_hint(&self, ev: GituiKeyEvent) -> String {
+		let mods = self.get_modifier_hint(ev.modifiers);
 		match ev.code {
 			KeyCode::Down
 			| KeyCode::Up
@@ -90,50 +97,36 @@ impl KeyConfig {
 			| KeyCode::Delete
 			| KeyCode::Insert
 			| KeyCode::Esc => {
-				format!(
-					"{}{}",
-					self.get_modifier_hint(ev.modifiers),
-					self.get_key_symbol(ev.code)
-				)
+				format!("{mods}{}", self.get_key_symbol(ev.code))
 			}
-			KeyCode::Char(' ') => String::from(symbol::SPACE),
-			KeyCode::Char(c) => {
-				format!(
-					"{}{}",
-					self.get_modifier_hint(ev.modifiers),
-					c
-				)
-			}
-			KeyCode::F(u) => {
-				format!(
-					"{}F{}",
-					self.get_modifier_hint(ev.modifiers),
-					u
-				)
-			}
-			KeyCode::Null => {
-				self.get_modifier_hint(ev.modifiers).into()
-			}
+			KeyCode::Char(' ') => format!("{mods}{}", symbol::SPACE),
+			KeyCode::Char(c) => format!("{mods}{c}"),
+			KeyCode::F(u) => format!("{mods}F{u}"),
+			KeyCode::Null => mods,
 			_ => String::new(),
 		}
 	}
 
-	fn get_modifier_hint(&self, modifier: KeyModifiers) -> &str {
-		match modifier {
-			KeyModifiers::CONTROL => &self.symbols.control,
-			KeyModifiers::SHIFT => &self.symbols.shift,
-			KeyModifiers::ALT => &self.symbols.alt,
-			_ => "",
+	fn get_modifier_hint(&self, modifier: KeyModifiers) -> String {
+		let mut out = String::new();
+		if modifier.contains(KeyModifiers::CONTROL) {
+			out.push_str(&self.symbols.control);
 		}
+		if modifier.contains(KeyModifiers::ALT) {
+			out.push_str(&self.symbols.alt);
+		}
+		if modifier.contains(KeyModifiers::SHIFT) {
+			out.push_str(&self.symbols.shift);
+		}
+		out
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::fs;
 	use std::io::Write;
-	use tempfile::NamedTempFile;
+	use tempfile::{NamedTempFile, TempDir};
 
 	#[test]
 	fn test_get_hint() {
@@ -143,128 +136,70 @@ mod tests {
 			KeyModifiers::CONTROL,
 		));
 		assert_eq!(h, "^c");
+
+		// Multi-modifier and Ctrl+Space hints format cleanly.
+		let multi = config.get_hint(GituiKeyEvent::new(
+			KeyCode::Char(' '),
+			KeyModifiers::CONTROL,
+		));
+		assert_eq!(multi, format!("^{}", symbol::SPACE));
+
+		let ctrl_shift = config.get_hint(GituiKeyEvent::new(
+			KeyCode::Enter,
+			KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+		));
+		assert_eq!(
+			ctrl_shift,
+			format!("^{}{}", config.symbols.shift, config.symbols.enter)
+		);
 	}
 
 	#[test]
 	fn test_symbolic_links() {
-		let app_home = get_app_config_path().unwrap();
-		fs::create_dir_all(&app_home).unwrap();
-		// save current config
-		let original_key_list_path = app_home.join(KEY_LIST_FILENAME);
-		let renamed_key_list = if original_key_list_path.exists() {
-			let temp = NamedTempFile::new_in(&app_home).unwrap();
-			fs::rename(&original_key_list_path, &temp).unwrap();
-			Some(temp)
-		} else {
-			None
-		};
-		let original_key_symbols_path =
-			app_home.join(KEY_SYMBOLS_FILENAME);
-		let renamed_key_symbols = if original_key_symbols_path
-			.exists()
+		// Isolated temp directory — never modifies the user's real config dir.
+		let dir = TempDir::new().unwrap();
+		let mut target_key_list =
+			NamedTempFile::new_in(dir.path()).unwrap();
+		writeln!(
+			target_key_list,
+			r#"( move_down: Some(( code: Char('j'), modifiers: "CONTROL")), )"#
+		)
+		.unwrap();
+
+		let mut target_key_symbols =
+			NamedTempFile::new_in(dir.path()).unwrap();
+		writeln!(target_key_symbols, r#"( esc: Some("Esc"), )"#)
+			.unwrap();
+
+		let link_key_list = dir.path().join(KEY_LIST_FILENAME);
+		let link_key_symbols = dir.path().join(KEY_SYMBOLS_FILENAME);
+
+		// Creating symlinks on Windows may require elevated privileges or
+		// Developer Mode; skip gracefully if OS denies symlink creation.
+		if create_symlink(target_key_list.path(), &link_key_list)
+			.is_err()
+			|| create_symlink(
+				target_key_symbols.path(),
+				&link_key_symbols,
+			)
+			.is_err()
 		{
-			let temp = NamedTempFile::new_in(&app_home).unwrap();
-			fs::rename(&original_key_symbols_path, &temp).unwrap();
-			Some(temp)
-		} else {
-			None
-		};
-
-		// create temporary config files
-		let mut temporary_key_list =
-			NamedTempFile::new_in(&app_home).unwrap();
-		writeln!(
-			temporary_key_list,
-			r#"
-(
-	move_down: Some(( code: Char('j'), modifiers: "CONTROL")),
-)
-"#
-		)
-		.unwrap();
-
-		let mut temporary_key_symbols =
-			NamedTempFile::new_in(&app_home).unwrap();
-		writeln!(
-			temporary_key_symbols,
-			r#"
-(
-	esc: Some("Esc"),
-)
-"#
-		)
-		.unwrap();
-
-		// testing
-		let result = std::panic::catch_unwind(|| {
-			let loaded_config = KeyConfig::init(None, None).unwrap();
-			assert_eq!(
-				loaded_config.keys.move_down,
-				KeysList::default().move_down
-			);
-			assert_eq!(
-				loaded_config.symbols.esc,
-				KeySymbols::default().esc
-			);
-
-			create_symlink(
-				&temporary_key_symbols,
-				&original_key_symbols_path,
-			)
-			.unwrap();
-			let loaded_config = KeyConfig::init(None, None).unwrap();
-			assert_eq!(
-				loaded_config.keys.move_down,
-				KeysList::default().move_down
-			);
-			assert_eq!(loaded_config.symbols.esc, "Esc");
-
-			create_symlink(
-				&temporary_key_list,
-				&original_key_list_path,
-			)
-			.unwrap();
-			let loaded_config = KeyConfig::init(None, None).unwrap();
-			assert_eq!(
-				loaded_config.keys.move_down,
-				GituiKeyEvent::new(
-					KeyCode::Char('j'),
-					KeyModifiers::CONTROL
-				)
-			);
-			assert_eq!(loaded_config.symbols.esc, "Esc");
-
-			fs::remove_file(&original_key_symbols_path).unwrap();
-			let loaded_config = KeyConfig::init(None, None).unwrap();
-			assert_eq!(
-				loaded_config.keys.move_down,
-				GituiKeyEvent::new(
-					KeyCode::Char('j'),
-					KeyModifiers::CONTROL
-				)
-			);
-			assert_eq!(
-				loaded_config.symbols.esc,
-				KeySymbols::default().esc
-			);
-
-			fs::remove_file(&original_key_list_path).unwrap();
-		});
-
-		// remove symlinks from testing if they still exist
-		let _ = fs::remove_file(&original_key_list_path);
-		let _ = fs::remove_file(&original_key_symbols_path);
-
-		// restore original config files
-		if let Some(temp) = renamed_key_list {
-			let _ = fs::rename(&temp, &original_key_list_path);
+			return;
 		}
 
-		if let Some(temp) = renamed_key_symbols {
-			let _ = fs::rename(&temp, &original_key_symbols_path);
-		}
-
-		assert!(result.is_ok());
+		let loaded = KeyConfig::init(
+			Some(&link_key_list),
+			Some(&link_key_symbols),
+		)
+		.unwrap();
+		assert_eq!(
+			loaded.keys.move_down,
+			GituiKeyEvent::new(
+				KeyCode::Char('j'),
+				KeyModifiers::CONTROL
+			)
+		);
+		assert_eq!(loaded.symbols.esc, "Esc");
 	}
 
 	#[cfg(not(target_os = "windows"))]

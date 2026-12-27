@@ -31,6 +31,9 @@ impl FileTreeItems {
 			visible_indices: Vec::new(),
 			files: list.len(),
 		};
+		if !collapsed.is_empty() {
+			res.update_visibility(None, 0, true);
+		}
 		res.rebuild_visible_indices();
 
 		Ok(res)
@@ -88,13 +91,13 @@ impl FileTreeItems {
 		self.files
 	}
 
-	/// iterates visible elements
-	pub const fn iterate(
+	/// iterates visible elements starting from `start_visual`
+	pub fn iterate(
 		&self,
-		start: usize,
+		start_visual: usize,
 		max_amount: usize,
 	) -> TreeItemsIterator<'_> {
-		TreeItemsIterator::new(self, start, max_amount)
+		TreeItemsIterator::new(self, start_visual, max_amount)
 	}
 
 	fn push_dirs<'a>(
@@ -253,12 +256,15 @@ impl FileTreeItems {
 			.tree_items
 			.iter_mut()
 			.rev()
-			.skip(item_count - index - 1)
+			.skip(item_count.saturating_sub(index + 1))
 		{
 			if item.info().indent() == current_indent {
 				item.show();
 				shown += 1;
-			} else if item.info().indent() == current_indent - 1 {
+			} else if current_indent
+				.checked_sub(1)
+				.is_some_and(|parent| item.info().indent() == parent)
+			{
 				// this must be our parent
 
 				item.expand_path();
@@ -294,7 +300,10 @@ impl FileTreeItems {
 				item.show();
 				shown += 1;
 			}
-			if item.info().indent() == current_indent - 1 {
+			if current_indent
+				.checked_sub(1)
+				.is_some_and(|parent| item.info().indent() == parent)
+			{
 				// this must be our parent
 
 				item.show();
@@ -375,8 +384,8 @@ impl FileTreeItems {
 
 		for mut item in items.drain(..) {
 			while let Some(&(dir_idx, count)) = active_folds.last() {
-				let prefix = out[dir_idx].info().full_path_str();
-				if item.info().full_path_str().starts_with(prefix) {
+				let prefix = out[dir_idx].info().full_path();
+				if item.info().full_path().starts_with(prefix) {
 					break;
 				}
 				current_unindent -= count;

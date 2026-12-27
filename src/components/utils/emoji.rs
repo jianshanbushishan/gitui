@@ -1,8 +1,7 @@
-use once_cell::sync::Lazy;
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::LazyLock};
 
-static EMOJI_REPLACER: Lazy<gh_emoji::Replacer> =
-	Lazy::new(gh_emoji::Replacer::new);
+static EMOJI_REPLACER: LazyLock<gh_emoji::Replacer> =
+	LazyLock::new(gh_emoji::Replacer::new);
 
 // Replace markdown emojis with Unicode equivalent
 // :hammer: --> 🔨

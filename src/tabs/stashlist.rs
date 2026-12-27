@@ -8,25 +8,19 @@ use crate::{
 	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
-	popups::InspectCommitOpen,
+	popups::{InspectCommitOpen, StashingOptions},
 	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
 	strings,
-	tabs::StashingOptions,
+	ui::{SplitPane, SplitSlot},
 };
 use anyhow::Result;
 use asyncgit::{
 	sync::{self, CommitId, RepoPath, RepoPathRef},
 	AsyncGitNotification, CommitFilesParams,
 };
-use crossterm::event::{
-	Event, KeyCode, MouseButton, MouseEventKind,
-};
-use ratatui::layout::{
-	Constraint, Direction, Layout, Position, Rect,
-};
-use std::cell::Cell;
+use crossterm::event::{Event, MouseButton, MouseEventKind};
+use ratatui::layout::Position;
 
-#[allow(clippy::struct_excessive_bools)]
 pub struct StashList {
 	repo: RepoPathRef,
 	list: CommitList,
@@ -36,12 +30,7 @@ pub struct StashList {
 	key_config: SharedKeyConfig,
 	options: SharedOptions,
 	theme: crate::ui::style::SharedTheme,
-	total_area: Cell<Rect>,
-	list_area: Cell<Rect>,
-	details_area: Cell<Rect>,
-	dragging_split: bool,
-	hover_split: bool,
-	details_zoomed: bool,
+	split: SplitPane,
 }
 
 impl StashList {
@@ -68,12 +57,7 @@ impl StashList {
 			repo: env.repo.clone(),
 			options: env.options.clone(),
 			theme: env.theme.clone(),
-			total_area: Cell::new(Rect::default()),
-			list_area: Cell::new(Rect::default()),
-			details_area: Cell::new(Rect::default()),
-			dragging_split: false,
-			hover_split: false,
-			details_zoomed: false,
+			split: SplitPane::new(SplitSlot::Log),
 		}
 	}
 
@@ -82,6 +66,8 @@ impl StashList {
 	}
 
 	pub fn refresh_locale(&mut self) {
+		self.list
+			.set_title(strings::stashlist_title(&self.key_config));
 		self.list.set_empty_hint(format!(
 			"{} [{}]",
 			tr(
@@ -231,47 +217,30 @@ impl DrawableComponent for StashList {
 		f: &mut ratatui::Frame,
 		rect: ratatui::layout::Rect,
 	) -> Result<()> {
-		self.total_area.set(rect);
-		if self.commit_details.is_visible() {
-			if self.details_zoomed {
-				self.list_area.set(Rect::default());
-				self.details_area.set(rect);
-				self.commit_details.draw(f, rect)?;
+		let details_visible = self.commit_details.is_visible();
+		let zoomed = details_visible && self.split.is_zoomed();
+		let (list_rect, details_rect) = self.split.split(
+			rect,
+			&self.options,
+			details_visible,
+			zoomed,
+		);
+		if details_visible {
+			if zoomed {
+				self.commit_details.draw(f, details_rect)?;
 			} else {
-				let left_ratio = self.options.borrow().log_left_ratio();
-				let right_ratio = 100 - left_ratio;
-
-				let chunks = Layout::default()
-					.direction(Direction::Horizontal)
-					.constraints([
-						Constraint::Percentage(left_ratio),
-						Constraint::Percentage(right_ratio),
-					])
-					.split(rect);
-
-				self.list_area.set(chunks[0]);
-				self.details_area.set(chunks[1]);
-				self.list.draw(f, chunks[0])?;
-				self.commit_details.draw(f, chunks[1])?;
-				if self.options.borrow().mouse_support()
-					|| self.dragging_split
-					|| self.hover_split
-				{
-					crate::ui::draw_split_handle(
-						f.buffer_mut(),
-						chunks[1].x,
-						rect.y,
-						rect.height,
-						self.dragging_split || self.hover_split,
-						&self.theme,
-					);
-				}
+				self.list.draw(f, list_rect)?;
+				self.commit_details.draw(f, details_rect)?;
+				self.split.draw_handle(
+					f.buffer_mut(),
+					&self.options,
+					&self.theme,
+					true,
+				);
 			}
 			self.commit_details.files().draw_popup(f)?;
 		} else {
-			self.list_area.set(rect);
-			self.details_area.set(Rect::default());
-			self.list.draw(f, rect)?;
+			self.list.draw(f, list_rect)?;
 		}
 
 		Ok(())
@@ -339,20 +308,19 @@ impl Component for StashList {
 		if self.is_visible() {
 			if let Event::Mouse(mouse) = ev {
 				let pos = Position::new(mouse.column, mouse.row);
-				let total = self.total_area.get();
-				let list_area = self.list_area.get();
-				let details_area = self.details_area.get();
+				let list_area = self.split.left_area();
+				let details_area = self.split.right_area();
+				let split_visible = self.commit_details.is_visible()
+					&& !self.split.is_zoomed();
+				if self
+					.split
+					.handle_mouse(*mouse, &self.options, split_visible)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
 				match mouse.kind {
 					MouseEventKind::Down(MouseButton::Left) => {
-						if !self.details_zoomed
-							&& self.commit_details.is_visible()
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(details_area.x) <= 1
-						{
-							self.dragging_split = true;
-							return Ok(EventState::Consumed);
-						}
 						if self.commit_details.is_visible()
 							&& details_area.contains(pos)
 							&& self.commit_details.handle_mouse(*mouse)
@@ -368,37 +336,6 @@ impl Component for StashList {
 							}
 							return Ok(EventState::Consumed);
 						}
-					}
-					MouseEventKind::Drag(MouseButton::Left)
-						if self.dragging_split && total.width > 0 =>
-					{
-						let rel = mouse.column.saturating_sub(total.x);
-						let ratio = u16::try_from(
-							u32::from(rel) * 100
-								/ u32::from(total.width),
-						)
-						.unwrap_or(60);
-						self.options
-							.borrow_mut()
-							.set_log_left_ratio_preview(ratio);
-						return Ok(EventState::Consumed);
-					}
-					MouseEventKind::Moved => {
-						let hovering = self.commit_details.is_visible()
-							&& !self.details_zoomed
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(details_area.x) <= 1;
-						self.hover_split = hovering;
-					}
-					MouseEventKind::Up(MouseButton::Left)
-						if self.dragging_split =>
-					{
-						self.dragging_split = false;
-						self.options
-							.borrow_mut()
-							.save_preferences_now();
-						return Ok(EventState::Consumed);
 					}
 					MouseEventKind::ScrollDown
 					| MouseEventKind::ScrollUp => {
@@ -427,12 +364,10 @@ impl Component for StashList {
 			}
 
 			if let Event::Key(k) = ev {
-				if k.modifiers.is_empty()
-					&& k.code == KeyCode::Char('z')
+				if key_match(k, self.key_config.keys.pane_zoom)
 					&& self.commit_details.is_visible()
 				{
-					self.details_zoomed = !self.details_zoomed;
-					if self.details_zoomed {
+					if self.split.toggle_zoom() {
 						self.commit_details.focus_details();
 					}
 					return Ok(EventState::Consumed);
@@ -440,7 +375,7 @@ impl Component for StashList {
 				if key_match(k, self.key_config.keys.enter) {
 					self.commit_details.toggle_visible()?;
 					if !self.commit_details.is_visible() {
-						self.details_zoomed = false;
+						self.split.set_zoomed(false);
 					}
 					self.update_commit_details()?;
 					return Ok(EventState::Consumed);
@@ -458,16 +393,19 @@ impl Component for StashList {
 				} else if key_match(k, self.key_config.keys.stash_pop)
 				{
 					self.pop_stash();
+					return Ok(EventState::Consumed);
 				} else if key_match(
 					k,
 					self.key_config.keys.stash_apply,
 				) {
 					self.apply_stash();
+					return Ok(EventState::Consumed);
 				} else if key_match(
 					k,
 					self.key_config.keys.stash_drop,
 				) {
 					self.drop_stash();
+					return Ok(EventState::Consumed);
 				} else if key_match(
 					k,
 					self.key_config.keys.move_right,

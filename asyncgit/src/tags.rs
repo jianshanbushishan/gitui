@@ -22,7 +22,6 @@ pub struct TagsResult {
 ///
 pub struct AsyncTags {
 	last: Option<(Instant, TagsResult)>,
-	sender: Sender<AsyncGitNotification>,
 	job: AsyncSingleJob<AsyncTagsJob>,
 	repo: RepoPath,
 }
@@ -36,7 +35,6 @@ impl AsyncTags {
 		Self {
 			repo,
 			last: None,
-			sender: sender.clone(),
 			job: AsyncSingleJob::new(sender.clone()),
 		}
 	}
@@ -86,18 +84,10 @@ impl AsyncTags {
 		}
 
 		let repo = self.repo.clone();
-
-		if outdated || force {
-			self.job.spawn(AsyncTagsJob::new(
-				self.last
-					.as_ref()
-					.map_or(0, |(_, result)| result.hash),
-				repo,
-			));
-		} else {
-			self.sender
-				.send(AsyncGitNotification::FinishUnchanged)?;
-		}
+		self.job.spawn(AsyncTagsJob::new(
+			self.last.as_ref().map_or(0, |(_, result)| result.hash),
+			repo,
+		));
 
 		Ok(())
 	}

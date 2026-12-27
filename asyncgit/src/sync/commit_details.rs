@@ -166,9 +166,7 @@ mod tests {
 	use super::{get_commit_details, CommitMessage};
 	use crate::{
 		error::Result,
-		sync::{
-			commit, stage_add_file, tests::repo_init_empty, RepoPath,
-		},
+		sync::{stage_add_file, tests::repo_init_empty, CommitId, RepoPath},
 	};
 	use std::{fs::File, io::Write, path::Path};
 
@@ -183,8 +181,19 @@ mod tests {
 		File::create(root.join(file_path))?.write_all(b"a")?;
 		stage_add_file(repo_path, file_path).unwrap();
 
-		let msg = invalidstring::invalid_utf8("test msg");
-		let id = commit(repo_path, msg.as_str()).unwrap();
+		// Write a raw commit object with non-UTF-8 message bytes safely via ODB
+		let tree_id = repo.index().unwrap().write_tree().unwrap();
+		let mut raw = format!(
+			"tree {tree_id}\nauthor name <email> 0 +0000\ncommitter name <email> 0 +0000\n\n"
+		)
+		.into_bytes();
+		raw.extend_from_slice(b"test msg \xc3\x73");
+		let oid = repo
+			.odb()
+			.unwrap()
+			.write(git2::ObjectType::Commit, &raw)
+			.unwrap();
+		let id = CommitId::new(oid);
 
 		let res = get_commit_details(repo_path, id).unwrap();
 

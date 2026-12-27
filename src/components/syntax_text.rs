@@ -36,6 +36,9 @@ use std::{
 	sync::Arc,
 };
 
+const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+
 /// A source line index that contains at least one match for the query.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SearchMatch {
@@ -77,6 +80,7 @@ pub struct SyntaxTextComponent {
 
 enum PreviewContent {
 	Text(Either<ui::SyntaxText, String>),
+	Message(String),
 	Image,
 }
 
@@ -192,6 +196,8 @@ impl SyntaxTextComponent {
 	fn invalidate_render_cache(&self) {
 		self.render_generation
 			.set(self.render_generation.get().wrapping_add(1));
+		*self.render_cache.borrow_mut() = None;
+		self.search_span_styles.borrow_mut().clear();
 	}
 
 	fn invalidate_content_caches(&self) {
@@ -211,15 +217,23 @@ impl SyntaxTextComponent {
 			return;
 		}
 
+		let gutter_style = self.theme.text(false, false);
+		let has_gutter = self.current_file.as_ref().is_some_and(
+			|(_, content)| match content {
+				PreviewContent::Text(Either::Left(syn)) => {
+					syn.has_line_numbers()
+				}
+				_ => false,
+			},
+		);
 		let mut text = self.current_file.as_ref().map_or_else(
 			|| Text::from(""),
 			|(_, content)| match content {
 				PreviewContent::Text(Either::Left(syn)) => {
-					syn.to_owned_text()
+					syn.to_owned_text(gutter_style)
 				}
-				PreviewContent::Text(Either::Right(s)) => {
-					Text::from(s.clone())
-				}
+				PreviewContent::Text(Either::Right(s))
+				| PreviewContent::Message(s) => Text::from(s.clone()),
 				PreviewContent::Image => Text::default(),
 			},
 		);
@@ -227,6 +241,7 @@ impl SyntaxTextComponent {
 			&mut text,
 			&self.search_query,
 			&self.search_matches,
+			has_gutter,
 		);
 		set_active_match_line(
 			&mut text,
@@ -341,7 +356,9 @@ impl SyntaxTextComponent {
 						.map(ToString::to_string)
 						.collect::<Vec<_>>()
 						.into(),
-					PreviewContent::Image => Arc::default(),
+					PreviewContent::Message(_) | PreviewContent::Image => {
+						Arc::default()
+					}
 				},
 			);
 		*self.source_lines_cache.borrow_mut() =
@@ -360,16 +377,31 @@ impl SyntaxTextComponent {
 		}
 
 		let width = usize::from(width);
+		let source = self.source_lines();
+		let gutter_w = self.current_file.as_ref().map_or(0, |(_, c)| {
+			if matches!(
+				c,
+				PreviewContent::Text(Either::Left(syn))
+					if syn.has_line_numbers()
+			) {
+				let total = source.len().max(1);
+				let num_w =
+					usize::try_from(total.ilog10()).unwrap_or(0) + 1;
+				num_w + 3 // "{:>num_w$} │ "
+			} else {
+				0
+			}
+		});
 		let mut visual = 0_usize;
-		let offsets: Arc<[usize]> = self
-			.source_lines()
+		let offsets: Arc<[usize]> = source
 			.iter()
 			.map(|line| {
 				let offset = visual;
-				let line_width =
+				let line_width = gutter_w.saturating_add(
 					unicode_width::UnicodeWidthStr::width(
 						line.as_str(),
-					);
+					),
+				);
 				visual = visual.saturating_add(
 					line_width.div_ceil(width).max(1),
 				);
@@ -403,8 +435,88 @@ impl SyntaxTextComponent {
 		}
 	}
 
-	/// Show pre-rendered content directly (e.g. a directory listing from
-	/// `eza`/`ls`). No syntax-highlight job is spawned, and any in-flight
+	/// Jump viewport to a 1-based source line number (used by Global `GotoLine`).
+	pub fn goto_line(&self, line_1based: usize) {
+		let max_idx = self.source_lines().len().saturating_sub(1);
+		let zero_based = line_1based.saturating_sub(1).min(max_idx);
+		let target = self
+			.line_to_visual(zero_based)
+			.try_into()
+			.unwrap_or(u16::MAX);
+		self.set_scroll(target);
+	}
+
+	/// Total source lines available in the current text preview (O(1) for
+	/// highlighted text, avoiding materializing `source_lines()` on every event).
+	pub fn line_count(&self) -> usize {
+		match &self.current_file {
+			Some((_, PreviewContent::Text(Either::Left(syntax)))) => {
+				syntax.line_count()
+			}
+			Some((_, PreviewContent::Text(Either::Right(raw)))) => {
+				raw.lines().count()
+			}
+			_ => 0,
+		}
+	}
+
+	const fn has_text_content(&self) -> bool {
+		match &self.current_file {
+			Some((_, PreviewContent::Text(Either::Left(syntax)))) => {
+				syntax.line_count() > 0
+			}
+			Some((_, PreviewContent::Text(Either::Right(raw)))) => {
+				!raw.is_empty()
+			}
+			_ => false,
+		}
+	}
+
+	/// Trigger the global `GotoLine` popup for the current text preview.
+	pub fn start_goto_line(&self) -> bool {
+		let max_line = self.line_count();
+		if max_line > 0 {
+			self.queue
+				.push(InternalEvent::OpenGotoLinePopup(max_line));
+			true
+		} else {
+			false
+		}
+	}
+
+	/// Re-highlight active source text and invalidate cached spans after a
+	/// live theme change.
+	pub fn refresh_theme(&mut self) {
+		let rehighlight = match &self.current_file {
+			Some((path, PreviewContent::Text(Either::Left(syntax)))) => {
+				syntax.raw_source().map(|src| {
+					(path.clone(), src.to_owned(), syntax.has_line_numbers())
+				})
+			}
+			Some((path, PreviewContent::Text(Either::Right(raw)))) => {
+				Some((path.clone(), raw.clone(), true))
+			}
+			_ => None,
+		};
+
+		if let Some((path, content, line_numbers)) = rehighlight {
+			self.cancel_highlighting();
+			self.syntax_progress = Some(ProgressPercent::empty());
+			self.async_highlighting.spawn(
+				AsyncSyntaxJob::new(
+					content,
+					path,
+					self.theme.get_syntax(),
+				)
+				.with_line_numbers(line_numbers)
+				.with_generation(self.highlight_generation),
+			);
+		}
+		self.invalidate_render_cache();
+	}
+
+	/// Show pre-rendered content directly (e.g. an in-memory directory
+	/// listing). No syntax-highlight job is spawned, and any in-flight
 	/// job is cancelled so a stale result cannot overwrite this content.
 	pub fn load_text(
 		&mut self,
@@ -496,6 +608,23 @@ impl SyntaxTextComponent {
 		}
 
 		if ui::is_image(Path::new(&path), bytes) {
+			if bytes.len() > MAX_IMAGE_PREVIEW_BYTES {
+				let size = bytesize::ByteSize::b(bytes.len() as u64);
+				let limit =
+					bytesize::ByteSize::b(MAX_IMAGE_PREVIEW_BYTES as u64);
+				self.load_error(
+					path,
+					format!(
+						"{} ({size} > {limit})",
+						crate::i18n::tr(
+							"Image too large to preview",
+							"图片过大，已跳过预览"
+						)
+					),
+				);
+				self.content_hash = Some(content_hash);
+				return;
+			}
 			self.cancel_highlighting();
 			self.image_preview.get_mut().set(bytes, content_hash);
 			self.current_file = Some((path, PreviewContent::Image));
@@ -505,11 +634,31 @@ impl SyntaxTextComponent {
 			return;
 		}
 
+		if bytes.len() > MAX_PREVIEW_BYTES {
+			let size = bytesize::ByteSize::b(bytes.len() as u64);
+			let limit = bytesize::ByteSize::b(MAX_PREVIEW_BYTES as u64);
+			self.load_error(
+				path,
+				format!(
+					"{} ({size} > {limit})",
+					crate::i18n::tr(
+						"File too large to preview",
+						"文件过大，已跳过预览"
+					)
+				),
+			);
+			self.content_hash = Some(content_hash);
+			return;
+		}
+
 		// Match Git's usual binary-file heuristic closely enough to avoid
 		// dumping arbitrary control bytes into the terminal when the file is
 		// neither a supported image nor text.
 		if bytes.iter().take(8_000).any(|byte| *byte == 0) {
-			self.load_error(path, "binary file".to_string());
+			self.load_error(
+				path,
+				crate::i18n::tr("binary file", "二进制文件").to_owned(),
+			);
 			self.content_hash = Some(content_hash);
 			return;
 		}
@@ -537,16 +686,9 @@ impl SyntaxTextComponent {
 			.with_generation(self.highlight_generation),
 		);
 
-		// Avoid a plain-to-highlighted flash while bat is running. The
-		// built-in syntect fallback still shows the source immediately.
-		let placeholder = if ui::bat_available() {
-			String::new()
-		} else {
-			content
-		};
 		self.current_file = Some((
 			path,
-			PreviewContent::Text(Either::Right(placeholder)),
+			PreviewContent::Text(Either::Right(content)),
 		));
 	}
 
@@ -557,10 +699,7 @@ impl SyntaxTextComponent {
 	) {
 		self.image_preview.get_mut().clear();
 		self.cancel_highlighting();
-		self.current_file = Some((
-			path,
-			PreviewContent::Text(Either::Right(message)),
-		));
+		self.current_file = Some((path, PreviewContent::Message(message)));
 		self.content_hash = None;
 		self.invalidate_content_caches();
 		self.reset_search();
@@ -716,6 +855,7 @@ fn highlight_search(
 	text: &mut Text<'static>,
 	query: &str,
 	matches: &[SearchMatch],
+	skip_first_span: bool,
 ) -> Vec<Vec<(usize, Style)>> {
 	let needle = query.to_lowercase();
 	if needle.is_empty() {
@@ -727,20 +867,13 @@ fn highlight_search(
 
 	let highlight_line =
 		|line: &mut ratatui::text::Line<'static>| -> Vec<(usize, Style)> {
-		let mut line_hits = Vec::new();
-		let mut new_spans: Vec<Span<'static>> =
-			Vec::with_capacity(line.spans.len());
-		for span in line.spans.drain(..) {
-			split_and_highlight(
-				span,
+			highlight_line_matches_inner(
+				line,
 				&needle,
-				&mut new_spans,
-				&mut line_hits,
-			);
-		}
-		line.spans = new_spans;
-		line_hits
-	};
+				false,
+				skip_first_span,
+			)
+		};
 
 	if matches.is_empty() {
 		for (idx, line) in text.lines.iter_mut().enumerate() {
@@ -774,54 +907,13 @@ fn set_active_match_line(
 		return;
 	};
 	for &(index, base_style) in styles {
-		line.spans[index].style = if active {
-			base_style.add_modifier(Modifier::BOLD)
-		} else {
-			base_style
-		};
-	}
-}
-
-/// Split `span` into spans, patching the style of every (case-insensitive)
-/// occurrence of `needle`. Non-matching spans are moved unchanged with zero
-/// allocations.
-fn split_and_highlight(
-	span: Span<'static>,
-	needle: &str,
-	out: &mut Vec<Span<'static>>,
-	matched: &mut Vec<(usize, Style)>,
-) {
-	let ranges =
-		case_insensitive_ranges(span.content.as_ref(), needle);
-	if ranges.is_empty() {
-		out.push(span);
-		return;
-	}
-	let base_style = span.style;
-	let content = span.content.as_ref();
-	let hl = Style::default().add_modifier(Modifier::REVERSED);
-	let mut last_pushed = 0;
-	for range in ranges {
-		if range.start > last_pushed {
-			out.push(Span::styled(
-				content[last_pushed..range.start].to_owned(),
-				base_style,
-			));
+		if let Some(span) = line.spans.get_mut(index) {
+			span.style = if active {
+				base_style.add_modifier(Modifier::BOLD)
+			} else {
+				base_style
+			};
 		}
-		matched.push((out.len(), base_style.patch(hl)));
-		last_pushed = range.end;
-		out.push(Span::styled(
-			content[range].to_owned(),
-			base_style.patch(hl),
-		));
-	}
-
-	// trailing fragment
-	if last_pushed < content.len() {
-		out.push(Span::styled(
-			content[last_pushed..].to_owned(),
-			base_style,
-		));
 	}
 }
 
@@ -830,17 +922,26 @@ pub fn highlight_line_matches(
 	needle: &str,
 	active: bool,
 ) {
+	let _ = highlight_line_matches_inner(line, needle, active, false);
+}
+
+fn highlight_line_matches_inner(
+	line: &mut ratatui::text::Line<'static>,
+	needle: &str,
+	active: bool,
+	skip_first_span: bool,
+) -> Vec<(usize, Style)> {
 	if needle.is_empty() || line.spans.is_empty() {
-		return;
+		return Vec::new();
 	}
-	let full: String = line
-		.spans
+	let start_idx = usize::from(skip_first_span && !line.spans.is_empty());
+	let full: String = line.spans[start_idx..]
 		.iter()
 		.map(|s| s.content.as_ref())
 		.collect();
 	let ranges = case_insensitive_ranges(&full, needle);
 	if ranges.is_empty() {
-		return;
+		return Vec::new();
 	}
 	let mut hl = Style::default().add_modifier(Modifier::REVERSED);
 	if active {
@@ -848,9 +949,16 @@ pub fn highlight_line_matches(
 	}
 	let mut new_spans: Vec<Span<'static>> =
 		Vec::with_capacity(line.spans.len() + ranges.len());
+	let mut matched: Vec<(usize, Style)> = Vec::new();
+	let mut drained = line.spans.drain(..);
+	if start_idx == 1 {
+		if let Some(gutter) = drained.next() {
+			new_spans.push(gutter);
+		}
+	}
 	let mut span_start = 0_usize;
 	let mut range_idx = 0_usize;
-	for span in line.spans.drain(..) {
+	for span in drained {
 		let span_len = span.content.len();
 		let span_end = span_start + span_len;
 		while range_idx < ranges.len()
@@ -871,8 +979,10 @@ pub fn highlight_line_matches(
 		while range_idx < ranges.len()
 			&& ranges[range_idx].start < span_end
 		{
-			let m_start = ranges[range_idx].start.saturating_sub(span_start);
-			let m_end = ranges[range_idx].end.min(span_end) - span_start;
+			let m_start =
+				ranges[range_idx].start.saturating_sub(span_start);
+			let m_end =
+				ranges[range_idx].end.min(span_end) - span_start;
 			if m_start > cursor {
 				new_spans.push(Span::styled(
 					content[cursor..m_start].to_owned(),
@@ -880,9 +990,11 @@ pub fn highlight_line_matches(
 				));
 			}
 			if m_end > m_start {
+				let patched = base_style.patch(hl);
+				matched.push((new_spans.len(), patched));
 				new_spans.push(Span::styled(
 					content[m_start..m_end].to_owned(),
-					base_style.patch(hl),
+					patched,
 				));
 			}
 			cursor = m_end;
@@ -901,6 +1013,7 @@ pub fn highlight_line_matches(
 		span_start = span_end;
 	}
 	line.spans = new_spans;
+	matched
 }
 
 pub fn case_insensitive_ranges(
@@ -977,6 +1090,16 @@ impl Component for SyntaxTextComponent {
 				)
 				.order(strings::order::NAV),
 			);
+			out.push(
+				CommandInfo::new(
+					strings::commands::open_line_number_popup(
+						&self.key_config,
+					),
+					self.has_text_content(),
+					true,
+				)
+				.order(strings::order::NAV),
+			);
 		}
 		CommandBlocking::PassingOn
 	}
@@ -989,6 +1112,11 @@ impl Component for SyntaxTextComponent {
 			return Ok(EventState::NotConsumed);
 		}
 		if let Event::Key(key) = event {
+			if key_match(key, self.key_config.keys.goto_line)
+				&& self.start_goto_line()
+			{
+				return Ok(EventState::Consumed);
+			}
 			// n/p jump between search matches once a search is active
 			if !self.search_matches.is_empty() {
 				if key_match(key, self.key_config.keys.diff_hunk_next)
@@ -1053,7 +1181,7 @@ mod tests {
 		let mut component = SyntaxTextComponent::new(&env);
 		component.load_text(
 			"new.txt".into(),
-			crate::ui::SyntaxText::from_ansi(
+			crate::ui::SyntaxText::from_lines(
 				(0..100)
 					.map(|i| {
 						ratatui::text::Line::from(format!("line {i}"))
@@ -1108,7 +1236,7 @@ mod tests {
 			assert_eq!(&content[ranges[0].clone()], expected);
 		}
 		let mut text = ratatui::text::Text::from(content);
-		highlight_search(&mut text, "i", &[]);
+		highlight_search(&mut text, "i", &[], false);
 		assert_eq!(
 			text.lines[0]
 				.spans
@@ -1126,7 +1254,7 @@ mod tests {
 		assert!(super::case_insensitive_ranges(&content, &query)
 			.is_empty());
 		let mut text = ratatui::text::Text::from(content.clone());
-		let matches = highlight_search(&mut text, &query, &[]);
+		let matches = highlight_search(&mut text, &query, &[], false);
 		assert!(matches[0].is_empty());
 		assert_eq!(text.lines[0].spans.len(), 1);
 		assert_eq!(text.lines[0].spans[0].content, content);
@@ -1139,7 +1267,7 @@ mod tests {
 		let old_generation = component.highlight_generation;
 		component.load_text(
 			"same.txt".into(),
-			crate::ui::SyntaxText::from_ansi(
+			crate::ui::SyntaxText::from_lines(
 				vec![ratatui::text::Line::from("new source")],
 				"same.txt".into(),
 			),
@@ -1147,7 +1275,7 @@ mod tests {
 		let generation = component.render_generation.get();
 		component.apply_highlighting(
 			old_generation,
-			crate::ui::SyntaxText::from_ansi(
+			crate::ui::SyntaxText::from_lines(
 				vec![ratatui::text::Line::from("old source")],
 				"same.txt".into(),
 			),
@@ -1205,7 +1333,7 @@ mod tests {
 			"hit",
 			Style::default().add_modifier(Modifier::BOLD),
 		));
-		let styles = highlight_search(&mut text, "hit", &[]);
+		let styles = highlight_search(&mut text, "hit", &[], false);
 		set_active_match_line(&mut text, &styles, Some(0), true);
 		set_active_match_line(&mut text, &styles, Some(0), false);
 		assert!(text.lines[0].spans[0]
@@ -1240,12 +1368,15 @@ mod tests {
 	}
 
 	#[test]
-	fn renders_svg_with_terminal_fallback() {
-		assert_image_preview(
-			"preview.SVG",
-			b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 40\">\
-			<rect width=\"40\" height=\"40\" fill=\"#1478dc\"/></svg>",
+	fn svg_renders_as_highlighted_xml_text_instead_of_raster_image() {
+		let env = Environment::test_env();
+		let mut component = SyntaxTextComponent::new(&env);
+		component.load_bytes(
+			"preview.SVG".to_owned(),
+			b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 40\"/>",
 		);
+		assert!(!component.is_image());
+		assert_eq!(component.file_lines().len(), 1);
 	}
 
 	fn assert_image_preview(path: &str, bytes: &[u8]) {
@@ -1326,5 +1457,29 @@ mod tests {
 			.iter()
 			.filter(|s| s.style.add_modifier.contains(Modifier::REVERSED))
 			.all(|s| s.style.add_modifier.contains(Modifier::BOLD)));
+	}
+
+	#[test]
+	fn goto_line_jumps_to_1based_line_and_refresh_theme_invalidates_cache() {
+		let env = Environment::test_env();
+		let mut component = SyntaxTextComponent::new(&env);
+		let content: String =
+			(1..=60).map(|i| format!("line {i}\n")).collect();
+		component.load_bytes("demo.rs".to_owned(), content.as_bytes());
+
+		let mut terminal =
+			Terminal::new(TestBackend::new(40, 12)).unwrap();
+		terminal
+			.draw(|f| component.draw(f, f.area()).unwrap())
+			.unwrap();
+
+		assert_eq!(component.line_count(), 60);
+		component.goto_line(30);
+		assert_eq!(component.paragraph_state.borrow().scroll().y, 29);
+
+		let gen_before = component.render_generation.get();
+		env.theme.replace(crate::ui::style::Theme::default_light());
+		component.refresh_theme();
+		assert!(component.render_generation.get() > gen_before);
 	}
 }

@@ -4,7 +4,6 @@ version = "0.1.0"
 authors = ["extrawurst <mail@rusticorn.com>"]
 edition = "2021"
 description = "convenience functions to write unittests on top of git2-rs"
-homepage = "https://github.com/gitui-org/gitui"
 repository = "https://github.com/gitui-org/gitui"
 readme = "README.md"
 license = "MIT"

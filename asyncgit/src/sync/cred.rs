@@ -62,7 +62,6 @@ pub fn need_username_password_for_fetch(
 		.find_remote(&get_default_remote_for_fetch_in_repo(&repo)?)?;
 	let url = remote
 		.url()
-		.or_else(|_| remote.url())
 		.map_err(|_| Error::UnknownRemote)?
 		.to_owned();
 	let is_http = url.starts_with("http");
@@ -152,10 +151,14 @@ pub fn extract_username_password_for_push(
 	repo_path: &RepoPath,
 ) -> Result<BasicAuthCredential> {
 	let repo = repo(repo_path)?;
-	let url = repo
-		.find_remote(&get_default_remote_for_push_in_repo(&repo)?)?
-		.url()
-		.map_err(|_| Error::UnknownRemote)?
+	let remote = repo
+		.find_remote(&get_default_remote_for_push_in_repo(&repo)?)?;
+	let url = remote
+		.pushurl()
+		.ok()
+		.flatten()
+		.or_else(|| remote.url().ok())
+		.ok_or(Error::UnknownRemote)?
 		.to_owned();
 	let mut helper = CredentialHelper::new(&url);
 

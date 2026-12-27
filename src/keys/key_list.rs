@@ -20,6 +20,22 @@ pub fn key_match(ev: &KeyEvent, binding: GituiKeyEvent) -> bool {
 	ev.code == binding.code && ev.modifiers == binding.modifiers
 }
 
+/// Match `binding`, tolerating an extra `SHIFT` modifier on non-alphabetic
+/// punctuation keys (e.g. `<`, `>`, `/`, `?`) whose Shift reporting varies
+/// across Windows and Unix terminals.
+pub fn key_match_punctuation(
+	ev: &KeyEvent,
+	binding: GituiKeyEvent,
+) -> bool {
+	if key_match(ev, binding) {
+		return true;
+	}
+	matches!(binding.code, KeyCode::Char(c) if !c.is_alphabetic())
+		&& binding.modifiers.is_empty()
+		&& ev.code == binding.code
+		&& ev.modifiers == KeyModifiers::SHIFT
+}
+
 impl PartialEq for GituiKeyEvent {
 	fn eq(&self, other: &Self) -> bool {
 		let ev: KeyEvent = self.into();
@@ -79,10 +95,7 @@ pub struct KeysList {
 	pub diff_stage_lines: GituiKeyEvent,
 	pub diff_reset_lines: GituiKeyEvent,
 	pub stashing_save: GituiKeyEvent,
-	pub stashing_toggle_untracked: GituiKeyEvent,
-	pub stashing_toggle_index: GituiKeyEvent,
 	pub stash_apply: GituiKeyEvent,
-	pub stash_open: GituiKeyEvent,
 	pub stash_drop: GituiKeyEvent,
 	pub stash_pop: GituiKeyEvent,
 	pub cmd_bar_toggle: GituiKeyEvent,
@@ -139,6 +152,11 @@ pub struct KeysList {
 	pub newline: GituiKeyEvent,
 	pub goto_line: GituiKeyEvent,
 	pub diff_mode_toggle: GituiKeyEvent,
+	pub command_palette: GituiKeyEvent,
+	pub pane_zoom: GituiKeyEvent,
+	pub split_narrower: GituiKeyEvent,
+	pub split_wider: GituiKeyEvent,
+	pub inline_filter: GituiKeyEvent,
 }
 
 #[rustfmt::skip]
@@ -188,10 +206,7 @@ impl Default for KeysList {
 			status_ignore_file: GituiKeyEvent::new(KeyCode::Char('i'),  KeyModifiers::empty()),
 			diff_stage_lines: GituiKeyEvent::new(KeyCode::Char('s'),  KeyModifiers::empty()),
 			stashing_save: GituiKeyEvent::new(KeyCode::Char('s'),  KeyModifiers::empty()),
-			stashing_toggle_untracked: GituiKeyEvent::new(KeyCode::Char('u'),  KeyModifiers::empty()),
-			stashing_toggle_index: GituiKeyEvent::new(KeyCode::Char('i'),  KeyModifiers::empty()),
 			stash_apply: GituiKeyEvent::new(KeyCode::Char('a'),  KeyModifiers::empty()),
-			stash_open: GituiKeyEvent::new(KeyCode::Right,  KeyModifiers::empty()),
 			stash_drop: GituiKeyEvent::new(KeyCode::Char('D'),  KeyModifiers::SHIFT),
 			stash_pop: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::empty()),
 			cmd_bar_toggle: GituiKeyEvent::new(KeyCode::Char('.'),  KeyModifiers::empty()),
@@ -248,6 +263,11 @@ impl Default for KeysList {
 			newline: GituiKeyEvent::new(KeyCode::Enter,  KeyModifiers::empty()),
 			goto_line: GituiKeyEvent::new(KeyCode::Char('L'),  KeyModifiers::SHIFT),
 			diff_mode_toggle: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::ALT),
+			command_palette: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::CONTROL),
+			pane_zoom: GituiKeyEvent::new(KeyCode::Char('z'),  KeyModifiers::empty()),
+			split_narrower: GituiKeyEvent::new(KeyCode::Char('<'),  KeyModifiers::empty()),
+			split_wider: GituiKeyEvent::new(KeyCode::Char('>'),  KeyModifiers::empty()),
+			inline_filter: GituiKeyEvent::new(KeyCode::Char('/'),  KeyModifiers::empty()),
 		}
 	}
 }
@@ -299,7 +319,9 @@ impl KeysList {
 			self.view_submodule_parent,
 			self.edit_file,
 			self.external_diff,
+			self.open_commit,
 			self.open_commit_editor,
+			self.open_lfs,
 		];
 		if writes.into_iter().any(|binding| key_match(key, binding)) {
 			return false;

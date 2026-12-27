@@ -263,16 +263,11 @@ pub fn filter_commit_by_search(
 				}
 			}
 
-			if fields.contains(SearchFields::FILENAMES)
+			Ok(fields.contains(SearchFields::FILENAMES)
 				&& super::commit_files::get_commit_diff_for_commit(
 					repo, &commit, None, None, false,
 				)
-				.is_ok_and(|diff| filter.match_diff(&diff))
-			{
-				return Ok(true);
-			}
-
-			Ok(false)
+				.is_ok_and(|diff| filter.match_diff(&diff)))
 		},
 	))
 }

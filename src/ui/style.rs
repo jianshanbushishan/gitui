@@ -1,13 +1,221 @@
-use crate::ui::syntax_text::DEFAULT_SYNTAX_THEME;
+use crate::{i18n::tr, ui::syntax_text::DEFAULT_SYNTAX_THEME};
 use anyhow::Result;
 use asyncgit::{DiffLineType, StatusItemType};
 use ratatui::style::{Color, Modifier, Style};
 use ron::ser::{to_string_pretty, PrettyConfig};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, io::Write, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, fs::File, io::Write, path::Path, rc::Rc};
 use struct_patch::Patch;
 
-pub type SharedTheme = Rc<Theme>;
+/// Interior-mutable shared theme handle enabling zero-restart live theme
+/// switching across every component in the UI.
+///
+/// Every style getter borrows the underlying [`Theme`] transiently and
+/// returns owned ratatui styles/colors, so `replace()` can swap the active
+/// palette safely between frames without re-entrancy hazards.
+#[derive(Clone, Debug, Default)]
+pub struct SharedTheme(Rc<RefCell<Theme>>);
+
+impl SharedTheme {
+	pub fn new(theme: Theme) -> Self {
+		Self(Rc::new(RefCell::new(theme)))
+	}
+
+	/// Swap the active palette in place; all components holding a clone of
+	/// this `SharedTheme` automatically render with the new colors on the
+	/// next frame.
+	pub fn replace(&self, theme: Theme) {
+		*self.0.borrow_mut() = theme;
+	}
+
+	/// Run a closure with a shared reference to the current [`Theme`].
+	pub fn with<R>(&self, f: impl FnOnce(&Theme) -> R) -> R {
+		f(&self.0.borrow())
+	}
+
+	pub fn scroll_bar_pos(&self) -> Style {
+		self.0.borrow().scroll_bar_pos()
+	}
+
+	pub fn diff_add_bg(&self) -> Color {
+		self.0.borrow().diff_add_bg()
+	}
+
+	pub fn diff_delete_bg(&self) -> Color {
+		self.0.borrow().diff_delete_bg()
+	}
+
+	pub fn warning(&self) -> Style {
+		self.0.borrow().warning()
+	}
+
+	pub fn block(&self, focus: bool) -> Style {
+		self.0.borrow().block(focus)
+	}
+
+	pub fn title(&self, focused: bool) -> Style {
+		self.0.borrow().title(focused)
+	}
+
+	pub fn branch(&self, selected: bool, head: bool) -> Style {
+		self.0.borrow().branch(selected, head)
+	}
+
+	pub fn tab(&self, selected: bool) -> Style {
+		self.0.borrow().tab(selected)
+	}
+
+	pub fn tags(&self, selected: bool) -> Style {
+		self.0.borrow().tags(selected)
+	}
+
+	pub fn text(&self, enabled: bool, selected: bool) -> Style {
+		self.0.borrow().text(enabled, selected)
+	}
+
+	pub fn item(&self, typ: StatusItemType, selected: bool) -> Style {
+		self.0.borrow().item(typ, selected)
+	}
+
+	pub fn file_tree_item(
+		&self,
+		is_folder: bool,
+		selected: bool,
+	) -> Style {
+		self.0.borrow().file_tree_item(is_folder, selected)
+	}
+
+	pub fn option(&self, on: bool) -> Style {
+		self.0.borrow().option(on)
+	}
+
+	pub fn diff_line(
+		&self,
+		typ: DiffLineType,
+		selected: bool,
+	) -> Style {
+		self.0.borrow().diff_line(typ, selected)
+	}
+
+	pub fn text_danger(&self) -> Style {
+		self.0.borrow().text_danger()
+	}
+
+	pub fn primary_cta(&self) -> Style {
+		self.0.borrow().primary_cta()
+	}
+
+	pub fn danger_header(&self) -> Style {
+		self.0.borrow().danger_header()
+	}
+
+	pub fn commandbar_label(&self) -> Style {
+		self.0.borrow().commandbar_label()
+	}
+
+	pub fn commandbar_key(&self) -> Style {
+		self.0.borrow().commandbar_key()
+	}
+
+	pub fn commandbar_splitter(&self) -> Style {
+		self.0.borrow().commandbar_splitter()
+	}
+
+	pub fn toast_info(&self) -> Style {
+		self.0.borrow().toast_info()
+	}
+
+	pub fn search_match(&self, row_selected: bool) -> Style {
+		self.0.borrow().search_match(row_selected)
+	}
+
+	pub fn commit_hash(&self, selected: bool) -> Style {
+		self.0.borrow().commit_hash(selected)
+	}
+
+	pub fn commit_unhighlighted(&self, selected: bool) -> Style {
+		self.0.borrow().commit_unhighlighted(selected)
+	}
+
+	pub fn log_marker(&self, selected: bool) -> Style {
+		self.0.borrow().log_marker(selected)
+	}
+
+	pub fn commit_time(&self, selected: bool) -> Style {
+		self.0.borrow().commit_time(selected)
+	}
+
+	pub fn commit_author(&self, selected: bool) -> Style {
+		self.0.borrow().commit_author(selected)
+	}
+
+	pub fn commit_hash_in_blame(
+		&self,
+		is_blamed_commit: bool,
+	) -> Style {
+		self.0.borrow().commit_hash_in_blame(is_blamed_commit)
+	}
+
+	pub fn push_gauge(&self) -> Style {
+		self.0.borrow().push_gauge()
+	}
+
+	pub fn get_syntax(&self) -> String {
+		self.0.borrow().get_syntax()
+	}
+}
+
+impl From<Theme> for SharedTheme {
+	fn from(theme: Theme) -> Self {
+		Self::new(theme)
+	}
+}
+
+#[derive(
+	Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub enum ThemePreset {
+	#[default]
+	Auto,
+	Dark,
+	Light,
+	HighContrast,
+	Custom,
+}
+
+impl ThemePreset {
+	pub const ALL: [Self; 5] = [
+		Self::Auto,
+		Self::Dark,
+		Self::Light,
+		Self::HighContrast,
+		Self::Custom,
+	];
+
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::Auto => tr("Auto", "自动"),
+			Self::Dark => tr("Dark", "深色"),
+			Self::Light => tr("Light", "浅色"),
+			Self::HighContrast => tr("High Contrast", "高对比度"),
+			Self::Custom => tr("Custom", "自定义"),
+		}
+	}
+
+	pub fn step(self, forward: bool) -> Self {
+		let idx = Self::ALL
+			.iter()
+			.position(|p| *p == self)
+			.unwrap_or(0);
+		let len = Self::ALL.len();
+		let next = if forward {
+			(idx + 1) % len
+		} else {
+			(idx + len - 1) % len
+		};
+		Self::ALL[next]
+	}
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Patch)]
 #[patch(attribute(derive(Serialize, Deserialize)))]
@@ -51,6 +259,68 @@ impl Theme {
 
 	pub const fn selection_bg(&self) -> Color {
 		self.selection_bg
+	}
+
+	pub const fn selection_fg(&self) -> Option<Color> {
+		if self.use_selection_fg {
+			Some(self.selection_fg)
+		} else {
+			None
+		}
+	}
+
+	/// Heuristic distinguishing light terminal palettes from dark palettes
+	/// so native diff row tints stay readable across Auto/Dark/Light/HighContrast/Custom.
+	pub fn is_light_palette(&self) -> bool {
+		if self.syntax.eq_ignore_ascii_case("InspiredGitHub") {
+			return true;
+		}
+		match self.disabled_fg {
+			Color::Rgb(r, g, b) => {
+				u16::from(r) + u16::from(g) + u16::from(b) < 360
+			}
+			_ => false,
+		}
+	}
+
+	pub fn diff_add_bg(&self) -> Color {
+		if self.is_light_palette() {
+			Color::Rgb(220, 252, 231)
+		} else {
+			Color::Rgb(20, 52, 30)
+		}
+	}
+
+	pub fn diff_delete_bg(&self) -> Color {
+		if self.is_light_palette() {
+			Color::Rgb(254, 226, 226)
+		} else {
+			Color::Rgb(62, 24, 28)
+		}
+	}
+
+	pub fn diff_add_word_bg(&self) -> Color {
+		if self.is_light_palette() {
+			Color::Rgb(134, 239, 172)
+		} else {
+			Color::Rgb(34, 96, 52)
+		}
+	}
+
+	pub fn diff_delete_word_bg(&self) -> Color {
+		if self.is_light_palette() {
+			Color::Rgb(252, 165, 165)
+		} else {
+			Color::Rgb(112, 38, 44)
+		}
+	}
+
+	pub fn diff_empty_bg(&self) -> Color {
+		if self.is_light_palette() {
+			Color::Rgb(241, 245, 249)
+		} else {
+			Color::Rgb(26, 31, 38)
+		}
 	}
 
 	pub fn warning(&self) -> Style {
@@ -230,7 +500,6 @@ impl Theme {
 	}
 
 	/// High-contrast accessibility preset (WCAG AAA >= 7:1 on black).
-	#[allow(dead_code)]
 	pub fn high_contrast() -> Self {
 		Self {
 			selected_tab: Color::Rgb(255, 212, 59),
@@ -363,20 +632,20 @@ impl Theme {
 			.bg(self.push_gauge_bg)
 	}
 
-	fn load_patch(theme_path: &PathBuf) -> Result<ThemePatch> {
+	fn load_patch(theme_path: &Path) -> Result<ThemePatch> {
 		let file = File::open(theme_path)?;
 
 		Ok(ron::de::from_reader(file)?)
 	}
 
-	fn load_old_theme(theme_path: &PathBuf) -> Result<Self> {
+	fn load_old_theme(theme_path: &Path) -> Result<Self> {
 		let old_file = File::open(theme_path)?;
 
 		Ok(ron::de::from_reader::<File, Self>(old_file)?)
 	}
 
 	// This is supposed to be called when theme.ron doesn't already exists.
-	fn save_patch(&self, theme_path: &PathBuf) -> Result<()> {
+	fn save_patch(&self, theme_path: &Path) -> Result<()> {
 		let mut file = File::create(theme_path)?;
 		let patch = self.clone().into_patch_by_diff(Self::default());
 		let data = to_string_pretty(&patch, PrettyConfig::default())?;
@@ -423,32 +692,60 @@ impl Theme {
 		}
 	}
 
-	pub fn init(theme_path: &PathBuf) -> Self {
-		let mut theme = if crate::os_theme::get()
-			== crate::os_theme::ColorScheme::Light
-		{
-			Self::default_light()
-		} else {
-			Self::default()
-		};
+	pub fn for_preset(
+		preset: ThemePreset,
+		theme_path: &Path,
+	) -> Self {
+		match preset {
+			ThemePreset::Dark => Self::default(),
+			ThemePreset::Light => Self::default_light(),
+			ThemePreset::HighContrast => Self::high_contrast(),
+			ThemePreset::Auto => {
+				let mut theme = if crate::os_theme::get()
+					== crate::os_theme::ColorScheme::Light
+				{
+					Self::default_light()
+				} else {
+					Self::default()
+				};
+				Self::apply_file_override(&mut theme, theme_path);
+				theme
+			}
+			ThemePreset::Custom => {
+				let mut theme = Self::default();
+				Self::apply_file_override(&mut theme, theme_path);
+				theme
+			}
+		}
+	}
 
-		if let Ok(patch) = Self::load_patch(theme_path).map_err(|e| {
-			log::error!("theme error [{theme_path:?}]: {e}");
-			e
-		}) {
+	fn apply_file_override(theme: &mut Self, theme_path: &Path) {
+		if let Ok(patch) =
+			Self::load_patch(theme_path).map_err(|e| {
+				log::debug!(
+					"theme patch not loaded [{theme_path:?}]: {e}"
+				);
+				e
+			}) {
 			theme.apply(patch);
 		} else if let Ok(old_theme) = Self::load_old_theme(theme_path)
 		{
-			theme = old_theme;
+			*theme = old_theme;
 
 			if theme.save_patch(theme_path).is_ok() {
-				log::info!("Converted old theme to new format. ({theme_path:?})");
+				log::info!(
+					"Converted old theme to new format. ({theme_path:?})"
+				);
 			} else {
-				log::warn!("Failed to save theme in new format. ({theme_path:?})");
+				log::warn!(
+					"Failed to save theme in new format. ({theme_path:?})"
+				);
 			}
 		}
+	}
 
-		theme
+	pub fn init(theme_path: &Path) -> Self {
+		Self::for_preset(ThemePreset::Auto, theme_path)
 	}
 }
 
@@ -647,5 +944,31 @@ mod tests {
 			assert!(contrast_ratio(fg, black) >= 7.0);
 		}
 		assert!(contrast_ratio(hc.command_fg, hc.cmdbar_bg) >= 7.0);
+	}
+
+	#[test]
+	fn shared_theme_replace_updates_all_clones_live() {
+		let shared = SharedTheme::new(Theme::default());
+		let observer = shared.clone();
+		assert_eq!(observer.get_syntax(), DEFAULT_SYNTAX_THEME);
+		assert!(!observer.with(Theme::is_light_palette));
+
+		shared.replace(Theme::default_light());
+		assert_eq!(observer.get_syntax(), "InspiredGitHub");
+		assert!(observer.with(Theme::is_light_palette));
+
+		shared.replace(Theme::high_contrast());
+		assert_eq!(
+			observer.with(Theme::selection_bg),
+			Color::Rgb(255, 255, 255)
+		);
+		assert!(!observer.with(Theme::is_light_palette));
+	}
+
+	#[test]
+	fn theme_preset_cycles_forward_and_backward() {
+		assert_eq!(ThemePreset::Auto.step(true), ThemePreset::Dark);
+		assert_eq!(ThemePreset::Custom.step(true), ThemePreset::Auto);
+		assert_eq!(ThemePreset::Auto.step(false), ThemePreset::Custom);
 	}
 }

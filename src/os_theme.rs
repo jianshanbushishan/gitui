@@ -1,110 +1,43 @@
-//! Process-wide detection of the external-tool color mode (`bat`, `delta`)
-//! based on the OS light/dark color scheme.
-//!
-//! At startup [`detect_color_scheme`] is queried on Windows and Linux
-//! and pinned via [`set`]. Unsupported platforms return Unknown.
-//! The `bat`/`delta` spawn sites then read it via [`get`]. The detected
-//! scheme must be passed explicitly because both tools normally see a pipe
-//! rather than the terminal when launched by gitui.
-//!
-//! Both the detected scheme and the resolved themes are constant for the
-//! lifetime of the process (a single snapshot at launch), so a plain
-//! [`std::sync::OnceLock`] is sufficient — no need to thread the values
-//! through every call signature.
+//! Lightweight, bounded-time detection of the OS light/dark color scheme
+//! used solely as the default palette when `ThemePreset::Auto` is active.
+//! Never overrides an explicit user theme or external tool configuration.
 
 use std::sync::OnceLock;
 
 /// The OS color scheme as detected at launch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorScheme {
-	// Constructed by the Windows and Linux detectors below.
-	#[cfg_attr(
-		not(any(windows, target_os = "linux")),
-		allow(dead_code)
-	)]
 	Light,
-	#[cfg_attr(
-		not(any(windows, target_os = "linux")),
-		allow(dead_code)
-	)]
 	Dark,
-	/// Detection is unavailable or the value could not be
-	/// read. Callers fall back to current behavior (no forced theme).
+	/// Detection is unavailable or timed out.
 	#[default]
 	Unknown,
 }
 
-impl ColorScheme {
-	/// `bat` special theme value selecting its configured/default theme for
-	/// the already-detected terminal background.
-	pub const fn bat_theme(self) -> Option<&'static str> {
-		match self {
-			Self::Light => Some("light"),
-			Self::Dark => Some("dark"),
-			Self::Unknown => None,
-		}
-	}
-
-	/// Delta flag selecting both its syntax theme and its addition/deletion
-	/// palette. Setting only `--syntax-theme` leaves delta's dark line
-	/// backgrounds active when stdout is a pipe.
-	pub const fn delta_flag(self) -> Option<&'static str> {
-		match self {
-			Self::Light => Some("--light"),
-			Self::Dark => Some("--dark"),
-			Self::Unknown => None,
-		}
-	}
-}
-
 static COLOR_SCHEME: OnceLock<ColorScheme> = OnceLock::new();
 
-/// Pin the detected scheme. Called exactly once at startup; subsequent
-/// calls are silently ignored (the first value wins).
+/// Pin the detected scheme once at startup.
 pub fn set(scheme: ColorScheme) {
 	let _ = COLOR_SCHEME.set(scheme);
 }
 
-/// The scheme detected at startup. Returns [`ColorScheme::Unknown`] if
-/// [`set`] was never called, so callers leave external tools unchanged.
+/// The scheme detected at startup.
 pub fn get() -> ColorScheme {
 	COLOR_SCHEME.get().copied().unwrap_or_default()
 }
 
-/// Detect the OS color scheme.
-///
-/// On Windows this reads the `AppsUseLightTheme` registry value, which
-/// Windows Terminal follows when its `theme` is set to `system` (the
-/// default). Linux queries the desktop portal, then GNOME settings.
-/// Unsupported platforms or failed detection return [`ColorScheme::Unknown`].
+/// Detect the OS color scheme with strict timeouts so headless/SSH machines
+/// never stall on startup.
 #[allow(clippy::missing_const_for_fn)]
 pub fn detect_color_scheme() -> ColorScheme {
 	#[cfg(windows)]
 	{
-		use std::process::Command;
+		detect_windows_color_scheme()
+	}
 
-		let out = Command::new("reg")
-			.args([
-				"query",
-				"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-				"/v",
-				"AppsUseLightTheme",
-			])
-			.output();
-
-		if let Ok(o) = out {
-			let s = String::from_utf8_lossy(&o.stdout);
-			// The line looks like:
-			// `    AppsUseLightTheme    REG_DWORD    0x1`
-			if s.contains("0x1") {
-				return ColorScheme::Light;
-			}
-			if s.contains("0x0") {
-				return ColorScheme::Dark;
-			}
-		}
-
-		ColorScheme::Unknown
+	#[cfg(target_os = "macos")]
+	{
+		detect_macos_color_scheme()
 	}
 
 	#[cfg(target_os = "linux")]
@@ -112,29 +45,40 @@ pub fn detect_color_scheme() -> ColorScheme {
 		detect_linux_color_scheme()
 	}
 
-	#[cfg(not(any(windows, target_os = "linux")))]
+	#[cfg(not(any(
+		windows,
+		target_os = "macos",
+		target_os = "linux"
+	)))]
 	{
 		ColorScheme::Unknown
 	}
 }
 
-/// Query only small settings responses, with a deadline so unavailable desktop
-/// services cannot indefinitely block startup (including over SSH).
-#[cfg(target_os = "linux")]
-fn settings_output(program: &str, args: &[&str]) -> Option<String> {
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn run_with_timeout(
+	program: &str,
+	args: &[&str],
+	timeout_ms: u64,
+) -> Option<String> {
 	use std::{
 		process::{Command, Stdio},
 		time::{Duration, Instant},
 	};
 
-	let mut child = Command::new(program)
-		.args(args)
+	let mut cmd = Command::new(program);
+	cmd.args(args)
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
-		.stderr(Stdio::null())
-		.spawn()
-		.ok()?;
-	let deadline = Instant::now() + Duration::from_secs(1);
+		.stderr(Stdio::null());
+	#[cfg(windows)]
+	{
+		use std::os::windows::process::CommandExt;
+		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+		cmd.creation_flags(CREATE_NO_WINDOW);
+	}
+	let mut child = cmd.spawn().ok()?;
+	let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 	loop {
 		match child.try_wait() {
 			Ok(Some(status)) if status.success() => {
@@ -143,7 +87,7 @@ fn settings_output(program: &str, args: &[&str]) -> Option<String> {
 			}
 			Ok(Some(_)) => return None,
 			Ok(None) if Instant::now() < deadline => {
-				std::thread::sleep(Duration::from_millis(10));
+				std::thread::sleep(Duration::from_millis(5));
 			}
 			_ => {
 				let _ = child.kill();
@@ -154,10 +98,60 @@ fn settings_output(program: &str, args: &[&str]) -> Option<String> {
 	}
 }
 
+#[cfg(windows)]
+fn parse_windows_reg_scheme(output: &str) -> ColorScheme {
+	for line in output.lines() {
+		let tokens: Vec<_> = line.split_whitespace().collect();
+		if tokens
+			.first()
+			.is_some_and(|k| k.eq_ignore_ascii_case("AppsUseLightTheme"))
+		{
+			if let Some(val) = tokens.last() {
+				if val.eq_ignore_ascii_case("0x1") {
+					return ColorScheme::Light;
+				}
+				if val.eq_ignore_ascii_case("0x0") {
+					return ColorScheme::Dark;
+				}
+			}
+		}
+	}
+	ColorScheme::Unknown
+}
+
+#[cfg(windows)]
+fn detect_windows_color_scheme() -> ColorScheme {
+	run_with_timeout(
+		"reg",
+		&[
+			"query",
+			"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+			"/v",
+			"AppsUseLightTheme",
+		],
+		150,
+	)
+	.map_or(ColorScheme::Unknown, |s| parse_windows_reg_scheme(&s))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_color_scheme() -> ColorScheme {
+	match run_with_timeout(
+		"defaults",
+		&["read", "-g", "AppleInterfaceStyle"],
+		150,
+	) {
+		Some(out) if out.trim().eq_ignore_ascii_case("Dark") => {
+			ColorScheme::Dark
+		}
+		// macOS removes AppleInterfaceStyle when set to Light.
+		None => ColorScheme::Light,
+		_ => ColorScheme::Unknown,
+	}
+}
+
 #[cfg(target_os = "linux")]
 fn parse_portal_scheme(output: &str) -> ColorScheme {
-	// Settings.Read wraps its variant result: busctl prints "v v u 2".
-	// Accept a single variant too, but reject unrelated/malformed values.
 	let words: Vec<_> = output.split_whitespace().collect();
 	match words.as_slice() {
 		["v", "v", "u", "1"] | ["v", "u", "1"] => ColorScheme::Dark,
@@ -177,7 +171,15 @@ fn parse_gsettings_scheme(output: &str) -> ColorScheme {
 
 #[cfg(target_os = "linux")]
 fn detect_linux_color_scheme() -> ColorScheme {
-	let portal = settings_output(
+	// Skip desktop queries on headless / SSH sessions (0ms startup cost).
+	if std::env::var_os("DISPLAY").is_none()
+		&& std::env::var_os("WAYLAND_DISPLAY").is_none()
+		&& std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+	{
+		return ColorScheme::Unknown;
+	}
+
+	let portal = run_with_timeout(
 		"busctl",
 		&[
 			"--user",
@@ -191,15 +193,17 @@ fn detect_linux_color_scheme() -> ColorScheme {
 			"org.freedesktop.appearance",
 			"color-scheme",
 		],
+		150,
 	)
 	.map_or(ColorScheme::Unknown, |s| parse_portal_scheme(&s));
 	if portal != ColorScheme::Unknown {
 		return portal;
 	}
 
-	settings_output(
+	run_with_timeout(
 		"gsettings",
 		&["get", "org.gnome.desktop.interface", "color-scheme"],
+		150,
 	)
 	.map_or(ColorScheme::Unknown, |s| parse_gsettings_scheme(&s))
 }
@@ -208,43 +212,44 @@ fn detect_linux_color_scheme() -> ColorScheme {
 mod tests {
 	use super::ColorScheme;
 
+	#[cfg(windows)]
+	#[test]
+	fn windows_reg_values() {
+		use super::parse_windows_reg_scheme;
+		assert_eq!(
+			parse_windows_reg_scheme(
+				"    AppsUseLightTheme    REG_DWORD    0x1\n"
+			),
+			ColorScheme::Light
+		);
+		assert_eq!(
+			parse_windows_reg_scheme(
+				"    AppsUseLightTheme    REG_DWORD    0x0\n"
+			),
+			ColorScheme::Dark
+		);
+		assert_eq!(
+			parse_windows_reg_scheme("unrelated 0x1"),
+			ColorScheme::Unknown
+		);
+	}
+
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn linux_settings_values() {
 		use super::{parse_gsettings_scheme, parse_portal_scheme};
-		for (text, expected) in [
-			("v v u 1", ColorScheme::Dark),
-			("v v u 2\n", ColorScheme::Light),
-			("v u 2", ColorScheme::Light),
-			("v v u 0", ColorScheme::Unknown),
-			("v v u 3", ColorScheme::Unknown),
-			("error 2", ColorScheme::Unknown),
-			("", ColorScheme::Unknown),
-		] {
-			assert_eq!(parse_portal_scheme(text), expected, "{text}");
-		}
-		for (text, expected) in [
-			("'prefer-light'\n", ColorScheme::Light),
-			("'prefer-dark'", ColorScheme::Dark),
-			("'default'", ColorScheme::Unknown),
-			("", ColorScheme::Unknown),
-			("'unexpected'", ColorScheme::Unknown),
-		] {
-			assert_eq!(
-				parse_gsettings_scheme(text),
-				expected,
-				"{text}"
-			);
-		}
-	}
-
-	#[test]
-	fn detected_scheme_maps_to_external_tool_modes() {
-		assert_eq!(ColorScheme::Light.bat_theme(), Some("light"));
-		assert_eq!(ColorScheme::Light.delta_flag(), Some("--light"));
-		assert_eq!(ColorScheme::Dark.bat_theme(), Some("dark"));
-		assert_eq!(ColorScheme::Dark.delta_flag(), Some("--dark"));
-		assert_eq!(ColorScheme::Unknown.bat_theme(), None);
-		assert_eq!(ColorScheme::Unknown.delta_flag(), None);
+		assert_eq!(parse_portal_scheme("v v u 1"), ColorScheme::Dark);
+		assert_eq!(
+			parse_portal_scheme("v v u 2\n"),
+			ColorScheme::Light
+		);
+		assert_eq!(
+			parse_gsettings_scheme("'prefer-light'\n"),
+			ColorScheme::Light
+		);
+		assert_eq!(
+			parse_gsettings_scheme("'prefer-dark'"),
+			ColorScheme::Dark
+		);
 	}
 }

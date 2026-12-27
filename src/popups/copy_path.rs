@@ -167,7 +167,7 @@ impl CopyPathPopup {
 			crate::clipboard::copy_string(self.value(self.kind));
 		if copy_res.is_err() {
 			self.queue.push(InternalEvent::ShowErrorMsg(
-				strings::POPUP_FAIL_COPY.to_string(),
+				strings::popup_fail_copy().to_string(),
 			));
 		} else {
 			let label = if self.kind == CopyPathType::Content {
@@ -176,7 +176,7 @@ impl CopyPathPopup {
 				self.value(self.kind)
 			};
 			self.queue.push(InternalEvent::ShowInfoLabeledMsg(
-				strings::POPUP_SUCCESS_COPY.to_string(),
+				strings::popup_success_copy().to_string(),
 				strings::copy_success(label),
 			));
 		}
@@ -233,7 +233,7 @@ impl DrawableComponent for CopyPathPopup {
 				.borders(Borders::ALL)
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.title(Span::styled(
-					strings::POPUP_TITLE_COPY_PATH,
+					strings::popup_title_copy_path(),
 					self.theme.title(true),
 				))
 				.border_style(self.theme.block(true));

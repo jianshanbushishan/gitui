@@ -134,6 +134,18 @@ impl AsyncFetchJob {
 			)))),
 		}
 	}
+
+	/// Take the completed fetch result, if finished.
+	pub fn result(&self) -> Option<Result<()>> {
+		let mut state = self.state.lock().ok()?;
+		match state.take() {
+			Some(JobState::Response(res)) => Some(res),
+			other => {
+				*state = other;
+				None
+			}
+		}
+	}
 }
 
 impl AsyncJob for AsyncFetchJob {

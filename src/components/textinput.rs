@@ -152,8 +152,12 @@ impl TextInputComponent {
 	}
 
 	///
-	pub const fn enabled(&mut self, enable: bool) {
+	pub fn enabled(&mut self, enable: bool) {
 		self.selected = Some(enable);
+		if let Some(ta) = &mut self.textarea {
+			ta.set_placeholder_style(self.theme.text(enable, false));
+			ta.set_style(self.theme.text(enable, false));
+		}
 	}
 
 	/// Show or hide the software cursor without changing the input text.
@@ -268,8 +272,8 @@ impl TextInputComponent {
 	///
 	pub fn set_default_msg(&mut self, v: String) {
 		self.default_msg = v;
-		if self.is_visible() {
-			self.show_inner_textarea();
+		if let Some(ta) = &mut self.textarea {
+			ta.set_placeholder_text(self.default_msg.clone());
 		}
 	}
 
@@ -868,10 +872,13 @@ impl Component for TextInputComponent {
 	}
 
 	fn hide(&mut self) {
-		// Cache the cursor before dropping the textarea so callers
-		// can still read it via `cursor()` after hide (used to persist
-		// the commit draft cursor on c-q close).
+		// Flush cached text and cursor before dropping the textarea so callers
+		// can still read `get_text()` / `cursor()` after hide (e.g. persisting
+		// the commit draft on Esc / quit before the next draw).
 		if let Some(ta) = &self.textarea {
+			let text = ta.lines().join("\n");
+			self.msg.take();
+			let _ = self.msg.set(text);
 			let (row, col) = ta.cursor();
 			self.last_cursor.set(Some((
 				u16::try_from(row).unwrap_or(u16::MAX),

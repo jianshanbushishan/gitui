@@ -172,22 +172,23 @@ impl AsyncPush {
 				Some(&notify_hook),
 			);
 
-			progress_sender
-				.send(ProgressNotification::Done)
-				.expect("closing send failed");
+			let _ = progress_sender.send(ProgressNotification::Done);
 
-			handle.join().expect("joining thread failed");
+			if let Err(err) = handle.join() {
+				log::error!("push progress thread panicked: {err:?}");
+			}
 
 			if let Ok(mut state) = hook_progress.lock() {
 				*state = None;
 			}
-			Self::set_result(&arc_res, res).expect("result error");
+			if let Err(err) = Self::set_result(&arc_res, res) {
+				log::error!("push set_result error: {err}");
+			}
+			if let Err(err) = Self::clear_request(&arc_state) {
+				log::error!("push clear_request error: {err}");
+			}
 
-			Self::clear_request(&arc_state).expect("clear error");
-
-			sender
-				.send(AsyncGitNotification::Push)
-				.expect("error sending push");
+			let _ = sender.send(AsyncGitNotification::Push);
 		});
 
 		Ok(())

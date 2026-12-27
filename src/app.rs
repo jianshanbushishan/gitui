@@ -1,28 +1,32 @@
 use crate::{
-	accessors,
 	args::CliArgs,
 	cmdbar::{CommandBar, PrimaryCta},
 	components::{
-		command_pump, event_pump, CommandInfo, Component,
-		DrawableComponent, FuzzyFinderTarget,
+		command_pump, event_pump, CommandInfo, CommandText,
+		Component, DrawableComponent, FuzzyFinderTarget,
 	},
 	i18n::{current_language, tr, UiLanguage},
 	input::{Input, InputEvent, InputState},
-	keys::{key_match, KeyConfig, SharedKeyConfig},
+	keys::{
+		key_match, key_match_punctuation, KeyConfig, SharedKeyConfig,
+	},
 	options::{Options, SharedOptions},
+	overlay_registry,
 	popup_stack::PopupStack,
 	popups::{
 		draw_lfs_progress, AppOption, BlameFilePopup,
 		BranchListPopup, CheckoutOptionPopup, CommandPalettePopup,
 		CommitPopup, CompareCommitsPopup, ConfirmPopup,
-		ContentSearchPopup, CreateBranchPopup, CreateRemotePopup,
+		ConflictResolverPopup, ContentSearchPopup, CreateBranchPopup,
+		CreateRemotePopup,
 		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
 		FuzzyFindPopup, GotoLinePopup, HelpPopup, InspectCommitPopup,
-		LfsPopup, LogSearchPopupPopup, MsgPopup, OptionsPopup,
+		LfsPopup, LogSearchPopup, MsgPopup, OptionsPopup,
 		PaletteAction, PaletteContext, PullPopup, PushPopup,
 		PushTagsPopup, RemoteListPopup, RenameBranchPopup,
 		RenameRemotePopup, ResetPopup, RevisionFilesPopup,
-		StashMsgPopup, SubmodulesListPopup, TagCommitPopup,
+		StashMsgPopup, StashingOptions, SubmodulesListPopup,
+		TagCommitPopup,
 		TagListPopup, UpdateRemoteUrlPopup,
 	},
 	queue::{
@@ -34,10 +38,10 @@ use crate::{
 		RepoOperation,
 	},
 	strings::{self, order},
-	tabs::{FilesTab, Revlog, StashList, StashingOptions, Status},
+	tabs::{FilesTab, Revlog, StashList, Status},
 	try_or_popup,
 	ui::{
-		style::{SharedTheme, Theme},
+		style::{SharedTheme, Theme, ThemePreset},
 		Toast,
 	},
 	AsyncAppNotification, AsyncNotification,
@@ -52,10 +56,7 @@ use asyncgit::{
 	AsyncGitNotification, PushType,
 };
 use crossbeam_channel::Sender;
-use crossterm::event::{
-	Event, KeyCode, KeyEvent, KeyModifiers, MouseButton,
-	MouseEventKind,
-};
+use crossterm::event::{Event, KeyEvent, MouseButton, MouseEventKind};
 use unicode_width::UnicodeWidthStr;
 use ratatui::{
 	layout::{
@@ -86,6 +87,7 @@ pub struct App {
 	help_popup: HelpPopup,
 	msg_popup: MsgPopup,
 	confirm_popup: ConfirmPopup,
+	conflict_resolver_popup: ConflictResolverPopup,
 	commit_popup: CommitPopup,
 	blame_file_popup: BlameFilePopup,
 	file_revlog_popup: FileRevlogPopup,
@@ -95,7 +97,7 @@ pub struct App {
 	external_editor_popup: ExternalEditorPopup,
 	revision_files_popup: RevisionFilesPopup,
 	fuzzy_find_popup: FuzzyFindPopup,
-	log_search_popup: LogSearchPopupPopup,
+	log_search_popup: LogSearchPopup,
 	content_search_popup: ContentSearchPopup,
 	push_popup: PushPopup,
 	push_tags_popup: PushTagsPopup,
@@ -130,6 +132,7 @@ pub struct App {
 	files_tab: FilesTab,
 	queue: Queue,
 	theme: SharedTheme,
+	theme_path: PathBuf,
 	key_config: SharedKeyConfig,
 	input: Input,
 	popup_stack: PopupStack,
@@ -138,6 +141,8 @@ pub struct App {
 
 	// "Flags"
 	requires_redraw: Cell<bool>,
+	spinner_active: bool,
+	spinner_idx: usize,
 	file_to_open: Option<(String, Option<u32>)>,
 	diff_to_open: Option<(String, asyncgit::DiffType)>,
 }
@@ -184,11 +189,20 @@ impl App {
 		let repo = RefCell::new(cliargs.repo_path.clone());
 		log::trace!("open repo at: {repo:?}");
 
+		let theme_path = cliargs.theme.clone();
+		let options = Options::new(repo.clone());
+		let persisted_preset = options.borrow().theme_preset();
+		let initial_theme = if persisted_preset == ThemePreset::Auto {
+			theme
+		} else {
+			Theme::for_preset(persisted_preset, &theme_path)
+		};
+
 		let env = Environment {
 			queue: Queue::new(),
-			theme: Rc::new(theme),
+			theme: SharedTheme::new(initial_theme),
 			key_config: Rc::new(key_config),
-			options: Options::new(repo.clone()),
+			options,
 			repo,
 			sender_git,
 			sender_app,
@@ -230,6 +244,7 @@ impl App {
 		let mut app = Self {
 			input,
 			confirm_popup: ConfirmPopup::new(&env),
+			conflict_resolver_popup: ConflictResolverPopup::new(&env),
 			commit_popup: CommitPopup::new(&env),
 			blame_file_popup: BlameFilePopup::new(
 				&env,
@@ -258,7 +273,7 @@ impl App {
 			options_popup: OptionsPopup::new(&env),
 			command_palette_popup: CommandPalettePopup::new(&env),
 			submodule_popup: SubmodulesListPopup::new(&env),
-			log_search_popup: LogSearchPopupPopup::new(&env),
+			log_search_popup: LogSearchPopup::new(&env),
 			fuzzy_find_popup: FuzzyFindPopup::new(&env),
 			content_search_popup: ContentSearchPopup::new(&env),
 			do_quit: QuitState::None,
@@ -284,9 +299,12 @@ impl App {
 			tab: 0,
 			queue: env.queue,
 			theme: env.theme,
+			theme_path,
 			options: env.options,
 			key_config: env.key_config,
 			requires_redraw: Cell::new(false),
+			spinner_active: false,
+			spinner_idx: 0,
 			file_to_open: None,
 			diff_to_open: None,
 			repo: env.repo,
@@ -294,6 +312,11 @@ impl App {
 		};
 
 		app.set_tab(tab)?;
+		if let Some(warning) =
+			app.options.borrow_mut().take_startup_warning()
+		{
+			app.toast.show_warning(warning);
+		}
 		app.cmdbar.borrow_mut().set_loading_hint(Some(
 			tr("Loading repository…", "正在加载仓库…").to_owned(),
 		));
@@ -340,17 +363,10 @@ impl App {
 
 		self.draw_top_bar(f, chunks_main[0]);
 
-		//TODO: component property + a macro `fullscreen_popup_open!`
-		// to make this scale better?
 		let fullscreen_popup_open =
-			self.revision_files_popup.is_visible()
-				|| self.inspect_commit_popup.is_visible()
-				|| self.compare_commits_popup.is_visible()
-				|| self.blame_file_popup.is_visible()
-				|| self.file_revlog_popup.is_visible();
+			self.any_fullscreen_popup_visible();
 
 		if !fullscreen_popup_open {
-			//TODO: macro because of generic draw call
 			match self.tab {
 				0 => self.status_tab.draw(f, chunks_main[1])?,
 				1 => self.revlog.draw(f, chunks_main[1])?,
@@ -368,26 +384,24 @@ impl App {
 			])
 			.split(fsize)[0];
 
-		self.draw_fullscreen_popups(f, popup_area)?;
-
 		let lfs_progress = self
 			.repo_operation
 			.as_ref()
+			.filter(|op| !op.is_cancelled())
 			.and_then(PendingOperation::lfs_progress);
-		if self.any_modal_popup_visible() || lfs_progress.is_some() {
-			crate::ui::dim_buffer(f.buffer_mut(), popup_area);
-		}
 
-		self.draw_modal_popups(f, popup_area)?;
+		self.draw_registered_overlays(
+			f,
+			popup_area,
+			lfs_progress.is_some(),
+		)?;
+
 		if let (Some(operation), Some(progress)) =
 			(&self.repo_operation, lfs_progress)
 		{
-			draw_lfs_progress(
-				f,
-				&self.theme,
-				operation.label,
-				progress,
-			);
+			self.theme.with(|theme| {
+				draw_lfs_progress(f, theme, operation.label, progress);
+			});
 		}
 		let toast_area = Rect {
 			height: fsize.height.saturating_sub(
@@ -395,39 +409,57 @@ impl App {
 			),
 			..fsize
 		};
-		self.toast.draw(f, toast_area, &self.theme);
+		self.theme.with(|theme| {
+			self.toast.draw(f, toast_area, theme);
+		});
 
 		Ok(())
 	}
 
 	///
 	#[allow(clippy::too_many_lines)]
-	pub fn event(&mut self, ev: InputEvent) -> Result<()> {
+	pub fn event(&mut self, ev: InputEvent) -> Result<bool> {
 		log::trace!("event: {ev:?}");
+
+		let mut consumed_event = false;
 
 		if let InputEvent::Input(ev) = ev {
 			if self.check_hard_exit(&ev)
 				|| (self.repo_operation.is_none()
 					&& self.check_quit(&ev))
 			{
-				return Ok(());
+				return Ok(true);
 			}
 			if let Some(operation) = &self.repo_operation {
-				if let Event::Key(k) = &ev {
-					if key_match(k, self.key_config.keys.exit_popup) {
-						self.cancel_repo_operation();
-						return Ok(());
+				if !operation.is_cancelled() {
+					if let Event::Key(k) = &ev {
+						if key_match(k, self.key_config.keys.exit_popup) {
+							self.cancel_repo_operation();
+							return Ok(true);
+						}
 					}
 				}
 				if !self.can_browse_while_busy(&ev) {
 					if matches!(ev, Event::Key(_)) {
-						self.toast.show_warning(format!(
-							"{}… ([Esc] {})",
-							operation.label,
-							tr("Cancel", "取消"),
-						));
+						let msg = if operation.is_cancelled() {
+							format!(
+								"{}… ({})",
+								operation.label,
+								tr(
+									"finishing safely",
+									"正在安全结束"
+								),
+							)
+						} else {
+							format!(
+								"{}… ([Esc] {})",
+								operation.label,
+								tr("Cancel", "取消"),
+							)
+						};
+						self.toast.show_warning(msg);
 					}
-					return Ok(());
+					return Ok(true);
 				}
 			}
 
@@ -436,7 +468,7 @@ impl App {
 				if self.toast.handle_mouse(*mouse)
 					|| self.cmdbar.borrow_mut().handle_mouse(*mouse)
 				{
-					return Ok(());
+					return Ok(true);
 				}
 			}
 
@@ -465,7 +497,7 @@ impl App {
 								self.process_queue(
 									NeedsUpdate::COMMANDS,
 								)?;
-								return Ok(());
+								return Ok(true);
 							}
 						}
 					}
@@ -477,11 +509,13 @@ impl App {
 			if event_pump(&ev, self.components_mut().as_mut_slice())?
 				.is_consumed()
 			{
+				consumed_event = true;
 				flags.insert(NeedsUpdate::COMMANDS);
 			} else if let Event::Key(k) = &ev {
-				let new_flags = if k.code == KeyCode::Char('p')
-					&& k.modifiers == KeyModifiers::CONTROL
-					&& !self.any_popup_visible()
+				let new_flags = if key_match(
+					k,
+					self.key_config.keys.command_palette,
+				) && !self.any_popup_visible()
 				{
 					let (staged_count, unstaged_count) =
 						self.status_tab.dirty_counts();
@@ -509,16 +543,22 @@ impl App {
 					});
 					self.stashmsg_popup.show()?;
 					NeedsUpdate::COMMANDS
-				} else if matches!(k.code, KeyCode::Char('<' | '>'))
-					&& (k.modifiers.is_empty()
-						|| k.modifiers == KeyModifiers::SHIFT)
-					&& (!self.any_popup_visible()
-						|| self.inspect_commit_popup.is_visible()
-						|| self.compare_commits_popup.is_visible()
-						|| self.file_revlog_popup.is_visible()
-						|| self.revision_files_popup.is_visible())
+				} else if (key_match_punctuation(
+					k,
+					self.key_config.keys.split_narrower,
+				) || key_match_punctuation(
+					k,
+					self.key_config.keys.split_wider,
+				)) && (!self.any_popup_visible()
+					|| self.inspect_commit_popup.is_visible()
+					|| self.compare_commits_popup.is_visible()
+					|| self.file_revlog_popup.is_visible()
+					|| self.revision_files_popup.is_visible())
 				{
-					let delta = if k.code == KeyCode::Char('>') {
+					let delta = if key_match_punctuation(
+						k,
+						self.key_config.keys.split_wider,
+					) {
 						5
 					} else {
 						-5
@@ -567,6 +607,12 @@ impl App {
 				) {
 					self.options_popup.show()?;
 					NeedsUpdate::ALL
+				} else if key_match(
+					k,
+					self.key_config.keys.open_help,
+				) {
+					self.help_popup.show()?;
+					NeedsUpdate::COMMANDS
 				} else if key_match(k, self.key_config.keys.open_lfs)
 					&& self.repo_operation.is_none()
 					&& !self.any_popup_visible()
@@ -583,9 +629,10 @@ impl App {
 			self.process_queue(flags)?;
 		} else if let InputEvent::State(polling_state) = ev {
 			self.on_input_state(polling_state)?;
+			consumed_event = true;
 		}
 
-		Ok(())
+		Ok(consumed_event)
 	}
 
 	fn on_input_state(
@@ -675,11 +722,11 @@ impl App {
 			return Ok(());
 		}
 		self.status_tab.update_async(ev)?;
-		if ev
-			== AsyncNotification::App(
-				AsyncAppNotification::RepoOperation,
-			) {
-			self.finish_repo_operation()?;
+		if let AsyncNotification::App(
+			AsyncAppNotification::RepoOperation(id),
+		) = ev
+		{
+			self.finish_repo_operation(id)?;
 		}
 		self.lfs_popup.update_async(ev);
 		self.commit_popup.update_async(ev);
@@ -752,7 +799,7 @@ impl App {
 	/// Whether any timer-driven UI element needs the periodic animation tick.
 	pub fn has_active_timers(&self) -> bool {
 		self.log_search_popup.is_visible()
-			|| self.commit_popup.is_visible()
+			|| self.commit_popup.any_work_pending()
 			|| self.toast.is_active()
 	}
 
@@ -801,175 +848,122 @@ impl App {
 			false
 		}
 	}
+
+	pub const fn is_spinner_active(&self) -> bool {
+		self.spinner_active
+	}
+
+	/// Update spinner active state; returns `true` when visibility toggled.
+	pub const fn set_spinner_active(&mut self, active: bool) -> bool {
+		if self.spinner_active == active {
+			return false;
+		}
+		self.spinner_active = active;
+		if !active {
+			self.spinner_idx = 0;
+		}
+		true
+	}
+
+	/// Advance the top-bar Ratatui spinner by one animation frame.
+	pub const fn advance_spinner(&mut self) {
+		self.spinner_idx = (self.spinner_idx + 1) % SPINNER_CHARS.len();
+	}
 }
+
+const SPINNER_CHARS: &[char] =
+	&['⣷', '⣯', '⣟', '⡿', '⢿', '⣻', '⣽', '⣾'];
 
 // private impls
 impl App {
-	accessors!(
+	// Single canonical bottom-to-top Z-order table:
+	// - `draw_overlays` renders fullscreen then modal bottom-to-top.
+	// - `components` / `components_mut` dispatches events in exact reverse
+	//   (top-most overlay first), followed by the main tabs.
+	overlay_registry!(
 		self,
-		[
-			log_search_popup,
-			fuzzy_find_popup,
-			content_search_popup,
-			msg_popup,
-			confirm_popup,
-			commit_popup,
-			goto_line_popup,
-			blame_file_popup,
-			file_revlog_popup,
-			stashmsg_popup,
+		fullscreen: [
 			inspect_commit_popup,
 			compare_commits_popup,
-			external_editor_popup,
-			push_popup,
-			push_tags_popup,
-			pull_popup,
-			fetch_popup,
-			tag_commit_popup,
-			reset_popup,
-			checkout_option_popup,
-			lfs_popup,
-			create_branch_popup,
-			create_remote_popup,
-			rename_remote_popup,
-			update_remote_url_popup,
-			remotes_popup,
-			rename_branch_popup,
-			select_branch_popup,
+			blame_file_popup,
+			file_revlog_popup,
 			revision_files_popup,
-			submodule_popup,
-			tags_popup,
-			options_popup,
+			conflict_resolver_popup,
+		],
+		modal: [
 			command_palette_popup,
+			options_popup,
+			tags_popup,
+			submodule_popup,
+			select_branch_popup,
+			rename_branch_popup,
+			remotes_popup,
+			update_remote_url_popup,
+			rename_remote_popup,
+			create_remote_popup,
+			create_branch_popup,
+			lfs_popup,
+			checkout_option_popup,
+			reset_popup,
+			tag_commit_popup,
+			fetch_popup,
+			pull_popup,
+			push_tags_popup,
+			push_popup,
+			external_editor_popup,
+			stashmsg_popup,
+			commit_popup,
+			content_search_popup,
+			fuzzy_find_popup,
+			log_search_popup,
+			goto_line_popup,
 			help_popup,
+			confirm_popup,
+			msg_popup,
+		],
+		tabs: [
 			revlog,
 			status_tab,
 			files_tab,
-			stashlist_tab
+			stashlist_tab,
 		]
 	);
 
-	fn any_modal_popup_visible(&self) -> bool {
-		self.commit_popup.is_visible()
-			|| self.stashmsg_popup.is_visible()
-			|| self.help_popup.is_visible()
-			|| self.external_editor_popup.is_visible()
-			|| self.tag_commit_popup.is_visible()
-			|| self.select_branch_popup.is_visible()
-			|| self.remotes_popup.is_visible()
-			|| self.create_remote_popup.is_visible()
-			|| self.rename_remote_popup.is_visible()
-			|| self.update_remote_url_popup.is_visible()
-			|| self.submodule_popup.is_visible()
-			|| self.tags_popup.is_visible()
-			|| self.reset_popup.is_visible()
-			|| self.checkout_option_popup.is_visible()
-			|| self.lfs_popup.is_visible()
-			|| self.create_branch_popup.is_visible()
-			|| self.rename_branch_popup.is_visible()
-			|| self.fuzzy_find_popup.is_visible()
-			|| self.log_search_popup.is_visible()
-			|| self.content_search_popup.is_visible()
-			|| self.push_popup.is_visible()
-			|| self.push_tags_popup.is_visible()
-			|| self.pull_popup.is_visible()
-			|| self.fetch_popup.is_visible()
-			|| self.options_popup.is_visible()
-			|| self.command_palette_popup.is_visible()
-			|| self.confirm_popup.is_visible()
-			|| self.msg_popup.is_visible()
-			|| self.goto_line_popup.is_visible()
+	fn apply_locale_refresh(&mut self) {
+		let lang = self.options.borrow().ui_language();
+		self.status_tab.refresh_locale();
+		self.revlog.refresh_locale();
+		self.stashlist_tab.refresh_locale();
+		self.blame_file_popup.refresh_locale();
+		self.command_palette_popup.refresh_locale();
+		self.help_popup.refresh_locale();
+		self.cmdbar.borrow_mut().refresh_locale();
+		self.toast.show(format!(
+			"{}: {}",
+			tr("Language", "界面语言"),
+			lang.label()
+		));
 	}
 
-	fn draw_fullscreen_popups(
-		&self,
-		f: &mut Frame,
-		size: Rect,
-	) -> Result<()> {
-		self.inspect_commit_popup.draw(f, size)?;
-		self.compare_commits_popup.draw(f, size)?;
-		self.blame_file_popup.draw(f, size)?;
-		self.file_revlog_popup.draw(f, size)?;
-		self.revision_files_popup.draw(f, size)?;
-		Ok(())
+	fn apply_theme_refresh(&mut self) {
+		let preset = self.options.borrow().theme_preset();
+		let next = Theme::for_preset(preset, &self.theme_path);
+		self.theme.replace(next);
+		self.status_tab.refresh_theme();
+		self.files_tab.refresh_theme();
+		self.revision_files_popup.refresh_theme();
+		self.inspect_commit_popup.refresh_theme();
+		self.compare_commits_popup.refresh_theme();
+		self.file_revlog_popup.refresh_theme();
+		self.blame_file_popup.refresh_theme();
+		self.cmdbar.borrow_mut().refresh_theme();
+		self.requires_redraw.set(true);
+		self.toast.show(format!(
+			"{}: {}",
+			tr("Theme", "界面主题"),
+			preset.label()
+		));
 	}
-
-	fn draw_modal_popups(
-		&self,
-		f: &mut Frame,
-		size: Rect,
-	) -> Result<()> {
-		self.commit_popup.draw(f, size)?;
-		self.stashmsg_popup.draw(f, size)?;
-		self.help_popup.draw(f, size)?;
-		self.external_editor_popup.draw(f, size)?;
-		self.tag_commit_popup.draw(f, size)?;
-		self.select_branch_popup.draw(f, size)?;
-		self.remotes_popup.draw(f, size)?;
-		self.create_remote_popup.draw(f, size)?;
-		self.rename_remote_popup.draw(f, size)?;
-		self.update_remote_url_popup.draw(f, size)?;
-		self.submodule_popup.draw(f, size)?;
-		self.tags_popup.draw(f, size)?;
-		self.reset_popup.draw(f, size)?;
-		self.checkout_option_popup.draw(f, size)?;
-		self.lfs_popup.draw(f, size)?;
-		self.create_branch_popup.draw(f, size)?;
-		self.rename_branch_popup.draw(f, size)?;
-		self.fuzzy_find_popup.draw(f, size)?;
-		self.log_search_popup.draw(f, size)?;
-		self.content_search_popup.draw(f, size)?;
-		self.push_popup.draw(f, size)?;
-		self.push_tags_popup.draw(f, size)?;
-		self.pull_popup.draw(f, size)?;
-		self.fetch_popup.draw(f, size)?;
-		self.options_popup.draw(f, size)?;
-		self.command_palette_popup.draw(f, size)?;
-		self.confirm_popup.draw(f, size)?;
-		self.msg_popup.draw(f, size)?;
-		self.goto_line_popup.draw(f, size)?;
-		Ok(())
-	}
-
-	crate::any_popup_visible!(
-		self,
-		[
-			commit_popup,
-			stashmsg_popup,
-			help_popup,
-			inspect_commit_popup,
-			compare_commits_popup,
-			blame_file_popup,
-			file_revlog_popup,
-			external_editor_popup,
-			tag_commit_popup,
-			select_branch_popup,
-			remotes_popup,
-			create_remote_popup,
-			rename_remote_popup,
-			update_remote_url_popup,
-			submodule_popup,
-			tags_popup,
-			reset_popup,
-			checkout_option_popup,
-			lfs_popup,
-			create_branch_popup,
-			rename_branch_popup,
-			revision_files_popup,
-			fuzzy_find_popup,
-			log_search_popup,
-			content_search_popup,
-			push_popup,
-			push_tags_popup,
-			pull_popup,
-			fetch_popup,
-			options_popup,
-			command_palette_popup,
-			confirm_popup,
-			msg_popup,
-			goto_line_popup
-		]
-	);
 
 	fn check_quit(&mut self, ev: &Event) -> bool {
 		// while a text input is focused the quit key is a regular
@@ -1074,6 +1068,15 @@ impl App {
 			return None;
 		}
 		let repo_state = self.status_tab.repo_state();
+		if self.status_tab.has_conflicted_files() {
+			return Some(PrimaryCta {
+				label: format!(
+					"▶ {} [R]",
+					tr("Resolve Conflicts", "解决冲突"),
+				),
+				is_danger: true,
+			});
+		}
 		if *repo_state != RepoState::Clean {
 			let label = match repo_state {
 				RepoState::Rebase => format!(
@@ -1372,36 +1375,41 @@ impl App {
 				}
 			}
 			InternalEvent::OpenExternalDiff(path, diff_type) => {
-				if self.options.borrow().external_diff_tool()
-					== crate::options::ExternalDiffTool::Nvim
-				{
-					self.diff_to_open = Some((path, diff_type));
-					self.input.set_polling(false);
-					self.external_editor_popup.show()?;
-				} else {
-					let result = self
-						.options
-						.borrow()
-						.external_diff_command()
-						.and_then(|command| {
+				let tool = self.options.borrow().external_diff_tool();
+				let cmd_res =
+					self.options.borrow().external_diff_command();
+				match cmd_res {
+					Ok(command) if command.is_terminal(tool) => {
+						self.diff_to_open = Some((path, diff_type));
+						self.input.set_polling(false);
+						self.external_editor_popup.show()?;
+					}
+					Ok(command) => {
+						if let Err(error) =
 							crate::external_diff::open_gui(
 								&self.repo.borrow(),
 								&path,
 								&diff_type,
 								&command,
-							)
-						});
-					if let Err(error) = result {
-						self.msg_popup.show_error(&format!("failed to launch external diff tool:\n{error:#}"))?;
-					} else {
-						let label = self
-							.options
-							.borrow()
-							.external_diff_tool()
-							.label();
-						self.toast.show_info(format!(
-							"Opened external diff ({label})"
-						));
+							) {
+							self.msg_popup.show_error(&format!(
+								"failed to launch external diff tool:\n{error:#}"
+							))?;
+						} else {
+							let label = tool.label();
+							self.toast.show_info(format!(
+								"{} ({label})",
+								tr(
+									"Opened external diff",
+									"已打开外部差异对比"
+								)
+							));
+						}
+					}
+					Err(error) => {
+						self.msg_popup.show_error(&format!(
+							"failed to launch external diff tool:\n{error:#}"
+						))?;
 					}
 				}
 				flags.insert(NeedsUpdate::ALL);
@@ -1505,24 +1513,28 @@ impl App {
 					| AppOption::StatusLeftRatio
 					| AppOption::LogLeftRatio
 					| AppOption::DetailLeftRatio => {}
+					AppOption::ThemePreset => {
+						self.apply_theme_refresh();
+						flags.insert(NeedsUpdate::COMMANDS);
+					}
 					AppOption::UiLanguage => {
-						let lang = self.options.borrow().ui_language();
-						self.status_tab.refresh_locale();
-						self.stashlist_tab.refresh_locale();
-						self.toast.show(format!(
-							"{}: {}",
-							tr("Language", "界面语言"),
-							lang.label()
-						));
+						self.apply_locale_refresh();
+						flags.insert(NeedsUpdate::COMMANDS);
 					}
 					AppOption::MouseSupport => {
 						let enabled =
 							self.options.borrow().mouse_support();
 						crate::set_mouse_capture(enabled);
 						self.toast.show(if enabled {
-							"Mouse support enabled"
+							tr(
+								"Mouse support enabled",
+								"已开启鼠标支持",
+							)
 						} else {
-							"Mouse support disabled"
+							tr(
+								"Mouse support disabled",
+								"已关闭鼠标支持",
+							)
 						});
 					}
 					AppOption::StatusShowUntracked => {
@@ -1619,7 +1631,36 @@ impl App {
 			InternalEvent::GotoLine(line) => {
 				if self.blame_file_popup.is_visible() {
 					self.blame_file_popup.goto_line(line);
+				} else if self.inspect_commit_popup.is_visible() {
+					self.inspect_commit_popup.goto_line(line);
+				} else if self.compare_commits_popup.is_visible() {
+					self.compare_commits_popup.goto_line(line);
+				} else if self.file_revlog_popup.is_visible() {
+					self.file_revlog_popup.goto_line(line);
+				} else if self.revision_files_popup.is_visible() {
+					self.revision_files_popup.goto_line(line);
+				} else if self.files_tab.is_visible() {
+					self.files_tab.goto_line(line);
+				} else if self.status_tab.is_visible() {
+					self.status_tab.goto_line(line);
 				}
+			}
+			InternalEvent::OpenConflictResolver(path) => {
+				if let Err(err) =
+					self.conflict_resolver_popup.open(path)
+				{
+					self.queue.push(InternalEvent::ShowErrorMsg(
+						format!(
+							"{}: {err}",
+							tr(
+								"Failed to open conflict resolver",
+								"打开冲突解决助手失败"
+							)
+						),
+					));
+				}
+				flags
+					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 			}
 		}
 
@@ -1789,16 +1830,57 @@ impl App {
 				});
 				self.stashmsg_popup.show()?;
 			}
+			PaletteAction::CycleTheme => {
+				let next = self
+					.options
+					.borrow()
+					.theme_preset()
+					.step(true);
+				self.options.borrow_mut().set_theme_preset(next);
+				self.apply_theme_refresh();
+			}
 			PaletteAction::ToggleLanguage => {
-				let lang =
-					self.options.borrow_mut().toggle_ui_language();
-				self.status_tab.refresh_locale();
-				self.stashlist_tab.refresh_locale();
-				self.toast.show(format!(
-					"{}: {}",
-					tr("Language", "界面语言"),
-					lang.label()
-				));
+				self.options.borrow_mut().toggle_ui_language();
+				self.apply_locale_refresh();
+			}
+			PaletteAction::ResolveConflicts => {
+				if let Some(path) =
+					self.status_tab.conflicted_file_for_resolver()
+				{
+					self.queue.push(
+						InternalEvent::OpenConflictResolver(path),
+					);
+				} else {
+					self.toast.show_info(tr(
+						"No conflicted files in working tree",
+						"当前工作区没有冲突文件",
+					));
+				}
+			}
+			PaletteAction::GotoLine => {
+				let opened = if self.blame_file_popup.is_visible() {
+					self.blame_file_popup.start_goto_line()
+				} else if self.inspect_commit_popup.is_visible() {
+					self.inspect_commit_popup.start_goto_line()
+				} else if self.compare_commits_popup.is_visible() {
+					self.compare_commits_popup.start_goto_line()
+				} else if self.file_revlog_popup.is_visible() {
+					self.file_revlog_popup.start_goto_line()
+				} else if self.revision_files_popup.is_visible() {
+					self.revision_files_popup.start_goto_line()
+				} else if self.files_tab.is_visible() {
+					self.files_tab.start_goto_line()
+				} else if self.status_tab.is_visible() {
+					self.status_tab.start_goto_line()
+				} else {
+					false
+				};
+				if !opened {
+					self.toast.show_warning(tr(
+						"Open a diff, file preview, or blame view to jump to a line",
+						"请先打开差异、文件预览或逐行追溯视图再跳转行号",
+					));
+				}
 			}
 			PaletteAction::Commit => {
 				self.commit_popup
@@ -1872,31 +1954,25 @@ impl App {
 			PaletteAction::ToggleDiffMode => {
 				let next = match self.options.borrow().diff_mode() {
 					crate::components::DiffMode::Unified => {
-						crate::components::DiffMode::DeltaSideBySide
+						crate::components::DiffMode::SideBySide
 					}
-					crate::components::DiffMode::DeltaSideBySide => {
+					crate::components::DiffMode::SideBySide => {
 						crate::components::DiffMode::Unified
 					}
 				};
-				if next == crate::components::DiffMode::DeltaSideBySide
-					&& !crate::components::DiffComponent::is_delta_available()
-				{
-					self.toast.show_warning("delta not found on PATH");
-				} else {
-					self.options.borrow_mut().set_diff_mode(next);
-					self.status_tab.sync_diff_mode();
-					self.file_revlog_popup.sync_diff_mode();
-					self.inspect_commit_popup.sync_diff_mode();
-					self.compare_commits_popup.sync_diff_mode();
-					self.toast.show(match next {
-						crate::components::DiffMode::Unified => {
-							"Diff mode: Unified"
-						}
-						crate::components::DiffMode::DeltaSideBySide => {
-							"Diff mode: Delta side-by-side"
-						}
-					});
-				}
+				self.options.borrow_mut().set_diff_mode(next);
+				self.status_tab.sync_diff_mode();
+				self.file_revlog_popup.sync_diff_mode();
+				self.inspect_commit_popup.sync_diff_mode();
+				self.compare_commits_popup.sync_diff_mode();
+				self.toast.show(match next {
+					crate::components::DiffMode::Unified => {
+						tr("Diff mode: Unified", "差异视图：单栏")
+					}
+					crate::components::DiffMode::SideBySide => {
+						tr("Diff mode: Side-by-side", "差异视图：双栏并排")
+					}
+				});
 			}
 			PaletteAction::Fetch => {
 				self.queue.push(InternalEvent::FetchRemotes);
@@ -1922,9 +1998,9 @@ impl App {
 					self.options.borrow_mut().toggle_mouse_support();
 				crate::set_mouse_capture(enabled);
 				self.toast.show(if enabled {
-					"Mouse support enabled"
+					tr("Mouse support enabled", "已开启鼠标支持")
 				} else {
-					"Mouse support disabled"
+					tr("Mouse support disabled", "已关闭鼠标支持")
 				});
 			}
 			PaletteAction::SplitWider => {
@@ -1969,6 +2045,7 @@ impl App {
 		} else if self.push_popup.any_work_pending()
 			|| self.push_tags_popup.any_work_pending()
 			|| self.pull_popup.any_work_pending()
+			|| self.fetch_popup.any_work_pending()
 		{
 			self.queue.push(InternalEvent::ShowErrorMsg(
 				"Wait for the current remote operation to finish."
@@ -1990,24 +2067,36 @@ impl App {
 	}
 
 	fn cancel_repo_operation(&mut self) {
-		if let Some(op) = self.repo_operation.take() {
-			op.cancel();
-			self.toast.show_warning(format!(
-				"{}: {}",
-				op.label,
-				tr("cancelled", "已取消")
-			));
-			self.queue.push(InternalEvent::Update(
-				NeedsUpdate::ALL | NeedsUpdate::COMMANDS,
-			));
-			self.requires_redraw.set(true);
+		if let Some(op) = &self.repo_operation {
+			if !op.is_cancelled() {
+				op.cancel();
+				self.toast.show_warning(format!(
+					"{}: {}",
+					op.label,
+					tr(
+						"cancelling (waiting for safe finish)",
+						"正在取消（等待安全结束）"
+					)
+				));
+				self.queue.push(InternalEvent::Update(
+					NeedsUpdate::COMMANDS,
+				));
+				self.requires_redraw.set(true);
+			}
 		}
 	}
 
-	fn finish_repo_operation(&mut self) -> Result<()> {
+	fn finish_repo_operation(&mut self, completed_id: u64) -> Result<()> {
+		if self
+			.repo_operation
+			.as_ref()
+			.is_some_and(|op| op.id != completed_id)
+		{
+			// Ignore a stale completion notification belonging to a
+			// previous operation so it cannot disrupt the active one.
+			return Ok(());
+		}
 		let Some(operation) = self.repo_operation.take() else {
-			// A previously cancelled operation finished in the background:
-			// quietly refresh workspace state without surfacing stale popups.
 			self.queue.push(InternalEvent::Update(
 				NeedsUpdate::ALL
 					| NeedsUpdate::DIFF
@@ -2225,29 +2314,6 @@ impl App {
 		res
 	}
 
-	fn truncate_display(text: &str, max_width: usize) -> String {
-		if text.width() <= max_width {
-			return text.to_owned();
-		}
-		if max_width <= 1 {
-			return "…".to_owned();
-		}
-		let budget = max_width - 1;
-		let mut out = String::new();
-		let mut used = 0;
-		for ch in text.chars() {
-			let w = unicode_width::UnicodeWidthChar::width(ch)
-				.unwrap_or(0);
-			if used + w > budget {
-				break;
-			}
-			out.push(ch);
-			used += w;
-		}
-		out.push('…');
-		out
-	}
-
 	const fn repo_state_badge(
 		state: &RepoState,
 	) -> Option<&'static str> {
@@ -2302,7 +2368,7 @@ impl App {
 					spans.push(Span::raw(" "));
 				}
 				let display_branch =
-					Self::truncate_display(&branch, name_budget);
+					crate::ui::truncate_display(&branch, name_budget);
 				let branch_w = display_branch.width();
 				spans.push(Span::styled(
 					"(",
@@ -2377,8 +2443,15 @@ impl App {
 	}
 
 	#[allow(clippy::too_many_lines)]
-	fn draw_top_bar(&self, f: &mut Frame, r: Rect) {
-		let r = r.inner(Margin {
+	fn draw_top_bar(&self, f: &mut Frame, outer: Rect) {
+		if self.spinner_active && outer.width > 0 && outer.height > 0 {
+			if let Some(cell) =
+				f.buffer_mut().cell_mut((outer.x, outer.y))
+			{
+				cell.set_char(SPINNER_CHARS[self.spinner_idx]);
+			}
+		}
+		let r = outer.inner(Margin {
 			vertical: 0,
 			horizontal: 1,
 		});
@@ -2463,28 +2536,36 @@ impl App {
 		// overwrite the tab strip or the global repository context.
 		let kc = &self.key_config;
 		let all_quick = [
-			strings::commands::toggle_tabs_direct(kc).name,
-			strings::commands::toggle_tabs(kc).name,
-			strings::commands::options_popup(kc).name,
-			strings::commands::help_open(kc).name,
-			strings::commands::quit(kc).name,
-			format!("{} [^p]", tr("Commands", "命令")),
+			strings::commands::toggle_tabs_direct(kc),
+			strings::commands::toggle_tabs(kc),
+			strings::commands::options_popup(kc),
+			strings::commands::help_open(kc),
+			strings::commands::quit(kc),
+			CommandText::with_key(
+				tr("Commands", "命令"),
+				&kc.get_hint(kc.keys.command_palette),
+				"",
+				"",
+			),
 		];
 		let sep_before_quick = if context_w > 0 { 3 } else { 0 };
 		let available_for_quick = right_budget
 			.saturating_sub(context_w)
 			.saturating_sub(sep_before_quick);
-		let mut chosen: Vec<&str> = Vec::new();
+		let mut chosen: &[CommandText] = &[];
 		for start_idx in 0..=all_quick.len() {
 			let slice = &all_quick[start_idx..];
 			let needed = if slice.is_empty() {
 				0
 			} else {
-				slice.iter().map(|s| s.width()).sum::<usize>()
+				slice
+					.iter()
+					.map(|c| c.name.width())
+					.sum::<usize>()
 					+ slice.len().saturating_sub(1) * 3
 			};
 			if needed <= available_for_quick {
-				chosen = slice.iter().map(String::as_str).collect();
+				chosen = slice;
 				break;
 			}
 		}
@@ -2509,41 +2590,25 @@ impl App {
 		);
 
 		if !context_spans.is_empty() || !chosen.is_empty() {
-			let mut right_spans: Vec<Span> = context_spans;
+			let mut right_spans: Vec<Span<'static>> = context_spans;
 			if !right_spans.is_empty() && !chosen.is_empty() {
 				right_spans.push(Span::styled(
 					" · ",
 					self.theme.commandbar_splitter(),
 				));
 			}
-			for (i, name) in chosen.iter().enumerate() {
+			for (i, cmd) in chosen.iter().enumerate() {
 				if i > 0 {
 					right_spans.push(Span::styled(
 						" · ",
 						self.theme.commandbar_splitter(),
 					));
 				}
-				if let Some(bracket_idx) = name.rfind('[') {
-					if name.ends_with(']') {
-						let (label, key_part) =
-							name.split_at(bracket_idx);
-						if !label.is_empty() {
-							right_spans.push(Span::styled(
-								label,
-								self.theme.commandbar_label(),
-							));
-						}
-						right_spans.push(Span::styled(
-							key_part,
-							self.theme.commandbar_key(),
-						));
-						continue;
-					}
-				}
-				right_spans.push(Span::styled(
-					*name,
+				cmd.push_styled_spans(
+					&mut right_spans,
 					self.theme.commandbar_label(),
-				));
+					self.theme.commandbar_key(),
+				);
 			}
 			let right_len: usize =
 				right_spans.iter().map(Span::width).sum();

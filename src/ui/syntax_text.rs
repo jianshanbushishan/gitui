@@ -2,17 +2,13 @@ use asyncgit::{
 	asyncjob::{AsyncJob, RunParams},
 	ProgressPercent,
 };
-use once_cell::sync::{Lazy, OnceCell};
 use ratatui::text::{Line, Span};
 use scopetime::scope_time;
 use std::{
-	ffi::OsString,
-	io::Write,
+	collections::{BTreeMap, HashMap},
 	ops::Range,
 	path::{Path, PathBuf},
-	process::{Command, Stdio},
-	sync::{Arc, Mutex},
-	thread,
+	sync::{Arc, LazyLock, Mutex},
 	time::{Duration, Instant},
 };
 use syntect::{
@@ -20,20 +16,24 @@ use syntect::{
 		FontStyle, HighlightState, Highlighter,
 		RangedHighlightIterator, Style, Theme, ThemeSet,
 	},
-	parsing::{ParseState, ScopeStack, SyntaxSet},
+	parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet},
 };
 
 use crate::{AsyncAppNotification, SyntaxHighlightProgress};
 
 pub const DEFAULT_SYNTAX_THEME: &str = "base16-eighties.dark";
+/// Skip `syntect` regex parsing on lines longer than 4 KiB (e.g. minified
+/// JS/JSON bundles) to guarantee bounded UI/worker latency.
+pub const MAX_SYNTAX_LINE_BYTES: usize = 4_096;
+/// Bound in-memory directory tree output on massive flat folders.
+const MAX_DIR_LISTING_LINES: usize = 5_000;
 
 struct SyntaxLine {
-	items: Vec<(Style, usize, Range<usize>)>,
+	items: Vec<(Style, Range<usize>)>,
 }
 
-/// Highlighted text from either `bat` (ANSI, parsed into ratatui `Line`s)
-/// or the built-in `syntect` pipeline. `From<&SyntaxText> for Text` handles
-/// both variants so callers stay source-agnostic.
+/// Native in-process syntax-highlighted text or pre-formatted lines
+/// (e.g. in-memory directory tree preview).
 pub struct SyntaxText {
 	inner: SyntaxTextInner,
 	path: PathBuf,
@@ -43,13 +43,138 @@ enum SyntaxTextInner {
 	Syntect {
 		text: String,
 		lines: Vec<SyntaxLine>,
+		line_numbers: bool,
 	},
-	Ansi(Vec<Line<'static>>),
+	Formatted(Vec<Line<'static>>),
 }
 
-static SYNTAX_SET: Lazy<SyntaxSet> =
-	Lazy::new(two_face::syntax::extra_no_newlines);
-static THEME: OnceCell<Theme> = OnceCell::new();
+static SYNTAX_SET: LazyLock<SyntaxSet> =
+	LazyLock::new(two_face::syntax::extra_no_newlines);
+static DEFAULT_THEMES: LazyLock<ThemeSet> =
+	LazyLock::new(ThemeSet::load_defaults);
+static THEME_CACHE: LazyLock<Mutex<HashMap<String, Arc<Theme>>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Load and cache a `syntect` highlighting theme by name, supporting live
+/// theme switches at runtime without process restart.
+pub fn resolve_syntax_theme(syntax: &str) -> Arc<Theme> {
+	let mut cache = THEME_CACHE
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	if let Some(theme) = cache.get(syntax) {
+		return Arc::clone(theme);
+	}
+
+	let loaded = load_syntax_theme_uncached(syntax);
+	let arc = Arc::new(loaded);
+	cache.insert(syntax.to_owned(), Arc::clone(&arc));
+	arc
+}
+
+fn load_syntax_theme_uncached(syntax: &str) -> Theme {
+	if let Ok(config_dir) = crate::args::get_app_config_path() {
+		let theme_path = config_dir.join(format!("{syntax}.tmTheme"));
+		match ThemeSet::get_theme(&theme_path) {
+			Ok(t) => return t,
+			Err(e) => log::debug!(
+				"could not load '{}': {e}, trying built-in themes",
+				theme_path.display()
+			),
+		}
+	}
+
+	if let Some(t) = DEFAULT_THEMES.themes.get(syntax) {
+		return t.clone();
+	}
+
+	log::warn!(
+		"syntax theme '{syntax}' not found; falling back to '{DEFAULT_SYNTAX_THEME}'"
+	);
+	DEFAULT_THEMES
+		.themes
+		.get(DEFAULT_SYNTAX_THEME)
+		.cloned()
+		.unwrap_or_default()
+}
+
+/// Detect syntax purely in-memory from file name, extension, and optional
+/// first line (never opens relative paths on disk against CWD).
+fn find_syntax(
+	path: &Path,
+	first_line: Option<&str>,
+) -> &'static SyntaxReference {
+	if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+		if let Some(syn) = SYNTAX_SET.find_syntax_by_token(name) {
+			return syn;
+		}
+		if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+			if let Some(syn) = SYNTAX_SET.find_syntax_by_extension(ext)
+			{
+				return syn;
+			}
+			// `.svg` renders as highlighted XML source when resvg is absent.
+			if ext.eq_ignore_ascii_case("svg") {
+				if let Some(syn) =
+					SYNTAX_SET.find_syntax_by_extension("xml")
+				{
+					return syn;
+				}
+			}
+		}
+	}
+	if let Some(line) = first_line {
+		if let Some(syn) = SYNTAX_SET.find_syntax_by_first_line(line) {
+			return syn;
+		}
+	}
+	SYNTAX_SET.find_syntax_plain_text()
+}
+
+/// Synchronously syntax-highlight a slice of source lines in-process.
+/// Used by the native Diff model so Unified and Side-by-Side diffs render
+/// syntax-colored code without external subprocesses.
+pub fn highlight_lines_sync(
+	path: &Path,
+	lines: &[&str],
+	syntax_theme: &str,
+) -> Vec<Vec<(ratatui::style::Style, Range<usize>)>> {
+	if lines.is_empty() {
+		return Vec::new();
+	}
+	let first_line = lines.first().copied();
+	let syntax = find_syntax(path, first_line);
+	let theme = resolve_syntax_theme(syntax_theme);
+	let highlighter = Highlighter::new(&theme);
+	let mut parse_state = ParseState::new(syntax);
+	let mut highlight_state =
+		HighlightState::new(&highlighter, ScopeStack::new());
+
+	let mut out = Vec::with_capacity(lines.len());
+	for &line in lines {
+		if line.len() > MAX_SYNTAX_LINE_BYTES {
+			out.push(Vec::new());
+			continue;
+		}
+		let spans =
+			parse_state.parse_line(line, &SYNTAX_SET).map_or_else(
+				|_| Vec::new(),
+				|ops| {
+					RangedHighlightIterator::new(
+						&mut highlight_state,
+						&ops[..],
+						line,
+						&highlighter,
+					)
+					.map(|(style, _, range)| {
+						(syntect_style_to_tui(&style), range)
+					})
+					.collect()
+				},
+			);
+		out.push(spans);
+	}
+	out
+}
 
 pub struct AsyncProgressBuffer {
 	current: usize,
@@ -87,41 +212,18 @@ impl SyntaxText {
 		file_path: &Path,
 		params: &RunParams<AsyncAppNotification, ProgressPercent>,
 		syntax: &str,
+		line_numbers: bool,
 	) -> asyncgit::Result<Self> {
 		scope_time!("syntax_highlighting");
+		let first_line = text.lines().next();
 		let mut state = {
 			scope_time!("syntax_highlighting.0");
-			let plain_text = || SYNTAX_SET.find_syntax_plain_text();
-			let syntax = SYNTAX_SET
-				.find_syntax_for_file(file_path)
-				.unwrap_or_else(|e| {
-					log::error!("Could not read the file to detect its syntax: {e}");
-					Some(plain_text())
-				})
-				.unwrap_or_else(plain_text);
-
-			ParseState::new(syntax)
+			let syntax_ref = find_syntax(file_path, first_line);
+			ParseState::new(syntax_ref)
 		};
 
-		let theme = THEME.get_or_try_init(|| -> Result<Theme, asyncgit::Error> {
-			let theme_path = crate::args::get_app_config_path()
-				.map_err(|e| asyncgit::Error::Generic(e.to_string()))?.join(format!("{syntax}.tmTheme"));
-
-			match ThemeSet::get_theme(&theme_path) {
-				Ok(t) => return Ok(t),
-			    Err(e) => log::info!("could not load '{}': {e}, trying from the set of default themes", theme_path.display()),
-			}
-
-			let mut theme_set = ThemeSet::load_defaults();
-			if let Some(t) = theme_set.themes.remove(syntax) {
-			    return Ok(t);
-			}
-
-			log::error!("the syntax theme '{syntax}' cannot be found. Using default theme ('{DEFAULT_SYNTAX_THEME}') instead");
-			Ok(theme_set.themes.remove(DEFAULT_SYNTAX_THEME).expect("the default theme should be there"))
-		})?;
-
-		let highlighter = Highlighter::new(theme);
+		let theme = resolve_syntax_theme(syntax);
+		let highlighter = Highlighter::new(&theme);
 		let total_count = text.lines().count();
 		let mut syntax_lines: Vec<SyntaxLine> =
 			Vec::with_capacity(total_count);
@@ -140,28 +242,30 @@ impl SyntaxText {
 			))?;
 
 			for (number, line) in text.lines().enumerate() {
-				let ops = state
-					.parse_line(line, &SYNTAX_SET)
-					.map_err(|e| {
-						log::error!("syntax error: {e:?}");
-						asyncgit::Error::Generic(
-							"syntax error".to_string(),
-						)
-					})?;
-				let iter = RangedHighlightIterator::new(
-					&mut highlight_state,
-					&ops[..],
-					line,
-					&highlighter,
-				);
+				if line.len() > MAX_SYNTAX_LINE_BYTES {
+					syntax_lines.push(SyntaxLine { items: Vec::new() });
+				} else {
+					let ops = state
+						.parse_line(line, &SYNTAX_SET)
+						.map_err(|e| {
+							log::error!("syntax error: {e:?}");
+							asyncgit::Error::Generic(
+								"syntax error".to_string(),
+							)
+						})?;
+					let iter = RangedHighlightIterator::new(
+						&mut highlight_state,
+						&ops[..],
+						line,
+						&highlighter,
+					);
 
-				syntax_lines.push(SyntaxLine {
-					items: iter
-						.map(|(style, _, range)| {
-							(style, number, range)
-						})
-						.collect(),
-				});
+					syntax_lines.push(SyntaxLine {
+						items: iter
+							.map(|(style, _, range)| (style, range))
+							.collect(),
+					});
+				}
 
 				if buffer.update(number) {
 					params.set_progress(buffer.send_progress())?;
@@ -178,20 +282,20 @@ impl SyntaxText {
 			inner: SyntaxTextInner::Syntect {
 				text,
 				lines: syntax_lines,
+				line_numbers,
 			},
 			path: file_path.into(),
 		})
 	}
 
-	/// Build a `SyntaxText` from ANSI-colored output (e.g. from `bat`).
-	/// `path` is used as the identity for cache-hit checks in consumers
-	/// and as `--file-name` for `bat` syntax detection upstream.
-	pub const fn from_ansi(
+	/// Build a `SyntaxText` from pre-formatted Ratatui lines (e.g. an
+	/// in-memory directory tree listing).
+	pub const fn from_lines(
 		lines: Vec<Line<'static>>,
 		path: PathBuf,
 	) -> Self {
 		Self {
-			inner: SyntaxTextInner::Ansi(lines),
+			inner: SyntaxTextInner::Formatted(lines),
 			path,
 		}
 	}
@@ -201,16 +305,42 @@ impl SyntaxText {
 		&self.path
 	}
 
-	/// Return the plain (unstyled) source lines of this text, used for
-	/// in-content substring search. For the syntect variant this is the
-	/// original source; for the ANSI/bat variant the plain text is
-	/// reconstructed from the rendered spans (sans any coloring).
+	/// Whether rendered lines include a leading line-number gutter span.
+	pub const fn has_line_numbers(&self) -> bool {
+		matches!(
+			self.inner,
+			SyntaxTextInner::Syntect {
+				line_numbers: true,
+				..
+			}
+		)
+	}
+
+	/// Return the underlying raw source text if syntect-highlighted, allowing
+	/// live theme switches to re-highlight without re-reading disk/blobs.
+	pub fn raw_source(&self) -> Option<&str> {
+		match &self.inner {
+			SyntaxTextInner::Syntect { text, .. } => Some(text),
+			SyntaxTextInner::Formatted(_) => None,
+		}
+	}
+
+	/// Total line count in O(1) without cloning source lines.
+	pub const fn line_count(&self) -> usize {
+		match &self.inner {
+			SyntaxTextInner::Syntect { lines, .. } => lines.len(),
+			SyntaxTextInner::Formatted(lines) => lines.len(),
+		}
+	}
+
+	/// Return the plain (unstyled, gutter-free) source lines of this text
+	/// for in-content search.
 	pub fn source_lines(&self) -> Vec<String> {
 		match &self.inner {
 			SyntaxTextInner::Syntect { text, .. } => {
 				text.lines().map(ToString::to_string).collect()
 			}
-			SyntaxTextInner::Ansi(lines) => lines
+			SyntaxTextInner::Formatted(lines) => lines
 				.iter()
 				.map(|line| {
 					line.spans
@@ -222,25 +352,50 @@ impl SyntaxText {
 		}
 	}
 
-	/// Materialize styled text with owned span contents. Consumers can cache
-	/// this value and borrow it across frames without rebuilding every span.
-	pub fn to_owned_text(&self) -> ratatui::text::Text<'static> {
+	/// Materialize styled text with owned span contents so callers can cache
+	/// it across frames without rebuilding every span.
+	pub fn to_owned_text(
+		&self,
+		gutter_style: ratatui::style::Style,
+	) -> ratatui::text::Text<'static> {
 		match &self.inner {
-			SyntaxTextInner::Ansi(lines) => lines.clone().into(),
-			SyntaxTextInner::Syntect { text, lines } => {
+			SyntaxTextInner::Formatted(lines) => lines.clone().into(),
+			SyntaxTextInner::Syntect {
+				text,
+				lines,
+				line_numbers,
+			} => {
+				let total = lines.len().max(1);
+				let num_w =
+					usize::try_from(total.ilog10()).unwrap_or(0) + 1;
 				let mut result_lines =
 					Vec::with_capacity(lines.len());
-				for (syntax_line, line_content) in
-					lines.iter().zip(text.lines())
+				for (idx, (syntax_line, line_content)) in
+					lines.iter().zip(text.lines()).enumerate()
 				{
+					let extra = usize::from(*line_numbers);
 					let mut line = Line::from(Vec::with_capacity(
-						syntax_line.items.len(),
+						syntax_line.items.len() + extra,
 					));
-					for (style, _, range) in &syntax_line.items {
+					if *line_numbers {
 						line.spans.push(Span::styled(
-							line_content[range.clone()].to_string(),
-							syntact_style_to_tui(style),
+							format!("{:>num_w$} │ ", idx + 1),
+							gutter_style,
 						));
+					}
+					if syntax_line.items.is_empty()
+						&& !line_content.is_empty()
+					{
+						line.spans.push(Span::raw(
+							line_content.to_owned(),
+						));
+					} else {
+						for (style, range) in &syntax_line.items {
+							line.spans.push(Span::styled(
+								line_content[range.clone()].to_string(),
+								syntect_style_to_tui(style),
+							));
+						}
 					}
 					result_lines.push(line);
 				}
@@ -250,44 +405,7 @@ impl SyntaxText {
 	}
 }
 
-impl<'a> From<&'a SyntaxText> for ratatui::text::Text<'a> {
-	fn from(v: &'a SyntaxText) -> Self {
-		match &v.inner {
-			SyntaxTextInner::Ansi(lines) => {
-				ratatui::text::Text::from(lines.clone())
-			}
-			SyntaxTextInner::Syntect { text, lines } => {
-				let mut result_lines: Vec<Line> =
-					Vec::with_capacity(lines.len());
-
-				for (syntax_line, line_content) in
-					lines.iter().zip(text.lines())
-				{
-					let mut line_span: Line =
-						Vec::with_capacity(syntax_line.items.len())
-							.into();
-
-					for (style, _, range) in &syntax_line.items {
-						let item_content =
-							&line_content[range.clone()];
-						let item_style = syntact_style_to_tui(style);
-
-						line_span.spans.push(Span::styled(
-							item_content,
-							item_style,
-						));
-					}
-
-					result_lines.push(line_span);
-				}
-
-				result_lines.into()
-			}
-		}
-	}
-}
-
-fn syntact_style_to_tui(style: &Style) -> ratatui::style::Style {
+fn syntect_style_to_tui(style: &Style) -> ratatui::style::Style {
 	let mut res = ratatui::style::Style::default().fg(
 		ratatui::style::Color::Rgb(
 			style.foreground.r,
@@ -307,6 +425,184 @@ fn syntact_style_to_tui(style: &Style) -> ratatui::style::Style {
 	}
 
 	res
+}
+
+#[derive(Default)]
+struct DirNode {
+	dirs: BTreeMap<String, Self>,
+	files: Vec<String>,
+	/// Count of immediate or deeper entries omitted once `depth == max_depth`.
+	descendant_count: usize,
+}
+
+impl DirNode {
+	fn insert_path(&mut self, rel: &str, max_depth: u8) -> bool {
+		let mut parts =
+			rel.split('/').filter(|p| !p.is_empty()).peekable();
+		if parts.peek().is_none() {
+			return false;
+		}
+		let mut node = self;
+		let mut depth = 0_u8;
+		while let Some(part) = parts.next() {
+			if parts.peek().is_none() {
+				node.files.push(part.to_owned());
+				return true;
+			}
+			let child = node.dirs.entry(part.to_owned()).or_default();
+			depth += 1;
+			if depth >= max_depth {
+				child.descendant_count += 1;
+				return true;
+			}
+			node = child;
+		}
+		false
+	}
+
+	fn render(
+		&mut self,
+		prefix: &str,
+		depth: u8,
+		max_depth: u8,
+		theme: &crate::ui::style::Theme,
+		out: &mut Vec<Line<'static>>,
+		truncated: &mut usize,
+	) {
+		if depth >= max_depth {
+			return;
+		}
+		let total = self.dirs.len() + self.files.len();
+		let mut idx = 0_usize;
+
+		for (name, child) in &mut self.dirs {
+			idx += 1;
+			if out.len() >= MAX_DIR_LISTING_LINES {
+				*truncated += 1;
+				continue;
+			}
+			let is_last = idx == total;
+			let connector = if is_last { "└── " } else { "├── " };
+			let child_count = child.dirs.len()
+				+ child.files.len()
+				+ child.descendant_count;
+			let suffix = if depth + 1 >= max_depth && child_count > 0 {
+				format!("/ ({child_count})")
+			} else {
+				"/".to_owned()
+			};
+			out.push(Line::from(vec![
+				Span::styled(
+					format!("{prefix}{connector}"),
+					theme.text(false, false),
+				),
+				Span::styled(
+					format!("{name}{suffix}"),
+					theme.branch(false, true),
+				),
+			]));
+			if depth + 1 < max_depth {
+				let next_prefix = if is_last {
+					format!("{prefix}    ")
+				} else {
+					format!("{prefix}│   ")
+				};
+				child.render(
+					&next_prefix,
+					depth + 1,
+					max_depth,
+					theme,
+					out,
+					truncated,
+				);
+			}
+		}
+
+		self.files.sort_unstable();
+		for name in self.files.drain(..) {
+			idx += 1;
+			if out.len() >= MAX_DIR_LISTING_LINES {
+				*truncated += 1;
+				continue;
+			}
+			let is_last = idx == total;
+			let connector = if is_last { "└── " } else { "├── " };
+			out.push(Line::from(vec![
+				Span::styled(
+					format!("{prefix}{connector}"),
+					theme.text(false, false),
+				),
+				Span::styled(name, theme.text(true, false)),
+			]));
+		}
+	}
+}
+
+/// Build an in-memory directory tree listing directly from a revision's
+/// `TreeFile` paths (zero external `eza`/`ls` subprocesses, works even for
+/// historical commits whose folders no longer exist in the working tree).
+pub fn format_dir_listing(
+	all_paths: &[&Path],
+	dir: &str,
+	max_depth: u8,
+	theme: &crate::ui::style::Theme,
+) -> Vec<Line<'static>> {
+	let norm_dir = dir
+		.trim_start_matches("./")
+		.trim_matches('/');
+	let effective_depth = max_depth.max(1);
+	let mut root = DirNode::default();
+	let mut file_count = 0_usize;
+
+	for &path in all_paths {
+		let s = path.to_string_lossy();
+		let clean = s.trim_start_matches("./").trim_matches('/');
+		let rel = if norm_dir.is_empty() || norm_dir == "." {
+			Some(clean)
+		} else {
+			clean
+				.strip_prefix(norm_dir)
+				.and_then(|rest| rest.strip_prefix('/'))
+		};
+		if let Some(rel) = rel {
+			if root.insert_path(rel, effective_depth) {
+				file_count += 1;
+			}
+		}
+	}
+
+	let header = if norm_dir.is_empty() || norm_dir == "." {
+		format!(". ({file_count})")
+	} else {
+		format!("{norm_dir}/ ({file_count})")
+	};
+	let mut lines = vec![Line::from(Span::styled(
+		header,
+		theme.title(true),
+	))];
+	if file_count == 0 {
+		lines.push(Line::from(Span::styled(
+			crate::i18n::tr("(empty directory)", "（空目录）"),
+			theme.text(false, false),
+		)));
+	} else {
+		let mut truncated = 0_usize;
+		root.render(
+			"",
+			0,
+			effective_depth,
+			theme,
+			&mut lines,
+			&mut truncated,
+		);
+		if truncated > 0 {
+			lines.push(Line::from(Span::styled(
+				format!("… ({truncated} more entries omitted)"),
+				theme.text(false, false),
+			)));
+		}
+	}
+	lines
 }
 
 enum JobState {
@@ -338,8 +634,7 @@ impl AsyncSyntaxJob {
 		}
 	}
 
-	/// Enable line numbers in the `bat` output. Only affects the
-	/// `bat` path; the `syntect` fallback ignores this.
+	/// Enable a right-aligned line-number gutter in rendered output.
 	pub const fn with_line_numbers(mut self, enable: bool) -> Self {
 		self.line_numbers = enable;
 		self
@@ -382,28 +677,23 @@ impl AsyncJob for AsyncSyntaxJob {
 
 		let next_state = state.map(|state| match state {
 			JobState::Request((content, path)) => {
-				let content = Arc::new(content);
-				let syntax = try_bat(
-					Arc::clone(&content),
-					&path,
+				let fallback_lines: Vec<Line<'static>> = content
+					.lines()
+					.map(|l| Line::from(l.to_owned()))
+					.collect();
+				let syntax = SyntaxText::new(
+					content,
+					Path::new(&path),
+					&params,
+					&self.syntax,
 					self.line_numbers,
 				)
-				.unwrap_or_else(|| {
-					let content = Arc::try_unwrap(content)
-						.unwrap_or_else(|shared| (*shared).clone());
-					SyntaxText::new(
-						content,
-						Path::new(&path),
-						&params,
-						&self.syntax,
+				.unwrap_or_else(|e| {
+					log::error!("syntect highlight failed: {e}");
+					SyntaxText::from_lines(
+						fallback_lines,
+						PathBuf::from(&path),
 					)
-					.unwrap_or_else(|e| {
-						log::error!("syntect highlight failed: {e}");
-						SyntaxText::from_ansi(
-							Vec::new(),
-							PathBuf::from(&path),
-						)
-					})
 				});
 				JobState::Response(syntax)
 			}
@@ -420,319 +710,53 @@ impl AsyncJob for AsyncSyntaxJob {
 	}
 }
 
-static BAT_PATH: Lazy<Option<PathBuf>> =
-	Lazy::new(|| find_in_path(&["bat", "batcat"]));
-static EZA_PATH: Lazy<Option<PathBuf>> =
-	Lazy::new(|| find_in_path(&["eza", "exa"]));
-static LS_PATH: Lazy<Option<PathBuf>> =
-	Lazy::new(|| find_in_path(&["ls"]));
-
-/// Try to highlight `content` via `bat` (looks for `bat` then `batcat` on
-/// PATH). Returns `None` on any failure so the caller falls back to the
-/// built-in `syntect` highlighter. When `line_numbers` is true, bat emits
-/// a right-aligned line-number gutter (e.g. `···1`) using
-/// `--style=plain,numbers` instead of `--plain`.
-///
-/// The detected scheme is passed as bat's special `light`/`dark` theme
-/// value. This reproduces `--theme=auto` even though bat's stdout is a pipe
-/// and it cannot query the terminal itself.
-fn try_bat(
-	content: Arc<String>,
-	path: &str,
-	line_numbers: bool,
-) -> Option<SyntaxText> {
-	let Some(bat) = BAT_PATH.as_ref() else {
-		log::debug!(
-			"bat preview unavailable: bat/batcat not found on PATH"
-		);
-		return None;
-	};
-
-	let style_arg = if line_numbers {
-		"--style=plain,numbers"
-	} else {
-		"--plain"
-	};
-
-	let mut args: Vec<String> = vec![
-		"--color=always".to_string(),
-		style_arg.to_string(),
-		"--paging=never".to_string(),
-		"--file-name".to_string(),
-		path.to_string(),
-	];
-	if let Some(theme) = crate::os_theme::get().bat_theme() {
-		args.push(format!("--theme={theme}"));
-	}
-
-	let mut child = Command::new(bat)
-		.args(&args)
-		.stdin(Stdio::piped())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped())
-		.spawn()
-		.map_err(|e| {
-			log::debug!("bat preview failed to start: {e}");
-		})
-		.ok()?;
-
-	let stdin_handle = child.stdin.take();
-	let stdin_thread = thread::spawn(move || {
-		if let Some(mut stdin) = stdin_handle {
-			let _ = stdin.write_all(content.as_bytes());
-		}
-	});
-
-	let output = child
-		.wait_with_output()
-		.map_err(|e| {
-			log::debug!("bat preview failed while waiting: {e}");
-		})
-		.ok();
-	let _ = stdin_thread.join();
-
-	let output = output?;
-	if !output.status.success() || output.stdout.is_empty() {
-		log::debug!(
-			"bat preview failed: status={}, stderr={}",
-			output.status,
-			String::from_utf8_lossy(&output.stderr).trim()
-		);
-		return None;
-	}
-
-	let text = String::from_utf8_lossy(&output.stdout);
-	let (mut lines, _) = crate::ansi::ansi_to_lines(&text);
-	crate::ansi::expand_indexed_colors(&mut lines);
-	if lines.is_empty() {
-		return None;
-	}
-
-	Some(SyntaxText::from_ansi(lines, PathBuf::from(path)))
-}
-
-/// Produce a colored directory listing for the preview pane. Prefers
-/// `eza`/`exa`, which can render a recursive tree (names + branches only,
-/// via `--tree --level=N`); falls back to a flat `ls -l` listing when
-/// neither is installed (plain `ls` has no tree mode). Color is forced
-/// even though stdout is piped: `eza --color=always`, GNU `ls
-/// --color=always`, BSD `ls -G` with `CLICOLOR_FORCE=1` (macOS). Each
-/// candidate is tried in turn so the right one is used regardless of which
-/// `ls` flavor is installed. Returns `None` on total failure so the caller
-/// can show a message.
-///
-/// `depth` caps the tree recursion (1 = the folder's immediate children
-/// only). It is ignored by the flat `ls` fallback.
-pub fn try_dir_listing(
-	work_dir: &Path,
-	dir: &str,
-	depth: u8,
-) -> Option<SyntaxText> {
-	// The repo root arrives as `""` (the `./` prefix is stripped off `.`).
-	// `eza`/`ls` reject an empty path arg, so normalize to `.`.
-	let dir = if dir.is_empty() { "." } else { dir };
-
-	if let Some(eza) = EZA_PATH.as_ref() {
-		let level = format!("--level={depth}");
-		if let Some(out) = run_lister(
-			eza,
-			&["--tree", "--color=always", level.as_str(), dir],
-			work_dir,
-			None,
-			dir,
-		) {
-			return Some(out);
-		}
-	}
-
-	if let Some(ls) = LS_PATH.as_ref() {
-		// GNU ls
-		if let Some(out) = run_lister(
-			ls,
-			&["-l", "--color=always", dir],
-			work_dir,
-			None,
-			dir,
-		) {
-			return Some(out);
-		}
-		// BSD ls (macOS): -G enables color, CLICOLOR_FORCE forces it
-		// when stdout is not a tty.
-		if let Some(out) = run_lister(
-			ls,
-			&["-l", "-G", dir],
-			work_dir,
-			Some(("CLICOLOR_FORCE", "1")),
-			dir,
-		) {
-			return Some(out);
-		}
-	}
-
-	None
-}
-
-/// Spawn `bin` with `args` in `work_dir`, optionally setting one env var,
-/// capture stdout, and parse it into a `SyntaxText` via `ansi_to_lines`.
-/// `dir` is used as the identity of the resulting `SyntaxText`. Returns
-/// `None` if the process fails or produces no output.
-fn run_lister(
-	bin: &Path,
-	args: &[&str],
-	work_dir: &Path,
-	env: Option<(&str, &str)>,
-	dir: &str,
-) -> Option<SyntaxText> {
-	let mut cmd = Command::new(bin);
-	cmd.args(args)
-		.current_dir(work_dir)
-		.stdout(Stdio::piped())
-		.stderr(Stdio::null());
-
-	if let Some((key, val)) = env {
-		cmd.env(key, val);
-	}
-
-	let output = cmd.output().ok()?;
-
-	if !output.status.success() || output.stdout.is_empty() {
-		return None;
-	}
-
-	let text = String::from_utf8_lossy(&output.stdout);
-	let (mut lines, _) = crate::ansi::ansi_to_lines(&text);
-	crate::ansi::expand_indexed_colors(&mut lines);
-	if lines.is_empty() {
-		return None;
-	}
-
-	Some(SyntaxText::from_ansi(lines, PathBuf::from(dir)))
-}
-
-/// Whether `bat` (or `batcat`) is on `PATH`. Used to decide whether the
-/// preview can defer to a highlighted `bat` result; when true, the plain
-/// placeholder is suppressed to avoid a plain→highlighted flash.
-pub fn bat_available() -> bool {
-	BAT_PATH.is_some()
-}
-
-/// Return the first matching binary found on `PATH`, or `None`. On Windows,
-/// honor `PATHEXT`; joining a PATH directory with bare `"bat"` does not find
-/// Scoop's `bat.exe`, even though `Command::new("bat")` would.
-fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-	let path_var = std::env::var_os("PATH")?;
-	find_in_dirs(names, std::env::split_paths(&path_var))
-}
-
-fn find_in_dirs(
-	names: &[&str],
-	dirs: impl IntoIterator<Item = PathBuf>,
-) -> Option<PathBuf> {
-	let extensions = executable_extensions();
-	for dir in dirs {
-		for name in names {
-			for executable_name in executable_names(name, &extensions)
-			{
-				let candidate = dir.join(executable_name);
-				if candidate.is_file() {
-					return Some(candidate);
-				}
-			}
-		}
-	}
-	None
-}
-
-fn executable_names(
-	name: &str,
-	extensions: &[OsString],
-) -> Vec<OsString> {
-	let mut names = vec![OsString::from(name)];
-	if Path::new(name).extension().is_none() {
-		for extension in extensions {
-			let mut executable = OsString::from(name);
-			executable.push(extension);
-			names.push(executable);
-		}
-	}
-	names
-}
-
-fn executable_extensions() -> Vec<OsString> {
-	#[cfg(windows)]
-	{
-		let value = std::env::var("PATHEXT")
-			.unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-		value
-			.split(';')
-			.filter(|extension| !extension.is_empty())
-			.map(OsString::from)
-			.collect()
-	}
-
-	#[cfg(not(windows))]
-	{
-		Vec::new()
-	}
-}
-
 #[cfg(test)]
 mod tests {
-	use super::{
-		bat_available, find_in_dirs, try_bat, SyntaxTextInner,
-	};
-	use std::{fs::File, iter};
-	use tempfile::TempDir;
+	use super::*;
 
 	#[test]
-	fn find_in_dirs_finds_exact_filename() {
-		let dir = TempDir::new().unwrap();
-		let executable = dir.path().join("preview-tool");
-		File::create(&executable).unwrap();
+	fn format_dir_listing_builds_in_memory_tree_respecting_depth() {
+		let theme = crate::ui::style::Theme::default();
+		let paths = [
+			Path::new("./src/main.rs"),
+			Path::new("./src/ui/mod.rs"),
+			Path::new("./src/ui/style.rs"),
+			Path::new("./Cargo.toml"),
+		];
+		let lines = format_dir_listing(&paths, "src", 2, &theme);
+		let rendered: Vec<String> =
+			lines.iter().map(ToString::to_string).collect();
+		assert!(rendered[0].starts_with("src/ (3)"));
+		assert!(rendered.iter().any(|l| l.contains("ui/")));
+		assert!(rendered.iter().any(|l| l.contains("mod.rs")));
+		assert!(rendered.iter().any(|l| l.contains("main.rs")));
 
-		assert_eq!(
-			find_in_dirs(
-				&["preview-tool"],
-				iter::once(dir.path().to_path_buf())
-			),
-			Some(executable)
-		);
-	}
-
-	#[cfg(windows)]
-	#[test]
-	fn find_in_dirs_honors_windows_pathext() {
-		let dir = TempDir::new().unwrap();
-		let executable = dir.path().join("bat.exe");
-		File::create(&executable).unwrap();
-
-		let found = find_in_dirs(
-			&["bat"],
-			iter::once(dir.path().to_path_buf()),
-		);
-		let found = found.unwrap();
-		assert_eq!(found.parent(), executable.parent());
-		assert!(found
-			.file_name()
-			.unwrap()
-			.to_string_lossy()
-			.eq_ignore_ascii_case("bat.exe"));
+		let shallow = format_dir_listing(&paths, "src", 1, &theme);
+		let shallow_str: String = shallow
+			.iter()
+			.map(ToString::to_string)
+			.collect::<Vec<_>>()
+			.join("\n");
+		assert!(shallow_str.contains("ui/ (2)"));
+		assert!(!shallow_str.contains("mod.rs"));
 	}
 
 	#[test]
-	fn try_bat_returns_ansi_when_bat_is_installed() {
-		if !bat_available() {
-			return;
-		}
+	fn highlight_lines_sync_handles_rust_and_svg_as_xml() {
+		let rs = highlight_lines_sync(
+			Path::new("demo.rs"),
+			&["fn main() { let x = 42; }"],
+			DEFAULT_SYNTAX_THEME,
+		);
+		assert_eq!(rs.len(), 1);
+		assert!(!rs[0].is_empty());
 
-		let result = try_bat(
-			std::sync::Arc::new(
-				"[package]\nname = \"preview-test\"\n".to_string(),
-			),
-			"Cargo.toml",
-			false,
-		)
-		.expect("installed bat should render piped content");
-		assert!(matches!(result.inner, SyntaxTextInner::Ansi(_)));
+		let svg = highlight_lines_sync(
+			Path::new("icon.svg"),
+			&["<svg width=\"10\"></svg>"],
+			DEFAULT_SYNTAX_THEME,
+		);
+		assert_eq!(svg.len(), 1);
+		assert!(!svg[0].is_empty());
 	}
 }

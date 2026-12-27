@@ -3,7 +3,7 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
 	layout::{Position, Rect},
 	text::{Line, Span},
-	widgets::{Block, BorderType, Borders, Clear},
+	widgets::{Block, BorderType, Borders},
 	Frame,
 };
 use std::{
@@ -138,7 +138,7 @@ impl Toast {
 		let full = format!("{prefix}{}", entry.text);
 		let max_inner_width =
 			usize::from(area.width.saturating_sub(6)).max(4);
-		let display = truncate_toast(&full, max_inner_width);
+		let display = ui::truncate_display(&full, max_inner_width);
 		let box_width = u16::try_from(display.width() + 4)
 			.unwrap_or(area.width)
 			.min(area.width.saturating_sub(2));
@@ -154,13 +154,7 @@ impl Toast {
 		let rect = Rect::new(x, y, box_width, box_height);
 		self.last_rect.set(Some(rect));
 
-		let clear_area = Rect::new(
-			rect.x.saturating_sub(1),
-			rect.y.saturating_sub(1),
-			rect.width.saturating_add(2).min(area.right().saturating_sub(rect.x.saturating_sub(1))),
-			rect.height.saturating_add(2).min(area.bottom().saturating_sub(rect.y.saturating_sub(1))),
-		);
-		f.render_widget(Clear, clear_area);
+		ui::clear_popup_area(f, rect);
 
 		let border_style = match entry.kind {
 			ToastKind::Warning => theme.warning(),
@@ -183,25 +177,6 @@ impl Toast {
 		]);
 		ui::render_block_text(f.buffer_mut(), rect, block, &[line]);
 	}
-}
-
-fn truncate_toast(text: &str, max_width: usize) -> String {
-	if text.width() <= max_width {
-		return text.to_owned();
-	}
-	let budget = max_width.saturating_sub(1);
-	let mut out = String::new();
-	let mut used = 0;
-	for ch in text.chars() {
-		let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-		if used + w > budget {
-			break;
-		}
-		out.push(ch);
-		used += w;
-	}
-	out.push('…');
-	out
 }
 
 #[cfg(test)]

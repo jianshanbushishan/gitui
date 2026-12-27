@@ -1,12 +1,12 @@
 use crate::components::{
-	visibility_blocking, CommandBlocking, CommandInfo, Component,
-	DrawableComponent, EventState, InputType, TextInputComponent,
+	visibility_blocking, CommandBlocking, CommandInfo, CommandText,
+	Component, DrawableComponent, EventState, InputType,
+	TextInputComponent,
 };
 use crate::{
 	app::Environment,
-	keys::{key_match, SharedKeyConfig},
-	popups::PaletteAction,
-	queue::{InternalEvent, Queue},
+	i18n::{current_language, tr, UiLanguage},
+	keys::{key_match, key_match_punctuation, SharedKeyConfig},
 	strings, ui,
 };
 use anyhow::Result;
@@ -25,24 +25,24 @@ use ratatui::{
 use std::{borrow::Cow, cell::Cell};
 use ui::style::SharedTheme;
 
-/// Fixed semantic display order for command groups in Help so they don't
-/// appear in arbitrary hash order.
+/// Fixed semantic display order for command groups in Help (EN & ZH).
 fn group_rank(group: &str) -> (u8, &str) {
 	let rank = match group {
-		"-- General --" => 0,
-		"-- Changes --" => 1,
-		"-- Diff --" => 2,
-		"-- Commit Popup --" => 3,
-		"-- Log --" => 4,
-		"-- Branches --" => 5,
-		"-- Stashing --" => 6,
-		"-- Stashes --" => 7,
+		"-- General --" | "-- 通用 --" => 0,
+		"-- Changes --" | "-- 变更 --" => 1,
+		"-- Diff --" | "-- 差异 --" => 2,
+		"-- Commit Popup --" | "-- 提交弹窗 --" => 3,
+		"-- Log --" | "-- 提交历史 --" => 4,
+		"-- Branches --" | "-- 分支 --" => 5,
+		"-- Stashing --" | "-- 新建储藏 --" => 6,
+		"-- Stashes --" | "-- 储藏列表 --" => 7,
 		_ => 8,
 	};
 	(rank, group)
 }
 
-///
+/// Pure searchable keyboard-shortcut reference overlay.
+/// To execute actions directly by name, use the Command Palette (`Ctrl+P`).
 pub struct HelpPopup {
 	cmds: Vec<CommandInfo>,
 	visible: bool,
@@ -52,7 +52,6 @@ pub struct HelpPopup {
 	viewport_height: Cell<usize>,
 	last_area: Cell<Rect>,
 	matcher: SkimMatcherV2,
-	queue: Queue,
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 }
@@ -114,7 +113,7 @@ impl DrawableComponent for HelpPopup {
 					));
 				f.render_widget(
 					Paragraph::new(Span::styled(
-						"Filter: ",
+						tr("Filter: ", "过滤："),
 						self.theme.title(true),
 					)),
 					filter_chunks[0],
@@ -138,7 +137,10 @@ impl DrawableComponent for HelpPopup {
 				);
 			} else {
 				let filter_line = Line::from(Span::styled(
-					"Press [/] to fuzzy-filter · [↑↓] scroll · [Enter] run command",
+					tr(
+						"Press [/] to filter · [↑↓] scroll · [^p] run commands",
+						"按 [/] 模糊过滤 · [↑↓] 滚动 · [^p] 打开命令面板执行",
+					),
 					self.theme.text(false, false),
 				));
 				f.render_widget(
@@ -188,12 +190,20 @@ impl DrawableComponent for HelpPopup {
 			}
 
 			let footer_left = if self.filter_input.get_text().is_empty() {
-				format!("{filtered_count} commands")
+				match current_language() {
+					UiLanguage::En => format!("{filtered_count} commands"),
+					UiLanguage::Zh => format!("共 {filtered_count} 项快捷键"),
+				}
 			} else {
-				format!(
-					"{filtered_count}/{} matches",
-					self.cmds.len()
-				)
+				match current_language() {
+					UiLanguage::En => {
+						format!("{filtered_count}/{} matches", self.cmds.len())
+					}
+					UiLanguage::Zh => format!(
+						"匹配 {filtered_count}/{} 项",
+						self.cmds.len()
+					),
+				}
 			};
 			let version =
 				format!("gitui {}", env!("GITUI_BUILD_NAME"));
@@ -233,7 +243,6 @@ impl Component for HelpPopup {
 		out: &mut Vec<CommandInfo>,
 		force_all: bool,
 	) -> CommandBlocking {
-		// only if help is open we have no other commands available
 		if self.visible && !force_all {
 			out.clear();
 		}
@@ -246,10 +255,13 @@ impl Component for HelpPopup {
 			));
 
 			out.push(CommandInfo::new(
-				crate::components::CommandText::new(
-					"Filter [/]".to_owned(),
-					"filter help commands",
-					"-- General --",
+				CommandText::with_key(
+					tr("Filter", "过滤"),
+					&self
+						.key_config
+						.get_hint(self.key_config.keys.inline_filter),
+					tr("filter help commands", "过滤快捷键列表"),
+					tr("-- General --", "-- 通用 --"),
 				),
 				true,
 				true,
@@ -310,31 +322,35 @@ impl Component for HelpPopup {
 						self.filter_input.hide();
 						return Ok(EventState::Consumed);
 					} else if key_match(e, self.key_config.keys.enter) {
-						if !self.run_selected_command() {
-							self.filtering = false;
-							self.filter_input.hide();
-						}
+						self.filtering = false;
+						self.filter_input.hide();
 						return Ok(EventState::Consumed);
-					} else if key_match(e, self.key_config.keys.popup_down)
-						|| (e.code == KeyCode::Down
-							&& e.modifiers.is_empty())
+					} else if key_match(
+						e,
+						self.key_config.keys.popup_down,
+					) || (e.code == KeyCode::Down
+						&& e.modifiers.is_empty())
 					{
 						self.move_selection(1);
 						return Ok(EventState::Consumed);
 					} else if key_match(e, self.key_config.keys.popup_up)
-						|| (e.code == KeyCode::Up && e.modifiers.is_empty())
+						|| (e.code == KeyCode::Up
+							&& e.modifiers.is_empty())
 					{
 						self.move_selection(-1);
 						return Ok(EventState::Consumed);
-					} else if key_match(e, self.key_config.keys.page_down)
-					{
+					} else if key_match(
+						e,
+						self.key_config.keys.page_down,
+					) {
 						let step = isize::try_from(
 							self.viewport_height.get().max(1),
 						)
 						.unwrap_or(10);
 						self.move_selection(step);
 						return Ok(EventState::Consumed);
-					} else if key_match(e, self.key_config.keys.page_up) {
+					} else if key_match(e, self.key_config.keys.page_up)
+					{
 						let step = isize::try_from(
 							self.viewport_height.get().max(1),
 						)
@@ -355,11 +371,10 @@ impl Component for HelpPopup {
 						self.filter_input.clear();
 						self.selection = 0;
 					}
-				} else if key_match(e, self.key_config.keys.enter) {
-					self.run_selected_command();
-				} else if e.code == KeyCode::Char('/')
-					&& e.modifiers.is_empty()
-				{
+				} else if key_match_punctuation(
+					e,
+					self.key_config.keys.inline_filter,
+				) {
 					self.filtering = true;
 					self.filter_input.show()?;
 				} else if key_match(e, self.key_config.keys.move_down)
@@ -392,13 +407,6 @@ impl Component for HelpPopup {
 			}
 
 			Ok(EventState::Consumed)
-		} else if let Event::Key(k) = ev {
-			if key_match(k, self.key_config.keys.open_help) {
-				self.show()?;
-				Ok(EventState::Consumed)
-			} else {
-				Ok(EventState::NotConsumed)
-			}
 		} else {
 			Ok(EventState::NotConsumed)
 		}
@@ -434,7 +442,7 @@ impl HelpPopup {
 		let mut filter_input = TextInputComponent::new(
 			env,
 			"",
-			"type to filter..",
+			tr("type to filter…", "输入关键词过滤…"),
 			false,
 		)
 		.with_input_type(InputType::Singleline);
@@ -448,81 +456,15 @@ impl HelpPopup {
 			viewport_height: Cell::new(16),
 			last_area: Cell::new(Rect::default()),
 			matcher: SkimMatcherV2::default(),
-			queue: env.queue.clone(),
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 		}
 	}
 
-	/// Map well-known help commands to directly executable palette actions.
-	fn action_for_cmd(cmd: &CommandInfo) -> Option<PaletteAction> {
-		let name = cmd.text.name.to_lowercase();
-		let desc = cmd.text.desc.to_lowercase();
-		if name.starts_with("commit ") && desc.contains("commit") {
-			Some(PaletteAction::Commit)
-		} else if name.starts_with("branches ")
-			|| desc.contains("select branch")
-		{
-			Some(PaletteAction::Branches)
-		} else if name.starts_with("tags ")
-			|| desc.contains("open tags")
-		{
-			Some(PaletteAction::Tags)
-		} else if name.starts_with("remotes ")
-			|| desc.contains("remotes")
-		{
-			Some(PaletteAction::Remotes)
-		} else if name.starts_with("submodules ") {
-			Some(PaletteAction::Submodules)
-		} else if name.starts_with("lfs ")
-			|| name.starts_with("git lfs ")
-		{
-			Some(PaletteAction::Lfs)
-		} else if name.starts_with("fetch ") {
-			Some(PaletteAction::Fetch)
-		} else if name.starts_with("pull ") {
-			Some(PaletteAction::Pull)
-		} else if name.starts_with("push ") && !name.contains("force") {
-			Some(PaletteAction::Push)
-		} else if name.starts_with("options ") {
-			Some(PaletteAction::Options)
-		} else if desc.contains("toggle diff mode")
-			|| name.contains("diff mode")
-		{
-			Some(PaletteAction::ToggleDiffMode)
-		} else if desc.contains("fullscreen diff zoom") {
-			Some(PaletteAction::ToggleDiffZoom)
-		} else if name.starts_with("external diff")
-			|| desc.contains("external diff")
-		{
-			Some(PaletteAction::ExternalDiff)
-		} else if name.starts_with("stage all") {
-			Some(PaletteAction::StageAll)
-		} else if name.starts_with("unstage all") {
-			Some(PaletteAction::UnstageAll)
-		} else if name.starts_with("find [")
-			&& cmd.text.group == "-- Log --"
-		{
-			Some(PaletteAction::SearchLog)
-		} else if desc.contains("find file") {
-			Some(PaletteAction::FindFile)
-		} else {
-			None
-		}
-	}
-
-	fn run_selected_command(&mut self) -> bool {
-		let action = self
-			.filtered_cmds()
-			.get(self.selection)
-			.and_then(|cmd| Self::action_for_cmd(cmd));
-		if let Some(action) = action {
-			self.hide();
-			self.queue.push(InternalEvent::PaletteAction(action));
-			true
-		} else {
-			false
-		}
+	pub fn refresh_locale(&mut self) {
+		self.filter_input.set_default_msg(
+			tr("type to filter…", "输入关键词过滤…").to_owned(),
+		);
 	}
 
 	///
@@ -571,9 +513,6 @@ impl HelpPopup {
 				)
 			})
 			.collect();
-		// Keep items grouped so headers never repeat, ordering groups by
-		// best match score (descending) then standard group rank, and
-		// items within each group by score (descending).
 		scored.sort_unstable_by(|a, b| {
 			let ga = best_group_score
 				.get(a.2.text.group)
@@ -613,7 +552,7 @@ impl HelpPopup {
 		if cmds.is_empty() {
 			return (
 				vec![Line::from(Span::styled(
-					"No matching commands.",
+					tr("No matching commands.", "没有匹配的快捷键。"),
 					self.theme.text(false, false),
 				))],
 				0,
@@ -639,23 +578,11 @@ impl HelpPopup {
 				}
 				processed += 1;
 
-				let runnable =
-					if Self::action_for_cmd(command_info).is_some() {
-						" [⏎]"
-					} else {
-						""
-					};
 				txt.push(Line::from(Span::styled(
 					Cow::from(if is_selected {
-						format!(
-							"> {}{runnable}",
-							command_info.text.name
-						)
+						format!("> {}", command_info.text.name)
 					} else {
-						format!(
-							"  {}{runnable}",
-							command_info.text.name
-						)
+						format!("  {}", command_info.text.name)
 					}),
 					self.theme.text(true, is_selected),
 				)));

@@ -7,10 +7,11 @@ use crate::{
 		FileTreeItemKind, InputType, SyntaxTextComponent,
 		TextInputComponent,
 	},
-	keys::{key_match, SharedKeyConfig},
+	keys::{key_match, key_match_punctuation, SharedKeyConfig},
 	options::SharedOptions,
 	queue::{Action, InternalEvent, NeedsUpdate, Queue},
 	strings, try_or_popup,
+	ui::{SplitPane, SplitSlot},
 	AsyncAppNotification, AsyncNotification,
 };
 use anyhow::Result;
@@ -125,6 +126,7 @@ pub struct Status {
 	git_diff: AsyncDiff,
 	git_state: RepoState,
 	repo_state_text: String,
+	first_conflicted_path: Option<String>,
 	changes_fetcher: AsyncStatusPair,
 	/// background `(+.. -..)` line-count computation; never blocks
 	/// the UI thread. See [`AsyncLineStats`].
@@ -153,13 +155,9 @@ pub struct Status {
 	wd_area: Cell<Rect>,
 	stage_area: Cell<Rect>,
 	filter_area: Cell<Rect>,
-	right_area: Cell<Rect>,
-	total_area: Cell<Rect>,
+	split: SplitPane,
 	filtering: bool,
 	filter_input: TextInputComponent,
-	diff_zoomed: bool,
-	dragging_split: bool,
-	hover_split: bool,
 }
 
 impl DrawableComponent for Status {
@@ -189,44 +187,31 @@ impl DrawableComponent for Status {
 			self.draw_repo_state(f, banner);
 		}
 
-		self.total_area.set(main_rect);
-
-		let left_ratio = self.options.borrow().status_left_ratio();
-		let right_ratio = 100 - left_ratio;
-
-		let chunks = Layout::default()
-			.direction(Direction::Horizontal)
-			.constraints(
-				if self.focus == Focus::Diff && self.diff_zoomed {
-					[
-						Constraint::Percentage(0),
-						Constraint::Percentage(100),
-					]
-				} else {
-					[
-						Constraint::Percentage(left_ratio),
-						Constraint::Percentage(right_ratio),
-					]
-				},
-			)
-			.split(main_rect);
+		let diff_zoomed =
+			self.focus == Focus::Diff && self.split.is_zoomed();
+		let (left_rect, right_rect) = self.split.split(
+			main_rect,
+			&self.options,
+			true,
+			diff_zoomed,
+		);
 
 		let show_filter =
 			self.filtering || !self.filter_input.get_text().is_empty();
-		let left_body = if show_filter && chunks[0].height >= 7 {
+		let left_body = if show_filter && left_rect.height >= 7 {
 			let split = Layout::default()
 				.direction(Direction::Vertical)
 				.constraints([
 					Constraint::Length(3),
 					Constraint::Min(4),
 				])
-				.split(chunks[0]);
+				.split(left_rect);
 			self.filter_area.set(split[0]);
 			self.draw_filter_bar(f, split[0])?;
 			split[1]
 		} else {
 			self.filter_area.set(Rect::default());
-			chunks[0]
+			left_rect
 		};
 
 		let left_chunks = Layout::default()
@@ -248,15 +233,14 @@ impl DrawableComponent for Status {
 
 		self.wd_area.set(left_chunks[0]);
 		self.stage_area.set(left_chunks[1]);
-		self.right_area.set(chunks[1]);
 
 		self.index_wd.draw(f, left_chunks[0])?;
 		self.index.draw(f, left_chunks[1])?;
 		match self.right_pane {
 			RightPane::File => {
-				self.file_preview.draw(f, chunks[1])?;
+				self.file_preview.draw(f, right_rect)?;
 			}
-			RightPane::Diff => self.diff.draw(f, chunks[1])?,
+			RightPane::Diff => self.diff.draw(f, right_rect)?,
 			RightPane::Lfs => {
 				let lines = if self.lfs.lines.is_empty() {
 					"Checking Git LFS…".into()
@@ -281,15 +265,16 @@ impl DrawableComponent for Status {
 								)),
 						)
 						.wrap(ratatui::widgets::Wrap { trim: false }),
-					chunks[1],
+					right_rect,
 				);
 			}
 		}
 		self.draw_branch_state(f, &left_chunks);
-		self.draw_split_handle_if_needed(
-			f,
-			main_rect,
-			chunks[1].x,
+		self.split.draw_handle(
+			f.buffer_mut(),
+			&self.options,
+			&self.theme,
+			!diff_zoomed,
 		);
 
 		self.index_wd.draw_popup(f)?;
@@ -299,29 +284,6 @@ impl DrawableComponent for Status {
 }
 
 impl Status {
-	fn draw_split_handle_if_needed(
-		&self,
-		f: &mut ratatui::Frame,
-		area: Rect,
-		split_x: u16,
-	) {
-		let show_handle =
-			!(self.focus == Focus::Diff && self.diff_zoomed)
-				&& (self.options.borrow().mouse_support()
-					|| self.dragging_split
-					|| self.hover_split);
-		if show_handle {
-			crate::ui::draw_split_handle(
-				f.buffer_mut(),
-				split_x,
-				area.y,
-				area.height,
-				self.dragging_split || self.hover_split,
-				&self.theme,
-			);
-		}
-	}
-
 	fn components(&self) -> Vec<&dyn Component> {
 		let mut components: Vec<&dyn Component> =
 			vec![&self.index, &self.index_wd];
@@ -389,6 +351,7 @@ impl Status {
 			},
 			git_state: RepoState::Clean,
 			repo_state_text: String::new(),
+			first_conflicted_path: None,
 			focus: Focus::WorkDir,
 			diff_target: DiffTarget::WorkingDir,
 			index_wd,
@@ -450,13 +413,9 @@ impl Status {
 			wd_area: Cell::new(Rect::default()),
 			stage_area: Cell::new(Rect::default()),
 			filter_area: Cell::new(Rect::default()),
-			right_area: Cell::new(Rect::default()),
-			total_area: Cell::new(Rect::default()),
+			split: SplitPane::new(SplitSlot::Status),
 			filtering: false,
 			filter_input,
-			diff_zoomed: false,
-			dragging_split: false,
-			hover_split: false,
 		}
 	}
 
@@ -663,11 +622,11 @@ impl Status {
 	/// Unstaged/Staged, focuses Diff and zooms it immediately.
 	pub fn toggle_diff_zoom(&mut self) -> Result<bool> {
 		if self.focus == Focus::Diff {
-			self.diff_zoomed = !self.diff_zoomed;
+			self.split.toggle_zoom();
 			return Ok(true);
 		}
 		if self.can_focus_diff() {
-			self.diff_zoomed = true;
+			self.split.set_zoomed(true);
 			self.switch_focus(Focus::Diff)?;
 			return Ok(true);
 		}
@@ -739,6 +698,44 @@ impl Status {
 			),
 			RightPane::Lfs => {}
 		}
+	}
+
+	pub fn goto_line(&mut self, line: usize) {
+		match self.right_pane {
+			RightPane::File => self.file_preview.goto_line(line),
+			RightPane::Diff => self
+				.diff
+				.goto_line(u32::try_from(line).unwrap_or(u32::MAX)),
+			RightPane::Lfs => {}
+		}
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		match self.right_pane {
+			RightPane::File => self.file_preview.start_goto_line(),
+			RightPane::Diff => self.diff.start_goto_line(),
+			RightPane::Lfs => false,
+		}
+	}
+
+	pub fn refresh_theme(&mut self) {
+		self.diff.rebuild_model();
+		self.file_preview.refresh_theme();
+	}
+
+	/// Return the currently selected conflicted file path, or fall back to
+	/// the cached first conflicted file in the working tree (O(1), lock-free).
+	pub fn conflicted_file_for_resolver(&self) -> Option<String> {
+		if let Some((item, _)) = self.selected_status_item() {
+			if item.status == StatusItemType::Conflicted {
+				return Some(item.path);
+			}
+		}
+		self.first_conflicted_path.clone()
+	}
+
+	pub const fn has_conflicted_files(&self) -> bool {
+		self.first_conflicted_path.is_some()
 	}
 
 	fn styled_line_stats(&self, added: usize, deleted: usize) -> Vec<Span<'static>> {
@@ -876,22 +873,30 @@ impl Status {
 	) {
 		if self.git_state != RepoState::Clean {
 			let txt = self.repo_state_text.as_str();
+			let resolve_hint = if self.has_conflicted_files() {
+				format!(
+					"  [R] {}",
+					crate::i18n::tr("Resolve", "解决冲突")
+				)
+			} else {
+				String::new()
+			};
 			let action_hint = match self.git_state {
 				RepoState::Rebase => format!(
-					"  [{}] Continue  [{}] Abort",
+					"{resolve_hint}  [{}] Continue  [{}] Abort",
 					self.key_config
 						.get_hint(self.key_config.keys.rebase_branch),
 					self.key_config
 						.get_hint(self.key_config.keys.abort_merge),
 				),
 				RepoState::Merge | RepoState::Revert => format!(
-					"  [{}] Commit  [{}] Abort",
+					"{resolve_hint}  [{}] Commit  [{}] Abort",
 					self.key_config
 						.get_hint(self.key_config.keys.open_commit),
 					self.key_config
 						.get_hint(self.key_config.keys.abort_merge),
 				),
-				_ => String::new(),
+				_ => resolve_hint,
 			};
 
 			let line = Line::from(vec![
@@ -943,11 +948,11 @@ impl Status {
 
 			match self.focus {
 				Focus::WorkDir => {
-					self.diff_zoomed = false;
+					self.split.set_zoomed(false);
 					self.set_diff_target(DiffTarget::WorkingDir);
 				}
 				Focus::Stage => {
-					self.diff_zoomed = false;
+					self.split.set_zoomed(false);
 					self.set_diff_target(DiffTarget::Stage);
 				}
 				Focus::Diff => {
@@ -1101,7 +1106,7 @@ impl Status {
 
 	fn request_lfs_selection(&self) {
 		if let Some(file) = &self.lfs.selected {
-			self.lfs.selection_job.spawn(SelectionJob {
+			self.lfs.selection_job.spawn_io(SelectionJob {
 				repo: self.repo.borrow().clone(),
 				generation: self.lfs.selection_generation,
 				file: file.clone(),
@@ -1214,7 +1219,6 @@ impl Status {
 			AsyncGitNotification::Diff => {
 				self.update_diff()?;
 			}
-			AsyncGitNotification::Delta => self.diff.apply_delta(),
 			AsyncGitNotification::StatusPairChanged => {
 				self.update_status(true)?;
 			}
@@ -1248,6 +1252,11 @@ impl Status {
 		// the empty default snapshot. Calling set_items also clears the status
 		// trees' own pending flags, so the UI cannot remain stuck on Loading.
 		let status = self.changes_fetcher.last()?;
+		self.first_conflicted_path = status
+			.workdir
+			.iter()
+			.find(|item| item.status == StatusItemType::Conflicted)
+			.map(|item| item.path.clone());
 		self.index.set_items(&status.staged)?;
 		self.index_wd.set_items(&status.workdir)?;
 
@@ -1307,6 +1316,11 @@ impl Status {
 		&mut self,
 		status: &StatusPair,
 	) -> Result<()> {
+		self.first_conflicted_path = status
+			.workdir
+			.iter()
+			.find(|item| item.status == StatusItemType::Conflicted)
+			.map(|item| item.path.clone());
 		self.index.set_items(&status.staged)?;
 		self.index_wd.set_items(&status.workdir)?;
 		self.request_lfs_paths(status);
@@ -1324,7 +1338,7 @@ impl Status {
 		}
 		self.lfs.paths_generation =
 			self.lfs.paths_generation.wrapping_add(1);
-		self.lfs.paths_job.spawn(PathsJob {
+		self.lfs.paths_job.spawn_io(PathsJob {
 			repo: self.repo.borrow().clone(),
 			status: status.clone(),
 			generation: self.lfs.paths_generation,
@@ -1447,7 +1461,9 @@ impl Status {
 			if self.diff.current() == (path.clone(), is_stage) {
 				// we are already showing a diff of the right file
 				// maybe the diff changed (outside file change)
-				if let Some((params, last)) = self.git_diff.last()? {
+				if let Some((params, last)) =
+					self.git_diff.last_arc()?
+				{
 					if params == diff_params {
 						// all params match, so we might need to update
 						self.diff
@@ -1487,7 +1503,7 @@ impl Status {
 		is_stage: bool,
 	) -> Result<(), anyhow::Error> {
 		let diff_type = diff_params.diff_type.clone();
-		if let Some(diff) = self.git_diff.request(diff_params)? {
+		if let Some(diff) = self.git_diff.request_arc(diff_params)? {
 			self.diff.update(path, is_stage, diff, diff_type);
 		} else {
 			self.diff.clear(true);
@@ -2467,13 +2483,22 @@ impl Component for Status {
 				out.push(
 					CommandInfo::new(
 						crate::components::CommandText::new(
-							if self.diff_zoomed {
-								"Split [z]".to_owned()
-							} else {
-								"Zoom [z]".to_owned()
-							},
-							"toggle fullscreen diff zoom",
-							"-- Diff --",
+							format!(
+								"{} [{}]",
+								if self.split.is_zoomed() {
+									crate::i18n::tr("Split", "分栏")
+								} else {
+									crate::i18n::tr("Zoom", "全屏")
+								},
+								self.key_config.get_hint(
+									self.key_config.keys.pane_zoom
+								),
+							),
+							crate::i18n::tr(
+								"toggle fullscreen diff zoom",
+								"切换全屏差异预览",
+							),
+							crate::i18n::tr("-- Diff --", "-- 差异 --"),
 						),
 						true,
 						true,
@@ -2542,6 +2567,20 @@ impl Component for Status {
 					|| force_all,
 			));
 
+			out.push(
+				CommandInfo::new(
+					crate::components::CommandText::with_key(
+						crate::i18n::tr("Resolve conflicts", "解决冲突"),
+						"R",
+						"open interactive merge/rebase conflict resolver",
+						"-- Changes --",
+					),
+					self.has_conflicted_files(),
+					self.has_conflicted_files() || force_all,
+				)
+				.order(strings::order::PRIORITY),
+			);
+
 			out.push(CommandInfo::new(
 				strings::commands::abort_merge(&self.key_config),
 				true,
@@ -2609,20 +2648,18 @@ impl Component for Status {
 			if let Event::Mouse(mouse) = ev {
 				let pos =
 					ratatui::layout::Position::new(mouse.column, mouse.row);
-				let total = self.total_area.get();
-				let right_area = self.right_area.get();
-				let split_visible =
-					!(self.focus == Focus::Diff && self.diff_zoomed);
+				let right_area = self.split.right_area();
+				let split_visible = !(self.focus == Focus::Diff
+					&& self.split.is_zoomed());
+				if self
+					.split
+					.handle_mouse(*mouse, &self.options, split_visible)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
 				match mouse.kind {
 					MouseEventKind::Down(MouseButton::Left) => {
-						if split_visible
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(right_area.x) <= 1
-						{
-							self.dragging_split = true;
-							return Ok(EventState::Consumed);
-						}
 						if split_visible
 							&& self.filter_area.get().contains(pos)
 						{
@@ -2652,38 +2689,6 @@ impl Component for Status {
 							self.switch_focus(Focus::Diff)?;
 							return Ok(EventState::Consumed);
 						}
-					}
-					MouseEventKind::Drag(MouseButton::Left)
-						if self.dragging_split && total.width > 0 =>
-					{
-						let rel = mouse.column.saturating_sub(total.x);
-						let ratio = u16::try_from(
-							u32::from(rel) * 100
-								/ u32::from(total.width),
-						)
-						.unwrap_or(50);
-						self.options
-							.borrow_mut()
-							.set_status_left_ratio_preview(ratio);
-						return Ok(EventState::Consumed);
-					}
-					MouseEventKind::Moved => {
-						let hovering = split_visible
-							&& total.contains(pos)
-							&& total.width >= 20
-							&& mouse.column.abs_diff(right_area.x) <= 1;
-						if hovering != self.hover_split {
-							self.hover_split = hovering;
-						}
-					}
-					MouseEventKind::Up(MouseButton::Left)
-						if self.dragging_split =>
-					{
-						self.dragging_split = false;
-						self.options
-							.borrow_mut()
-							.save_preferences_now();
-						return Ok(EventState::Consumed);
 					}
 					MouseEventKind::ScrollDown
 					| MouseEventKind::ScrollUp => {
@@ -2726,9 +2731,10 @@ impl Component for Status {
 
 			if let Event::Key(k) = ev {
 				if !self.is_focus_on_diff()
-					&& k.modifiers.is_empty()
-					&& k.code == KeyCode::Char('/')
-				{
+					&& key_match_punctuation(
+						k,
+						self.key_config.keys.inline_filter,
+					) {
 					self.filtering = true;
 					self.filter_input.show()?;
 					return Ok(EventState::Consumed);
@@ -2740,8 +2746,7 @@ impl Component for Status {
 					self.clear_filter()?;
 					return Ok(EventState::Consumed);
 				}
-				if k.modifiers.is_empty()
-					&& k.code == KeyCode::Char('z')
+				if key_match(k, self.key_config.keys.pane_zoom)
 					&& (self.focus == Focus::Diff
 						|| self.can_focus_diff())
 				{
@@ -2776,6 +2781,20 @@ impl Component for Status {
 				{
 					self.file_preview.start_search();
 					return Ok(EventState::Consumed);
+				}
+				if k.code == KeyCode::Char('R')
+					&& (k.modifiers.is_empty()
+						|| k.modifiers
+							== crossterm::event::KeyModifiers::SHIFT)
+				{
+					if let Some(path) =
+						self.conflicted_file_for_resolver()
+					{
+						self.queue.push(
+							InternalEvent::OpenConflictResolver(path),
+						);
+						return Ok(EventState::Consumed);
+					}
 				}
 				if self.can_focus_diff()
 					&& key_match(

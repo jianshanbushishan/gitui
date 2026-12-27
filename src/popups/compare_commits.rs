@@ -11,6 +11,7 @@ use crate::{
 	popups::InspectCommitOpen,
 	queue::{InternalEvent, Queue, StackablePopupOpen},
 	strings,
+	ui::{style::SharedTheme, SplitPane, SplitSlot},
 };
 use anyhow::Result;
 use asyncgit::{
@@ -19,11 +20,7 @@ use asyncgit::{
 	DiffType,
 };
 use crossterm::event::Event;
-use ratatui::{
-	layout::{Constraint, Direction, Layout, Rect},
-	widgets::Clear,
-	Frame,
-};
+use ratatui::{layout::Rect, widgets::Clear, Frame};
 
 pub struct CompareCommitsPopup {
 	repo: RepoPathRef,
@@ -35,31 +32,33 @@ pub struct CompareCommitsPopup {
 	key_config: SharedKeyConfig,
 	queue: Queue,
 	options: SharedOptions,
+	theme: SharedTheme,
+	split: SplitPane,
 }
 
 impl DrawableComponent for CompareCommitsPopup {
 	fn draw(&self, f: &mut Frame, rect: Rect) -> Result<()> {
 		if self.is_visible() {
-			let left_ratio =
-				self.options.borrow().detail_left_ratio();
-			let percentages = if self.diff.focused() {
-				(0, 100)
-			} else {
-				(left_ratio, 100 - left_ratio)
-			};
-
-			let chunks = Layout::default()
-				.direction(Direction::Horizontal)
-				.constraints([
-					Constraint::Percentage(percentages.0),
-					Constraint::Percentage(percentages.1),
-				])
-				.split(rect);
+			let right_zoomed = self.diff.focused();
+			let (left_rect, right_rect) = self.split.split(
+				rect,
+				&self.options,
+				true,
+				right_zoomed,
+			);
 
 			f.render_widget(Clear, rect);
 
-			self.details.draw(f, chunks[0])?;
-			self.diff.draw(f, chunks[1])?;
+			if !right_zoomed {
+				self.details.draw(f, left_rect)?;
+			}
+			self.diff.draw(f, right_rect)?;
+			self.split.draw_handle(
+				f.buffer_mut(),
+				&self.options,
+				&self.theme,
+				!right_zoomed,
+			);
 			self.details.files().draw_popup(f)?;
 		}
 
@@ -125,6 +124,20 @@ impl Component for CompareCommitsPopup {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if let Event::Mouse(mouse) = ev {
+				if self
+					.split
+					.handle_mouse(
+						*mouse,
+						&self.options,
+						!self.diff.focused(),
+					)
+					.is_consumed()
+				{
+					return Ok(EventState::Consumed);
+				}
+			}
+
 			if event_pump(ev, self.components_mut().as_mut_slice())?
 				.is_consumed()
 			{
@@ -151,7 +164,12 @@ impl Component for CompareCommitsPopup {
 					self.diff.focus(true);
 				} else if key_match(e, self.key_config.keys.move_left)
 				{
-					self.hide_stacked(false);
+					if self.diff.focused() {
+						self.details.focus(true);
+						self.diff.focus(false);
+					} else {
+						self.hide_stacked(false);
+					}
 				} else if self.details.files().focused()
 					&& key_match(
 						e,
@@ -187,6 +205,7 @@ impl Component for CompareCommitsPopup {
 	}
 	fn hide(&mut self) {
 		self.visible = false;
+		self.split.reset_interaction();
 	}
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
@@ -216,6 +235,8 @@ impl CompareCommitsPopup {
 			key_config: env.key_config.clone(),
 			queue: env.queue.clone(),
 			options: env.options.clone(),
+			theme: env.theme.clone(),
+			split: SplitPane::new(SplitSlot::Detail),
 		}
 	}
 
@@ -251,8 +272,6 @@ impl CompareCommitsPopup {
 				self.update()?;
 			} else if ev == AsyncGitNotification::Diff {
 				self.update_diff()?;
-			} else if ev == AsyncGitNotification::Delta {
-				self.diff.apply_delta();
 			}
 		}
 
@@ -287,7 +306,7 @@ impl CompareCommitsPopup {
 					};
 
 					if let Some((params, last)) =
-						self.git_diff.last()?
+						self.git_diff.last_arc()?
 					{
 						if params == diff_params {
 							self.diff.update(
@@ -300,8 +319,16 @@ impl CompareCommitsPopup {
 						}
 					}
 
-					self.git_diff.request(diff_params)?;
-					self.diff.clear(true);
+					let diff_type = diff_params.diff_type.clone();
+					if let Some(diff) =
+						self.git_diff.request_arc(diff_params)?
+					{
+						self.diff.update(
+							f.path, false, diff, diff_type,
+						);
+					} else {
+						self.diff.clear(true);
+					}
 					return Ok(());
 				}
 			}
@@ -328,6 +355,19 @@ impl CompareCommitsPopup {
 			line,
 			matching_lines,
 		);
+	}
+
+	pub fn goto_line(&mut self, line: usize) {
+		self.diff
+			.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		self.diff.start_goto_line()
+	}
+
+	pub fn refresh_theme(&mut self) {
+		self.diff.rebuild_model();
 	}
 
 	fn update(&mut self) -> Result<()> {

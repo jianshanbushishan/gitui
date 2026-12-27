@@ -1,7 +1,6 @@
 use super::{CommitId, SharedCommitFilterFn};
 use crate::error::Result;
 use git2::{Commit, Oid, Repository};
-use gix::revision::Walk;
 use std::{
 	cmp::Ordering,
 	collections::{BinaryHeap, HashSet},
@@ -85,7 +84,11 @@ impl<'a> LogWalker<'a> {
 
 		while let Some(c) = self.commits.pop() {
 			for index in 0..c.0.parent_count() {
-				self.visit(c.0.parent(index)?);
+				let parent_id = c.0.parent_id(index)?;
+				if self.visited.insert(parent_id) {
+					self.commits
+						.push(TimeOrderedCommit(c.0.parent(index)?));
+				}
 			}
 
 			let id: CommitId = c.0.id().into();
@@ -108,59 +111,34 @@ impl<'a> LogWalker<'a> {
 
 		Ok(count)
 	}
-
-	//
-	fn visit(&mut self, c: Commit<'a>) {
-		if self.visited.insert(c.id()) {
-			self.commits.push(TimeOrderedCommit(c));
-		}
-	}
 }
 
-/// This is separate from `LogWalker` because filtering currently (June 2024) works through
-/// `SharedCommitFilterFn`.
-///
-/// `SharedCommitFilterFn` requires access to a `git2::repo::Repository` because, under the hood,
-/// it calls into functions that work with a `git2::repo::Repository`. It seems unwise to open a
-/// repo both through `gix::discover` and `Repository::open_ext` at the same time, so there is a
-/// separate struct that works with `gix::Repository` only.
-///
-/// A more long-term option is to refactor filtering to work with a `gix::Repository` and to remove
-/// `LogWalker` once this is done, but this is a larger effort.
+/// Fast unfiltered log walker backed directly by `git2::Revwalk` (sorted by
+/// commit time, newest first) without allocating intermediate `Commit` wrappers.
 pub struct LogWalkerWithoutFilter<'a> {
-	walk: Walk<'a>,
+	walk: git2::Revwalk<'a>,
 	limit: usize,
 	visited: usize,
 }
 
 impl<'a> LogWalkerWithoutFilter<'a> {
 	///
-	pub fn new(
-		repo: &'a mut gix::Repository,
-		limit: usize,
-	) -> Result<Self> {
-		let start = repo.head()?.peel_to_commit()?.id.into();
+	pub fn new(repo: &'a Repository, limit: usize) -> Result<Self> {
+		let start = repo.head()?.peel_to_commit()?.id().into();
 		Self::from_commit(repo, limit, start)
 	}
 
 	/// Walk from an already resolved commit, independently of HEAD.
 	pub fn from_commit(
-		repo: &'a mut gix::Repository,
+		repo: &'a Repository,
 		limit: usize,
 		start: CommitId,
 	) -> Result<Self> {
-		// This seems to be an object cache size that yields optimal performance. There’s no specific
-		// reason this is 2^14, so benchmarking might reveal that there’s better values.
-		repo.object_cache_size_if_unset(2_usize.pow(14));
-
-		let tips: [gix::ObjectId; 1] = [start.into()];
-
-		let platform = repo
-			.rev_walk(tips)
-			.sorting(gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst))
-			.use_commit_graph(true);
-
-		let walk = platform.all()?;
+		let mut walk = repo.revwalk()?;
+		walk.set_sorting(
+			git2::Sort::TOPOLOGICAL | git2::Sort::TIME,
+		)?;
+		walk.push(start.into())?;
 
 		Ok(Self {
 			walk,
@@ -178,12 +156,9 @@ impl<'a> LogWalkerWithoutFilter<'a> {
 	pub fn read(&mut self, out: &mut Vec<CommitId>) -> Result<usize> {
 		let mut count = 0_usize;
 
-		for info in self.walk.by_ref() {
-			let info = info?;
-			out.push(info.id.into());
-
+		for oid in self.walk.by_ref() {
+			out.push(oid?.into());
 			count += 1;
-
 			if count == self.limit {
 				break;
 			}
@@ -200,7 +175,6 @@ mod tests {
 	use super::*;
 	use crate::error::Result;
 	use crate::sync::commit_filter::{SearchFields, SearchOptions};
-	use crate::sync::repository::gix_repo;
 	use crate::sync::tests::write_commit_file;
 	use crate::sync::{
 		commit, get_commits_info, stage_add_file,
@@ -224,12 +198,8 @@ mod tests {
 			.odb()?
 			.write(git2::ObjectType::Commit, raw.as_bytes())?
 			.into();
-		let mut gix_repo = gix::open(repo.path()).unwrap();
-		let mut walker = LogWalkerWithoutFilter::from_commit(
-			&mut gix_repo,
-			100,
-			start,
-		)?;
+		let mut walker =
+			LogWalkerWithoutFilter::from_commit(&repo, 100, start)?;
 		assert!(walker.read(&mut Vec::new()).is_err());
 		let mut walker = LogWalker::from_commit(&repo, 100, start)?;
 		assert!(walker.read(&mut Vec::new()).is_err());
@@ -309,8 +279,7 @@ mod tests {
 		stage_add_file(repo_path, file_path).unwrap();
 		let oid2 = commit(repo_path, "commit2").unwrap();
 
-		let mut repo: gix::Repository = gix_repo(repo_path)?;
-		let mut walk = LogWalkerWithoutFilter::new(&mut repo, 100)?;
+		let mut walk = LogWalkerWithoutFilter::new(&repo, 100)?;
 		let mut items = Vec::new();
 		assert!(matches!(walk.read(&mut items), Ok(2)));
 

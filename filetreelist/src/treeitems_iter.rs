@@ -1,23 +1,24 @@
 use crate::{filetreeitems::FileTreeItems, item::FileTreeItem};
 
 pub struct TreeItemsIterator<'a> {
-	tree: &'a FileTreeItems,
-	index: usize,
-	increments: Option<usize>,
-	max_amount: usize,
+	items: &'a [FileTreeItem],
+	visible_slice: &'a [usize],
+	pos: usize,
 }
 
 impl<'a> TreeItemsIterator<'a> {
-	pub const fn new(
+	pub fn new(
 		tree: &'a FileTreeItems,
-		start: usize,
+		start_visual: usize,
 		max_amount: usize,
 	) -> Self {
-		TreeItemsIterator {
-			max_amount,
-			increments: None,
-			index: start,
-			tree,
+		let visible = tree.visible_indices();
+		let start = start_visual.min(visible.len());
+		let end = start.saturating_add(max_amount).min(visible.len());
+		Self {
+			items: &tree.tree_items,
+			visible_slice: &visible[start..end],
+			pos: 0,
 		}
 	}
 }
@@ -26,35 +27,8 @@ impl<'a> Iterator for TreeItemsIterator<'a> {
 	type Item = (usize, &'a FileTreeItem);
 
 	fn next(&mut self) -> Option<Self::Item> {
-		if self.increments.unwrap_or_default() < self.max_amount {
-			let items = &self.tree.tree_items;
-
-			let mut init = self.increments.is_none();
-
-			if let Some(i) = self.increments.as_mut() {
-				*i += 1;
-			} else {
-				self.increments = Some(0);
-			}
-
-			loop {
-				if !init {
-					self.index += 1;
-				}
-				init = false;
-
-				if self.index >= self.tree.len() {
-					break;
-				}
-
-				let elem = &items[self.index];
-
-				if elem.info().is_visible() {
-					return Some((self.index, &items[self.index]));
-				}
-			}
-		}
-
-		None
+		let &abs_idx = self.visible_slice.get(self.pos)?;
+		self.pos += 1;
+		self.items.get(abs_idx).map(|item| (abs_idx, item))
 	}
 }

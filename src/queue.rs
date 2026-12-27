@@ -2,10 +2,9 @@ use crate::{
 	components::FuzzyFinderTarget,
 	popups::{
 		AppOption, BlameFileOpen, FileRevOpen, FileTreeOpen,
-		InspectCommitOpen, PaletteAction,
+		InspectCommitOpen, PaletteAction, StashingOptions,
 	},
 	repo_operation::RepoOperation,
-	tabs::StashingOptions,
 };
 use asyncgit::{
 	sync::{
@@ -31,7 +30,7 @@ bitflags! {
 		/// branches have changed
 		const BRANCHES = 0b1000;
 		/// Remotes have changed
-		const REMOTES = 0b1001;
+		const REMOTES = 0b1_0000;
 	}
 }
 
@@ -199,6 +198,8 @@ pub enum InternalEvent {
 	OpenGotoLinePopup(usize),
 	///
 	GotoLine(usize),
+	/// Open the interactive merge/rebase conflict resolver for a repo-relative file path.
+	OpenConflictResolver(String),
 }
 
 /// single threaded simple queue for components to communicate with each other
@@ -224,5 +225,20 @@ impl Queue {
 
 	pub fn clear(&self) {
 		self.data.borrow_mut().clear();
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::NeedsUpdate;
+
+	#[test]
+	fn needs_update_flags_are_disjoint() {
+		assert!(!NeedsUpdate::REMOTES.contains(NeedsUpdate::ALL));
+		assert!(!NeedsUpdate::REMOTES.contains(NeedsUpdate::BRANCHES));
+		assert!(
+			!(NeedsUpdate::ALL | NeedsUpdate::BRANCHES)
+				.contains(NeedsUpdate::REMOTES)
+		);
 	}
 }

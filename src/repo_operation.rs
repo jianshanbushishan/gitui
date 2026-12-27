@@ -3,17 +3,20 @@ use anyhow::Result;
 use asyncgit::sync::{
 	self, lfs,
 	status::{self, StatusType},
-	BranchInfo, CommitId, RepoPath, ShowUntrackedFilesConfig,
+	BranchInfo, CommitId, RepoPath, ResetType,
+	ShowUntrackedFilesConfig,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
 	path::PathBuf,
 	sync::{
-		atomic::{AtomicBool, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 		Arc, Mutex,
 	},
 	thread,
 };
+
+static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub enum RepoOperation {
 	Stage {
@@ -37,6 +40,10 @@ pub enum RepoOperation {
 		discard: bool,
 	},
 	CheckoutCommit(CommitId),
+	ResetRepo {
+		id: CommitId,
+		kind: ResetType,
+	},
 	FinishPull(String),
 	InitializeLfs,
 	DownloadLfs(Option<String>),
@@ -80,6 +87,7 @@ impl RepoOperation {
 			Self::CheckoutBranch { .. } | Self::CheckoutCommit(_) => {
 				"Checking out"
 			}
+			Self::ResetRepo { .. } => "Resetting repository",
 			Self::FinishPull(_) => "Pull",
 			Self::InitializeLfs => "Initializing Git LFS",
 			Self::DownloadLfs(_) => "Downloading LFS objects",
@@ -91,6 +99,7 @@ impl RepoOperation {
 		self,
 		repo: &RepoPath,
 		progress: impl FnMut(lfs::DownloadProgress) + Send,
+		cancelled: &AtomicBool,
 	) -> Result<OperationOutcome> {
 		let last_file_moved = match self {
 			Self::Stage {
@@ -153,6 +162,10 @@ impl RepoOperation {
 				sync::checkout_commit(repo, commit)?;
 				false
 			}
+			Self::ResetRepo { id, kind } => {
+				sync::reset_repo(repo, id, kind)?;
+				false
+			}
 			Self::FinishPull(branch) => {
 				return finish_pull(repo, &branch)
 			}
@@ -164,7 +177,12 @@ impl RepoOperation {
 				});
 			}
 			Self::DownloadLfs(path) => {
-				return download_lfs(repo, path.as_deref(), progress);
+				return download_lfs(
+					repo,
+					path.as_deref(),
+					progress,
+					cancelled,
+				);
 			}
 			Self::RestoreLfs => {
 				lfs::restore_local(repo, None)?;
@@ -187,8 +205,15 @@ fn download_lfs(
 	repo: &RepoPath,
 	path: Option<&str>,
 	progress: impl FnMut(lfs::DownloadProgress) + Send,
+	cancelled: &AtomicBool,
 ) -> Result<OperationOutcome> {
-	lfs::download_with_progress(repo, None, path, progress)?;
+	lfs::download_with_progress_cancellable(
+		repo,
+		None,
+		path,
+		progress,
+		cancelled,
+	)?;
 	Ok(OperationOutcome::LfsDone {
 		title: "LFS download complete",
 		message: if path.is_some() {
@@ -222,6 +247,7 @@ fn finish_pull(
 }
 
 pub struct PendingOperation {
+	pub id: u64,
 	pub label: &'static str,
 	pub refresh_branch_compare: bool,
 	result: Receiver<Result<OperationOutcome>>,
@@ -240,6 +266,7 @@ impl PendingOperation {
 		operation: RepoOperation,
 		notification: Sender<AsyncAppNotification>,
 	) -> Result<Self> {
+		let id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
 		let label = operation.label();
 		let refresh_branch_compare =
 			matches!(operation, RepoOperation::FinishPull(_));
@@ -266,8 +293,11 @@ impl PendingOperation {
 					let Some(progress) = &worker_progress else {
 						return;
 					};
-					let mut progress =
-						progress.lock().expect("LFS progress lock");
+					let mut progress = progress
+						.lock()
+						.unwrap_or_else(
+							std::sync::PoisonError::into_inner,
+						);
 					if progress.value == value {
 						return;
 					}
@@ -288,7 +318,11 @@ impl PendingOperation {
 					Ok(OperationOutcome::Cancelled)
 				} else {
 					let outcome = std::panic::catch_unwind(|| {
-						operation.run(&repo, update_progress)
+						operation.run(
+							&repo,
+							update_progress,
+							&worker_cancelled,
+						)
 					})
 					.unwrap_or_else(|_| {
 						Err(anyhow::anyhow!(
@@ -303,9 +337,10 @@ impl PendingOperation {
 				};
 				let _ = send.send(result);
 				let _ = notification
-					.send(AsyncAppNotification::RepoOperation);
+					.send(AsyncAppNotification::RepoOperation(id));
 			})?;
 		Ok(Self {
+			id,
 			label,
 			refresh_branch_compare,
 			result,
@@ -334,7 +369,10 @@ impl PendingOperation {
 
 	pub fn lfs_progress(&self) -> Option<lfs::DownloadProgress> {
 		self.lfs_progress.as_ref().map(|progress| {
-			progress.lock().expect("LFS progress lock").value
+			progress
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.value
 		})
 	}
 
@@ -342,7 +380,7 @@ impl PendingOperation {
 		if let Some(progress) = &self.lfs_progress {
 			progress
 				.lock()
-				.expect("LFS progress lock")
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
 				.notification_pending = false;
 		}
 	}
@@ -363,6 +401,7 @@ mod tests {
 	fn cancel_marks_pending_operation_cancelled() {
 		let (_tx, rx) = bounded(1);
 		let op = PendingOperation {
+			id: 1,
 			label: "Downloading LFS objects",
 			refresh_branch_compare: false,
 			result: rx,

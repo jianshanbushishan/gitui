@@ -25,12 +25,12 @@ use asyncgit::{
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use filetreelist::{FileTree, FileTreeItem};
 use ratatui::{
-	layout::{Constraint, Direction, Layout, Position, Rect},
-	text::{Line, Span},
+	layout::{Position, Rect},
+	text::Span,
 	widgets::{Block, BorderType, Borders},
 	Frame,
 };
-use std::{borrow::Cow, cell::Cell, fmt::Write};
+use std::{borrow::Cow, fmt::Write};
 use std::{
 	collections::BTreeSet,
 	path::{Path, PathBuf},
@@ -72,12 +72,7 @@ pub struct RevisionFilesComponent {
 	select_file: Option<PathBuf>,
 	options: SharedOptions,
 	copy_path_popup: CopyPathPopup,
-	total_area: Cell<Rect>,
-	tree_area: Cell<Rect>,
-	preview_area: Cell<Rect>,
-	dragging_split: bool,
-	hover_split: bool,
-	preview_zoomed: bool,
+	split: crate::ui::SplitPane,
 }
 
 impl RevisionFilesComponent {
@@ -111,12 +106,9 @@ impl RevisionFilesComponent {
 				env.theme.clone(),
 				env.key_config.clone(),
 			),
-			total_area: Cell::new(Rect::default()),
-			tree_area: Cell::new(Rect::default()),
-			preview_area: Cell::new(Rect::default()),
-			dragging_split: false,
-			hover_split: false,
-			preview_zoomed: false,
+			split: crate::ui::SplitPane::new(
+				crate::ui::SplitSlot::Detail,
+			),
 		}
 	}
 
@@ -368,6 +360,24 @@ impl RevisionFilesComponent {
 		);
 	}
 
+	pub fn goto_line(&self, line: usize) {
+		self.current_file.goto_line(line);
+	}
+
+	pub fn start_goto_line(&self) -> bool {
+		self.current_file.start_goto_line()
+	}
+
+	pub fn refresh_theme(&mut self) {
+		if self.tree.selected_file().is_none()
+			&& self.tree.selected_item().is_some()
+		{
+			self.load_directory_listing();
+		} else {
+			self.current_file.refresh_theme();
+		}
+	}
+
 	pub fn find_file(&mut self, file: &Path) {
 		self.tree.collapse_but_root();
 		let path =
@@ -423,7 +433,7 @@ impl RevisionFilesComponent {
 				.is_err()
 			{
 				self.queue.push(InternalEvent::ShowErrorMsg(
-					strings::POPUP_FAIL_COPY.to_string(),
+					strings::popup_fail_copy().to_string(),
 				));
 			}
 		}
@@ -473,39 +483,32 @@ impl RevisionFilesComponent {
 		}
 	}
 
-	/// Show a colored directory listing (`eza`, falling back to `ls`) for
-	/// the currently focused folder. Lists the working tree, not the
-	/// revision's tree.
+	/// Show an in-memory directory tree listing directly from the revision's
+	/// loaded `TreeFile` list (no external `eza`/`ls` subprocesses).
 	fn load_directory_listing(&mut self) {
 		let Some(dir) = self.selected_item_path() else {
 			self.current_file.clear();
 			return;
 		};
-
-		let Ok(work_dir) = repo_work_dir(&self.repo.borrow()) else {
+		let Some(files) = self.files.as_ref() else {
 			self.current_file.clear();
 			return;
 		};
 
-		match ui::try_dir_listing(
-			Path::new(&work_dir),
-			&dir,
-			self.options.borrow().preview_tree_depth(),
-		) {
-			Some(content) => {
-				self.current_file.load_text(dir.clone(), content);
-			}
-			None => self.current_file.load_text(
-				dir,
-				ui::SyntaxText::from_ansi(
-					vec![Line::styled(
-						"could not list directory (no eza/ls, or path not in working tree)".to_string(),
-						self.theme.text(false, false),
-					)],
-					PathBuf::from("directory"),
-				),
-			),
-		}
+		let paths: Vec<&Path> =
+			files.iter().map(|f| f.path.as_path()).collect();
+		let lines = self.theme.with(|theme| {
+			ui::format_dir_listing(
+				&paths,
+				&dir,
+				self.options.borrow().preview_tree_depth(),
+				theme,
+			)
+		});
+		self.current_file.load_text(
+			dir.clone(),
+			ui::SyntaxText::from_lines(lines, PathBuf::from(dir)),
+		);
 	}
 
 	fn draw_tree(&self, f: &mut Frame, area: Rect) -> Result<()> {
@@ -636,43 +639,25 @@ impl RevisionFilesComponent {
 impl DrawableComponent for RevisionFilesComponent {
 	fn draw(&self, f: &mut Frame, area: Rect) -> Result<()> {
 		if self.is_visible() {
-			self.total_area.set(area);
-			if self.preview_zoomed && matches!(self.focus, Focus::File) {
-				self.tree_area.set(Rect::default());
-				self.preview_area.set(area);
-				self.current_file.draw(f, area)?;
+			let zoomed = self.split.is_zoomed()
+				&& matches!(self.focus, Focus::File);
+			let (tree_rect, preview_rect) = self.split.split(
+				area,
+				&self.options,
+				true,
+				zoomed,
+			);
+			if zoomed {
+				self.current_file.draw(f, preview_rect)?;
 			} else {
-				let left_ratio =
-					self.options.borrow().detail_left_ratio();
-				let right_ratio = 100 - left_ratio;
-
-				let chunks = Layout::default()
-					.direction(Direction::Horizontal)
-					.constraints([
-						Constraint::Percentage(left_ratio),
-						Constraint::Percentage(right_ratio),
-					])
-					.split(area);
-
-				self.tree_area.set(chunks[0]);
-				self.preview_area.set(chunks[1]);
-
-				self.draw_tree(f, chunks[0])?;
-
-				self.current_file.draw(f, chunks[1])?;
-				if self.options.borrow().mouse_support()
-					|| self.dragging_split
-					|| self.hover_split
-				{
-					crate::ui::draw_split_handle(
-						f.buffer_mut(),
-						chunks[1].x,
-						area.y,
-						area.height,
-						self.dragging_split || self.hover_split,
-						&self.theme,
-					);
-				}
+				self.draw_tree(f, tree_rect)?;
+				self.current_file.draw(f, preview_rect)?;
+				self.split.draw_handle(
+					f.buffer_mut(),
+					&self.options,
+					&self.theme,
+					true,
+				);
 			}
 		}
 
@@ -792,22 +777,19 @@ impl Component for RevisionFilesComponent {
 
 		if let Event::Mouse(mouse) = event {
 			let pos = Position::new(mouse.column, mouse.row);
-			let tree_area = self.tree_area.get();
-			let preview_area = self.preview_area.get();
-			let total = self.total_area.get();
-			let split_x = tree_area.right();
-			let split_visible = !(self.preview_zoomed
+			let tree_area = self.split.left_area();
+			let preview_area = self.split.right_area();
+			let split_visible = !(self.split.is_zoomed()
 				&& matches!(self.focus, Focus::File));
+			if self
+				.split
+				.handle_mouse(*mouse, &self.options, split_visible)
+				.is_consumed()
+			{
+				return Ok(EventState::Consumed);
+			}
 			match mouse.kind {
 				MouseEventKind::Down(MouseButton::Left) => {
-					if split_visible
-						&& total.contains(pos)
-						&& total.width >= 20
-						&& mouse.column.abs_diff(split_x) <= 1
-					{
-						self.dragging_split = true;
-						return Ok(EventState::Consumed);
-					}
 					if tree_area.contains(pos) {
 						self.focus = Focus::Tree;
 						self.current_file.focus(false);
@@ -821,31 +803,11 @@ impl Component for RevisionFilesComponent {
 								+ usize::from(
 									mouse.row - (tree_area.y + 1),
 								);
-							if let Some(sel) =
-								self.tree.visual_selection()
+							if self
+								.tree
+								.select_visual_index(target_visual)
 							{
-								if target_visual < sel.count {
-									let (dir, steps) =
-										if target_visual >= sel.index {
-											(
-												filetreelist::MoveSelection::Down,
-												target_visual - sel.index,
-											)
-										} else {
-											(
-												filetreelist::MoveSelection::Up,
-												sel.index - target_visual,
-											)
-										};
-									let mut changed = false;
-									for _ in 0..steps {
-										changed |=
-											self.tree.move_selection(dir);
-									}
-									if changed {
-										self.selection_changed();
-									}
-								}
+								self.selection_changed();
 							}
 						}
 						return Ok(EventState::Consumed);
@@ -856,34 +818,6 @@ impl Component for RevisionFilesComponent {
 						self.focus(true);
 						return Ok(EventState::Consumed);
 					}
-				}
-				MouseEventKind::Drag(MouseButton::Left)
-					if self.dragging_split && total.width > 0 =>
-				{
-					let rel =
-						mouse.column.saturating_sub(total.x);
-					let ratio = u16::try_from(
-						u32::from(rel) * 100 / u32::from(total.width),
-					)
-					.unwrap_or(50);
-					self.options
-						.borrow_mut()
-						.set_detail_left_ratio_preview(ratio);
-					return Ok(EventState::Consumed);
-				}
-				MouseEventKind::Moved => {
-					let hovering = split_visible
-						&& total.contains(pos)
-						&& total.width >= 20
-						&& mouse.column.abs_diff(split_x) <= 1;
-					self.hover_split = hovering;
-				}
-				MouseEventKind::Up(MouseButton::Left)
-					if self.dragging_split =>
-				{
-					self.dragging_split = false;
-					self.options.borrow_mut().save_preferences_now();
-					return Ok(EventState::Consumed);
 				}
 				MouseEventKind::ScrollDown
 				| MouseEventKind::ScrollUp => {
@@ -927,19 +861,17 @@ impl Component for RevisionFilesComponent {
 
 		if let Event::Key(key) = event {
 			let is_tree_focused = matches!(self.focus, Focus::Tree);
-			if key.modifiers.is_empty()
-				&& key.code == crossterm::event::KeyCode::Char('z')
-			{
+			if key_match(key, self.key_config.keys.pane_zoom) {
 				if is_tree_focused {
 					if self.tree.selected_file().is_some() {
 						self.focus = Focus::File;
 						self.current_file.focus(true);
 						self.focus(true);
-						self.preview_zoomed = true;
+						self.split.set_zoomed(true);
 						return Ok(EventState::Consumed);
 					}
 				} else {
-					self.preview_zoomed = !self.preview_zoomed;
+					self.split.toggle_zoom();
 					return Ok(EventState::Consumed);
 				}
 			}
@@ -976,7 +908,7 @@ impl Component for RevisionFilesComponent {
 				}
 			} else if key_match(key, self.key_config.keys.move_left) {
 				if !is_tree_focused {
-					self.preview_zoomed = false;
+					self.split.set_zoomed(false);
 					self.focus = Focus::Tree;
 					self.current_file.focus(false);
 					self.focus(false);

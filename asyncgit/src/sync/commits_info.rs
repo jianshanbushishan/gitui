@@ -3,10 +3,7 @@ use std::fmt::Display;
 use super::RepoPath;
 use crate::{
 	error::Result,
-	sync::{
-		commit_details::get_author_of_commit,
-		repository::{gix_repo, repo},
-	},
+	sync::{commit_details::get_author_of_commit, repository::repo},
 };
 use git2::{Oid, Repository};
 use scopetime::scope_time;
@@ -37,7 +34,9 @@ impl CommitId {
 
 	/// 7 chars short hash
 	pub fn get_short_string(&self) -> String {
-		self.to_string().chars().take(7).collect()
+		let mut s = self.to_string();
+		s.truncate(7);
+		s
 	}
 
 	/// Tries to retrieve the `CommitId` form the revision if exists in the given repository
@@ -84,30 +83,6 @@ impl From<CommitId> for Oid {
 impl From<Oid> for CommitId {
 	fn from(id: Oid) -> Self {
 		Self::new(id)
-	}
-}
-
-impl From<gix::ObjectId> for CommitId {
-	fn from(object_id: gix::ObjectId) -> Self {
-		#[allow(clippy::expect_used)]
-		let oid = Oid::from_bytes(object_id.as_bytes()).expect("`Oid::from_bytes(object_id.as_bytes())` is expected to never fail");
-
-		Self::new(oid)
-	}
-}
-
-impl From<gix::Commit<'_>> for CommitId {
-	fn from(commit: gix::Commit<'_>) -> Self {
-		#[allow(clippy::expect_used)]
-		let oid = Oid::from_bytes(commit.id().as_bytes()).expect("`Oid::from_bytes(commit.id().as_bytes())` is expected to never fail");
-
-		Self::new(oid)
-	}
-}
-
-impl From<CommitId> for gix::ObjectId {
-	fn from(id: CommitId) -> Self {
-		Self::from_bytes_or_panic(id.0.as_bytes())
 	}
 }
 
@@ -203,26 +178,20 @@ pub fn get_commit_info(
 ) -> Result<CommitInfo> {
 	scope_time!("get_commit_info");
 
-	let repo: gix::Repository = gix_repo(repo_path)?;
-	let mailmap = repo.open_mailmap();
+	let repo = repo(repo_path)?;
+	let mailmap = repo.mailmap()?;
+	let commit = repo.find_commit((*commit_id).into())?;
 
-	let commit = repo.find_commit(*commit_id)?;
-	let commit_ref = commit.decode()?;
-
-	let message = gix_get_message(&commit_ref, None);
-
-	let author = commit_ref.author()?;
-
-	let author = mailmap.try_resolve(author).map_or_else(
-		|| author.name.into(),
-		|signature| signature.name,
-	);
+	let message = get_message(&commit, None);
+	let author_sig = get_author_of_commit(&commit, &mailmap);
+	let author =
+		String::from_utf8_lossy(author_sig.name_bytes()).into_owned();
 
 	Ok(CommitInfo {
 		message,
-		author: author.to_string(),
-		time: commit_ref.time()?.seconds,
-		id: commit.id().detach().into(),
+		author,
+		time: commit.time().seconds(),
+		id: CommitId::new(commit.id()),
 	})
 }
 
@@ -240,24 +209,6 @@ pub fn get_message(
 		|limit| {
 			let msg = msg.lines().next().unwrap_or_default();
 			msg.unicode_truncate(limit).0.to_string()
-		},
-	)
-}
-
-/// if `message_limit` is set the message will be
-/// limited to the first line and truncated to fit
-pub fn gix_get_message(
-	commit_ref: &gix::objs::CommitRef,
-	message_limit: Option<usize>,
-) -> String {
-	let message = String::from_utf8_lossy(commit_ref.message.as_ref());
-	let message = message.trim();
-
-	message_limit.map_or_else(
-		|| message.to_string(),
-		|limit| {
-			let message = message.lines().next().unwrap_or_default();
-			message.unicode_truncate(limit).0.to_string()
 		},
 	)
 }
@@ -402,8 +353,29 @@ mod tests {
 		File::create(root.join(file_path))?.write_all(b"a")?;
 		stage_add_file(repo_path, file_path).unwrap();
 
-		let msg = invalidstring::invalid_utf8("test msg");
-		commit(repo_path, msg.as_str()).unwrap();
+		// Write a raw commit object with non-UTF-8 message bytes safely via ODB
+		let tree_id = repo.index().unwrap().write_tree().unwrap();
+		let mut raw = format!(
+			"tree {tree_id}\nauthor name <email> 0 +0000\ncommitter name <email> 0 +0000\n\n"
+		)
+		.into_bytes();
+		raw.extend_from_slice(b"test msg \xc3\x73");
+		let oid = repo
+			.odb()
+			.unwrap()
+			.write(git2::ObjectType::Commit, &raw)
+			.unwrap();
+		let head_ref = repo
+			.find_reference("HEAD")
+			.ok()
+			.and_then(|r| {
+				r.symbolic_target()
+					.ok()
+					.flatten()
+					.map(str::to_owned)
+			})
+			.unwrap_or_else(|| "refs/heads/master".to_owned());
+		repo.reference(&head_ref, oid, true, "raw commit").unwrap();
 
 		let res = get_commits_info(
 			repo_path,

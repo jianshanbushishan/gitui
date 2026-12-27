@@ -228,7 +228,7 @@ impl PartialOrd for FileTreeItem {
 
 impl Ord for FileTreeItem {
 	fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-		self.info.path().cmp(other.info.path())
+		self.info.full_path.cmp(&other.info.full_path)
 	}
 }
 

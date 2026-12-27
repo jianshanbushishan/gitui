@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+	cell::Cell,
+	sync::atomic::{AtomicU8, Ordering},
+};
 
 /// Runtime UI display language (`English` / `简体中文`).
 #[derive(
@@ -26,6 +29,7 @@ impl UiLanguage {
 		}
 	}
 
+	#[cfg(not(test))]
 	const fn to_u8(self) -> u8 {
 		match self {
 			Self::En => 0,
@@ -43,13 +47,28 @@ impl UiLanguage {
 
 static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(0);
 
+// Thread-local language cache prevents parallel unit tests from racing over
+// process-global language state, while still allowing worker threads to fall
+// back to `CURRENT_LANGUAGE` when no thread-local value has been set.
+thread_local! {
+	static THREAD_LANGUAGE: Cell<Option<UiLanguage>> = const { Cell::new(None) };
+}
+
 /// Return the active UI display language.
 pub fn current_language() -> UiLanguage {
-	UiLanguage::from_u8(CURRENT_LANGUAGE.load(Ordering::Relaxed))
+	THREAD_LANGUAGE.with(|cell| {
+		cell.get().unwrap_or_else(|| {
+			UiLanguage::from_u8(
+				CURRENT_LANGUAGE.load(Ordering::Relaxed),
+			)
+		})
+	})
 }
 
 /// Update the active UI display language at runtime.
 pub fn set_current_language(language: UiLanguage) {
+	THREAD_LANGUAGE.with(|cell| cell.set(Some(language)));
+	#[cfg(not(test))]
 	CURRENT_LANGUAGE.store(language.to_u8(), Ordering::Relaxed);
 }
 

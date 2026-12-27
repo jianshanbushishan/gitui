@@ -200,11 +200,15 @@ pub fn get_branches_info(
 					.as_ref()
 					.and_then(|u| u.get().peel_to_commit().ok())
 					.and_then(|uc| {
-						repo.graph_ahead_behind(
-							top_commit.id(),
-							uc.id(),
-						)
-						.ok()
+						if top_commit.id() == uc.id() {
+							Some((0, 0))
+						} else {
+							repo.graph_ahead_behind(
+								top_commit.id(),
+								uc.id(),
+							)
+							.ok()
+						}
 					});
 				let upstream_branch = upstream_res.and_then(|upstream| {
 					bytes2string(upstream.get().name_bytes())
@@ -349,9 +353,15 @@ pub fn config_is_pull_rebase(repo_path: &RepoPath) -> Result<bool> {
 	let config = repo.config()?;
 
 	if let Ok(rebase) = config.get_entry("pull.rebase") {
-		let value =
-			rebase.value().map(String::from).unwrap_or_default();
-		return Ok(value == "true");
+		let value = rebase
+			.value()
+			.map(str::trim)
+			.unwrap_or_default()
+			.to_ascii_lowercase();
+		return Ok(matches!(
+			value.as_str(),
+			"true" | "yes" | "on" | "1" | "merges" | "interactive" | "preserve"
+		));
 	}
 
 	Ok(false)

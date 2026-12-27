@@ -267,8 +267,46 @@ impl HookPaths {
 	}
 }
 
+fn resolve_shell() -> OsString {
+	#[cfg(windows)]
+	{
+		if let Some(paths) = std::env::var_os("PATH") {
+			for dir in std::env::split_paths(&paths) {
+				let sh = dir.join("sh.exe");
+				if sh.is_file() {
+					return sh.into_os_string();
+				}
+				let git = dir.join("git.exe");
+				if git.is_file() {
+					if let Some(parent) = dir.parent() {
+						let candidate =
+							parent.join("usr").join("bin").join("sh.exe");
+						if candidate.is_file() {
+							return candidate.into_os_string();
+						}
+					}
+				}
+			}
+		}
+		for fallback in [
+			r"C:\Program Files\Git\usr\bin\sh.exe",
+			r"C:\Program Files (x86)\Git\usr\bin\sh.exe",
+		] {
+			let p = Path::new(fallback);
+			if p.is_file() {
+				return p.as_os_str().to_os_string();
+			}
+		}
+		OsString::from("sh")
+	}
+	#[cfg(not(windows))]
+	{
+		OsString::from("/bin/sh")
+	}
+}
+
 fn sh_command() -> Command {
-	let mut command = Command::new(gix_path::env::shell());
+	let mut command = Command::new(resolve_shell());
 
 	if cfg!(windows) {
 		// This call forces Command to handle the Path environment correctly on windows,

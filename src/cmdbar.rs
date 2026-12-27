@@ -1,12 +1,14 @@
 use crate::{
-	components::CommandInfo, i18n::tr, keys::SharedKeyConfig, strings,
+	components::{format_command_spans, CommandInfo, CommandText},
+	i18n::tr,
+	keys::SharedKeyConfig,
+	strings,
 	ui::style::SharedTheme,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
-	layout::{Alignment, Position, Rect},
+	layout::{Position, Rect},
 	text::{Line, Span},
-	widgets::Paragraph,
 	Frame,
 };
 use std::cell::Cell;
@@ -23,11 +25,7 @@ pub struct PrimaryCta {
 enum DrawListEntry {
 	LineBreak,
 	Splitter,
-	Command(Command),
-}
-
-struct Command {
-	txt: String,
+	Command(CommandText),
 }
 
 /// helper to be used while drawing
@@ -54,25 +52,12 @@ impl CommandBar {
 		theme: SharedTheme,
 		key_config: SharedKeyConfig,
 	) -> Self {
-		let hint =
-			key_config.get_hint(key_config.keys.cmd_bar_toggle);
-		let more_str = format!("more [{hint}]");
-		let less_str = format!("less [{hint}]");
-		let more_width = u16::try_from(
-			more_str.width().max(less_str.width()).saturating_add(1),
-		)
-		.unwrap_or(9);
-		let more_line =
-			Self::build_styled_line(&theme, &more_str);
-		let less_line =
-			Self::build_styled_line(&theme, &less_str);
-
-		Self {
+		let mut bar = Self {
 			draw_list: Vec::new(),
 			rendered_lines: Vec::new(),
-			more_width,
-			more_line,
-			less_line,
+			more_width: 9,
+			more_line: Line::default(),
+			less_line: Line::default(),
 			cmd_infos: Vec::new(),
 			primary_cta: None,
 			loading_hint: None,
@@ -83,34 +68,42 @@ impl CommandBar {
 			expandable: false,
 			expanded: false,
 			more_rect: Cell::new(None),
+		};
+		bar.refresh_locale();
+		bar
+	}
+
+	pub fn refresh_locale(&mut self) {
+		let hint = self
+			.key_config
+			.get_hint(self.key_config.keys.cmd_bar_toggle);
+		let more_label = tr("more", "更多");
+		let less_label = tr("less", "收起");
+		let more_w = more_label.width().max(less_label.width())
+			+ hint.width()
+			+ 4;
+		self.more_width = u16::try_from(more_w).unwrap_or(9);
+		self.more_line = Line::from(format_command_spans(
+			more_label,
+			&hint,
+			self.theme.commandbar_label(),
+			self.theme.commandbar_key(),
+		));
+		self.less_line = Line::from(format_command_spans(
+			less_label,
+			&hint,
+			self.theme.commandbar_label(),
+			self.theme.commandbar_key(),
+		));
+		if self.width > 0 {
+			self.refresh_list(self.width);
+		} else {
+			self.rebuild_rendered_lines();
 		}
 	}
 
-	fn build_styled_line(
-		theme: &SharedTheme,
-		txt: &str,
-	) -> Line<'static> {
-		if let Some(bracket_idx) = txt.rfind('[') {
-			if txt.ends_with(']') {
-				let (label, key_part) = txt.split_at(bracket_idx);
-				let mut spans = Vec::with_capacity(2);
-				if !label.is_empty() {
-					spans.push(Span::styled(
-						label.to_owned(),
-						theme.commandbar_label(),
-					));
-				}
-				spans.push(Span::styled(
-					key_part.to_owned(),
-					theme.commandbar_key(),
-				));
-				return Line::from(spans);
-			}
-		}
-		Line::from(vec![Span::styled(
-			txt.to_owned(),
-			theme.commandbar_label(),
-		)])
+	pub fn refresh_theme(&mut self) {
+		self.refresh_locale();
 	}
 
 	fn cta_display_text(cta: &PrimaryCta) -> String {
@@ -204,9 +197,8 @@ impl CommandBar {
 				line_width = needed;
 			}
 
-			self.draw_list.push(DrawListEntry::Command(Command {
-				txt: c.text.name.clone(),
-			}));
+			self.draw_list
+				.push(DrawListEntry::Command(c.text.clone()));
 		}
 
 		self.expandable = lines > 1;
@@ -269,29 +261,12 @@ impl CommandBar {
 			}
 			for c in c_arr {
 				match c {
-					DrawListEntry::Command(c) => {
-						let txt = c.txt.as_str();
-						if let Some(bracket_idx) = txt.rfind('[') {
-							if txt.ends_with(']') {
-								let (label, key_part) =
-									txt.split_at(bracket_idx);
-								if !label.is_empty() {
-									spans.push(Span::styled(
-										label.to_owned(),
-										label_style,
-									));
-								}
-								spans.push(Span::styled(
-									key_part.to_owned(),
-									key_style,
-								));
-								continue;
-							}
-						}
-						spans.push(Span::styled(
-							txt.to_owned(),
+					DrawListEntry::Command(cmd) => {
+						cmd.push_styled_spans(
+							&mut spans,
 							label_style,
-						));
+							key_style,
+						);
 					}
 					DrawListEntry::LineBreak => {}
 					DrawListEntry::Splitter => {
@@ -369,10 +344,10 @@ impl CommandBar {
 			return;
 		}
 
-		f.render_widget(
-			Paragraph::new(self.rendered_lines.clone())
-				.alignment(Alignment::Left),
+		crate::ui::render_lines(
+			f.buffer_mut(),
 			r,
+			&self.rendered_lines,
 		);
 
 		if self.expandable {
@@ -385,13 +360,25 @@ impl CommandBar {
 			self.more_rect.set(Some(more_r));
 
 			let line = if self.expanded {
-				self.less_line.clone()
+				&self.less_line
 			} else {
-				self.more_line.clone()
+				&self.more_line
 			};
-			f.render_widget(
-				Paragraph::new(line).alignment(Alignment::Right),
-				more_r,
+			let line_w = u16::try_from(line.width())
+				.unwrap_or(more_r.width)
+				.min(more_r.width);
+			let right_r = Rect::new(
+				more_r.x.saturating_add(
+					more_r.width.saturating_sub(line_w),
+				),
+				more_r.y,
+				line_w,
+				more_r.height,
+			);
+			crate::ui::render_lines(
+				f.buffer_mut(),
+				right_r,
+				std::iter::once(line),
 			);
 		} else {
 			self.more_rect.set(None);

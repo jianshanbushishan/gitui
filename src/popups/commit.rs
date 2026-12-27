@@ -68,7 +68,41 @@ enum CommitJobOutcome {
 	Error(String),
 }
 
-type AiGenerationResult = Result<(String, String)>;
+enum AiOutcome {
+	Ready(String),
+	StagedDiffChanged,
+}
+
+type AiGenerationResult = Result<AiOutcome>;
+
+fn run_ai_generation_worker(
+	repo: &asyncgit::sync::RepoPath,
+	command: &crate::options::AiCommitCommand,
+	current_id: &AtomicU64,
+	id: u64,
+) -> AiGenerationResult {
+	let diff = asyncgit::sync::diff::get_staged_diff_for_ai(repo)?;
+	let workdir = asyncgit::sync::utils::repo_work_dir(repo)?;
+	let recent_messages =
+		sync::get_recent_commit_messages(repo, AI_COMMIT_HISTORY_LENGTH)?;
+	let input = ai_commit::build_input(&diff, &recent_messages);
+	let message = ai_commit::run(
+		command,
+		std::path::Path::new(&workdir),
+		&input,
+		|| current_id.load(Ordering::Relaxed) != id,
+	)?;
+	// Verify staged diff freshness on the worker thread so the UI thread
+	// never blocks running a full-index libgit2 diff.
+	let outcome = match asyncgit::sync::diff::get_staged_diff_for_ai(repo)
+	{
+		std::result::Result::Ok(current) if current == diff => {
+			AiOutcome::Ready(message)
+		}
+		_ => AiOutcome::StagedDiffChanged,
+	};
+	Ok(outcome)
+}
 
 struct AiGeneration {
 	id: u64,
@@ -274,30 +308,12 @@ impl CommitPopup {
 		thread::Builder::new()
 			.name("gitui-ai-commit".to_owned())
 			.spawn(move || {
-				let result = (|| {
-					let diff =
-						asyncgit::sync::diff::get_staged_diff_for_ai(
-							&repo,
-						)?;
-					let workdir =
-						asyncgit::sync::utils::repo_work_dir(&repo)?;
-					let recent_messages =
-						sync::get_recent_commit_messages(
-							&repo,
-							AI_COMMIT_HISTORY_LENGTH,
-						)?;
-					let input = ai_commit::build_input(
-						&diff,
-						&recent_messages,
-					);
-					let message = ai_commit::run(
-						&command,
-						std::path::Path::new(&workdir),
-						&input,
-						|| current_id.load(Ordering::Relaxed) != id,
-					)?;
-					Ok((diff, message))
-				})();
+				let result = run_ai_generation_worker(
+					&repo,
+					&command,
+					&current_id,
+					id,
+				);
 				if current_id.load(Ordering::Relaxed) == id {
 					if let std::result::Result::Ok(mut slot) =
 						result_slot.lock()
@@ -356,60 +372,48 @@ impl CommitPopup {
 		}
 		self.input.set_title(strings::commit_title());
 		match finished.result {
-			std::result::Result::Ok((diff, message)) => {
+			std::result::Result::Ok(AiOutcome::Ready(message)) => {
 				if self.input.get_text() != finished.initial_input {
 					self.queue.push(InternalEvent::ShowWarningToast(
-						"Commit draft edited while AI ran; suggestion discarded."
-							.to_owned(),
+						crate::i18n::tr(
+							"Commit draft edited while AI ran; suggestion discarded.",
+							"AI 生成期间草稿已修改，已丢弃建议。",
+						)
+						.to_owned(),
 					));
 					return;
 				}
-				match asyncgit::sync::diff::get_staged_diff_for_ai(
-					&self.repo.borrow(),
-				) {
-					std::result::Result::Ok(current)
-						if current == diff =>
-					{
-						let prev_is_ai = self
-							.ai_generated_text
-							.as_deref()
-							== Some(finished.initial_input.as_str());
-						if !finished.initial_input.trim().is_empty()
-							&& !prev_is_ai
-						{
-							self.ai_previous_draft =
-								Some(finished.initial_input);
-						}
-						self.ai_generated_text =
-							Some(message.clone());
-						self.input.set_text(message);
-						self.persist_draft();
-						let gen_hint = self.key_config.get_hint(
-							self.key_config
-								.keys
-								.generate_commit_message,
-						);
-						let toast = if self.ai_previous_draft.is_some()
-						{
-							format!(
-								"AI draft ready · [^z] undo · [{gen_hint}] regen"
-							)
-						} else {
-							format!(
-								"AI draft ready · [{gen_hint}] regenerate"
-							)
-						};
-						self.queue.push(InternalEvent::ShowToast(
-							toast,
-						));
-					}
-					_ => self.queue.push(
-						InternalEvent::ShowWarningToast(
-							"Staged changes changed while AI ran; suggestion discarded."
-								.to_owned(),
-						),
-					),
+				let prev_is_ai = self.ai_generated_text.as_deref()
+					== Some(finished.initial_input.as_str());
+				if !finished.initial_input.trim().is_empty()
+					&& !prev_is_ai
+				{
+					self.ai_previous_draft =
+						Some(finished.initial_input);
 				}
+				self.ai_generated_text = Some(message.clone());
+				self.input.set_text(message);
+				self.persist_draft();
+				let gen_hint = self.key_config.get_hint(
+					self.key_config.keys.generate_commit_message,
+				);
+				let toast = if self.ai_previous_draft.is_some() {
+					format!(
+						"AI draft ready · [^z] undo · [{gen_hint}] regen"
+					)
+				} else {
+					format!("AI draft ready · [{gen_hint}] regenerate")
+				};
+				self.queue.push(InternalEvent::ShowToast(toast));
+			}
+			std::result::Result::Ok(AiOutcome::StagedDiffChanged) => {
+				self.queue.push(InternalEvent::ShowWarningToast(
+					crate::i18n::tr(
+						"Staged changes changed while AI ran; suggestion discarded.",
+						"AI 生成期间暂存区已变化，已丢弃建议。",
+					)
+					.to_owned(),
+				));
 			}
 			Err(error) => {
 				self.queue.push(InternalEvent::ShowErrorMsg(
@@ -437,6 +441,7 @@ impl CommitPopup {
 			} => {
 				self.options.borrow_mut().add_commit_msg(&raw_msg);
 				self.commit_msg_history_idx = 0;
+				self.verify = true;
 				self.hide();
 				if is_reword {
 					self.queue.push(InternalEvent::TabSwitchStatus);
@@ -484,8 +489,8 @@ impl CommitPopup {
 
 	///
 	pub fn update(&mut self) {
-		self.git_branch_name.lookup().ok();
 		if self.is_visible() {
+			self.git_branch_name.lookup().ok();
 			self.has_head =
 				sync::get_head(&self.repo.borrow()).is_ok();
 		}
@@ -773,7 +778,6 @@ impl CommitPopup {
 		}
 		let raw_msg = self.input.get_text().to_string();
 		let verify = self.verify;
-		self.verify = true;
 		let mode = self.mode;
 		let merge_ids = self.merge_ids.clone();
 		let repo = self.repo.borrow().clone();
@@ -913,17 +917,10 @@ impl CommitPopup {
 		if matches!(self.mode, Mode::Normal) {
 			let text = self.input.get_text().to_string();
 			let cursor = self.input.cursor();
-			let mut opts = self.options.borrow_mut();
-			opts.set_commit_draft(if text.is_empty() {
-				None
-			} else {
-				Some(text)
-			});
-			// set_commit_draft(None) already clears the cursor; only
-			// set it when there's a draft to attach it to.
-			if opts.commit_draft().is_some() {
-				opts.set_commit_draft_cursor(cursor);
-			}
+			self.options.borrow_mut().set_commit_draft_with_cursor(
+				if text.is_empty() { None } else { Some(text) },
+				cursor,
+			);
 		}
 	}
 
@@ -982,6 +979,7 @@ impl CommitPopup {
 		}
 
 		self.mode = Mode::Normal;
+		self.git_branch_name.lookup().ok();
 		self.has_head = sync::get_head(&self.repo.borrow()).is_ok();
 
 		let repo_state = sync::repo_state(&self.repo.borrow())?;
@@ -1568,16 +1566,18 @@ impl Component for CommitPopup {
 					} else if e.code == KeyCode::Char('z')
 						&& e.modifiers == KeyModifiers::CONTROL
 						&& self.ai_previous_draft.is_some()
+						&& !self.commit_pending
 					{
 						self.undo_ai_replacement()
 					} else if key_match(
 						e,
 						self.key_config.keys.generate_commit_message,
-					) && self
-						.options
-						.borrow()
-						.ai_commit_backend()
-						!= AiCommitBackend::Disabled
+					) && !self.commit_pending
+						&& self
+							.options
+							.borrow()
+							.ai_commit_backend()
+							!= AiCommitBackend::Disabled
 					{
 						try_or_popup!(
 							self,
@@ -1602,7 +1602,8 @@ impl Component for CommitPopup {
 					} else if key_match(
 						e,
 						self.key_config.keys.open_commit_editor,
-					) {
+					) && !self.commit_pending
+					{
 						self.queue.push(
 							InternalEvent::OpenExternalEditor(
 								None, None,
@@ -1614,7 +1615,8 @@ impl Component for CommitPopup {
 					} else if key_match(
 						e,
 						self.key_config.keys.commit_history_next,
-					) {
+					) && !self.commit_pending
+					{
 						if let Some(msg) = self
 							.options
 							.borrow()
@@ -1627,7 +1629,8 @@ impl Component for CommitPopup {
 					} else if key_match(
 						e,
 						self.key_config.keys.toggle_signoff,
-					) {
+					) && !self.commit_pending
+					{
 						self.signoff_commit();
 						true
 					} else {
@@ -1653,6 +1656,17 @@ impl Component for CommitPopup {
 
 				// stop key event propagation
 				return Ok(EventState::Consumed);
+			} else if matches!(ev, Event::Paste(_)) {
+				if !self.commit_pending && !self.conventional_picker_open
+				{
+					self.input.event(ev)?;
+				}
+				return Ok(EventState::Consumed);
+			}
+			// Swallow mouse events while commit modal is visible so background
+			// tabs cannot receive clicks through the modal.
+			if matches!(ev, Event::Mouse(_)) {
+				return Ok(EventState::Consumed);
 			}
 		}
 
@@ -1664,7 +1678,7 @@ impl Component for CommitPopup {
 	}
 
 	fn is_input_mode(&self) -> bool {
-		self.input.is_input_mode() && !self.conventional_picker_open
+		self.input.is_input_mode()
 	}
 
 	fn hide(&mut self) {
@@ -1708,16 +1722,13 @@ mod ai_tests {
 		(dir, repo, popup, diff)
 	}
 
-	fn finish(popup: &mut CommitPopup, diff: String) {
+	fn finish_outcome(popup: &mut CommitPopup, outcome: AiOutcome) {
 		popup.ai_generation.store(1, Ordering::Relaxed);
 		popup.ai_pending = true;
 		*popup.ai_result.lock().unwrap() = Some(AiGeneration {
 			id: 1,
 			initial_input: String::new(),
-			result: std::result::Result::Ok((
-				diff,
-				"Summarize staged change".to_owned(),
-			)),
+			result: std::result::Result::Ok(outcome),
 		});
 		popup.update_async(AsyncNotification::App(
 			AsyncAppNotification::AiCommitMessage,
@@ -1726,8 +1737,11 @@ mod ai_tests {
 
 	#[test]
 	fn generated_message_becomes_an_editable_draft() {
-		let (_dir, _repo, mut popup, diff) = staged_popup();
-		finish(&mut popup, diff);
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
+		finish_outcome(
+			&mut popup,
+			AiOutcome::Ready("Summarize staged change".to_owned()),
+		);
 		assert_eq!(popup.input.get_text(), "Summarize staged change");
 		assert_eq!(
 			popup.options.borrow().commit_draft().map(String::as_str),
@@ -1737,27 +1751,25 @@ mod ai_tests {
 
 	#[test]
 	fn staged_change_during_generation_discards_result() {
-		let (dir, repo, mut popup, diff) = staged_popup();
-		std::fs::write(dir.path().join("change.txt"), "second\n")
-			.unwrap();
-		let mut index = repo.index().unwrap();
-		index.add_path(Path::new("change.txt")).unwrap();
-		index.write().unwrap();
-		finish(&mut popup, diff);
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
+		finish_outcome(&mut popup, AiOutcome::StagedDiffChanged);
 		assert!(popup.input.get_text().is_empty());
 	}
 
 	#[test]
 	fn input_change_during_generation_discards_result() {
-		let (_dir, _repo, mut popup, diff) = staged_popup();
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
 		popup.input.set_text("My draft".to_owned());
-		finish(&mut popup, diff);
+		finish_outcome(
+			&mut popup,
+			AiOutcome::Ready("Summarize staged change".to_owned()),
+		);
 		assert_eq!(popup.input.get_text(), "My draft");
 	}
 
 	#[test]
 	fn ai_replacement_supports_undo_and_spinner_animation() {
-		let (_dir, _repo, mut popup, diff) = staged_popup();
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
 		popup.input.set_text("Manual draft".to_owned());
 		popup.ai_generation.store(1, Ordering::Relaxed);
 		popup.ai_pending = true;
@@ -1767,8 +1779,7 @@ mod ai_tests {
 		*popup.ai_result.lock().unwrap() = Some(AiGeneration {
 			id: 1,
 			initial_input: "Manual draft".to_owned(),
-			result: std::result::Result::Ok((
-				diff,
+			result: std::result::Result::Ok(AiOutcome::Ready(
 				"AI generated commit".to_owned(),
 			)),
 		});
@@ -1802,7 +1813,8 @@ mod ai_tests {
 			)))
 			.unwrap();
 		assert!(popup.conventional_picker_open);
-		assert!(!popup.is_input_mode());
+		// Picker keeps input mode active so pressing `q` cannot quit the app.
+		assert!(popup.is_input_mode());
 
 		popup
 			.event(&Event::Key(crossterm::event::KeyEvent::new(

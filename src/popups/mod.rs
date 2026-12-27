@@ -5,6 +5,7 @@ mod command_palette;
 mod commit;
 mod compare_commits;
 mod confirm;
+mod conflict_resolver;
 mod content_search;
 mod copy_path;
 mod create_branch;
@@ -44,6 +45,7 @@ pub use command_palette::{
 pub use commit::CommitPopup;
 pub use compare_commits::CompareCommitsPopup;
 pub use confirm::ConfirmPopup;
+pub use conflict_resolver::ConflictResolverPopup;
 pub use content_search::ContentSearchPopup;
 pub use copy_path::CopyPathPopup;
 pub use create_branch::CreateBranchPopup;
@@ -58,7 +60,7 @@ pub use inspect_commit::{InspectCommitOpen, InspectCommitPopup};
 pub use lfs::file_details as lfs_file_details;
 pub use lfs::LfsPopup;
 pub use lfs_progress::draw_lfs_progress;
-pub use log_search::LogSearchPopupPopup;
+pub use log_search::LogSearchPopup;
 pub use msg::MsgPopup;
 pub use options::{AppOption, OptionsPopup};
 pub use pull::PullPopup;
@@ -69,7 +71,7 @@ pub use rename_branch::RenameBranchPopup;
 pub use rename_remote::RenameRemotePopup;
 pub use reset::ResetPopup;
 pub use revision_files::{FileTreeOpen, RevisionFilesPopup};
-pub use stashmsg::StashMsgPopup;
+pub use stashmsg::{StashMsgPopup, StashingOptions};
 pub use submodules::SubmodulesListPopup;
 pub use tag_commit::TagCommitPopup;
 pub use taglist::TagListPopup;
@@ -165,13 +167,7 @@ fn render_popup<'a, T>(
 /// `max_width` display cells. Wide graphemes (CJK, emoji) that do not fit at
 /// the end of a line are moved to the next line; if a single grapheme is
 /// wider than `max_width`, it is dropped (mirroring `Buffer::set_stringn`).
-///
-/// Note: `components::async_delta::wrap_line` does a similar job but iterates
-/// by `char` instead of grapheme. We keep this separate copy because
-/// grapheme-based splitting is correct for ZWJ emoji sequences (which a
-/// `char` walk would split mid-cluster); popups render short user-facing
-/// strings where that distinction matters more than the diff path's
-/// reuse-coverage.
+/// Grapheme-based splitting preserves ZWJ emoji clusters cleanly.
 #[cfg(test)]
 fn wrap_line<'a>(
 	line: &'a Line<'a>,

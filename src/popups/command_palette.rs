@@ -50,7 +50,10 @@ pub enum PaletteAction {
 	Submodules,
 	Lfs,
 	Options,
+	CycleTheme,
 	ToggleLanguage,
+	ResolveConflicts,
+	GotoLine,
 	Help,
 	ToggleDiffMode,
 	ToggleDiffZoom,
@@ -198,6 +201,16 @@ impl CommandPalettePopup {
 		}
 	}
 
+	pub fn refresh_locale(&mut self) {
+		self.input.set_default_msg(
+			tr(
+				"Type a command (EN / 中文)…",
+				"输入命令关键词（支持中英文）…",
+			)
+			.to_owned(),
+		);
+	}
+
 	#[allow(clippy::too_many_lines)]
 	fn build_items(kc: &SharedKeyConfig) -> Vec<PaletteItem> {
 		vec![
@@ -310,6 +323,15 @@ impl CommandPalettePopup {
 				PaletteAction::TabStashes,
 			),
 			PaletteItem::new(
+				"Switch theme preset (Auto / Dark / Light / High Contrast / Custom)",
+				"切换界面主题（自动 / 深色 / 浅色 / 高对比度 / 自定义）",
+				"Options",
+				"设置",
+				"theme dark light high contrast auto custom palette 主题 深色 浅色",
+				format!("[{}]", kc.get_hint(kc.keys.open_options)),
+				PaletteAction::CycleTheme,
+			),
+			PaletteItem::new(
 				"Toggle UI language (EN / 中文)",
 				"切换界面语言（English / 简体中文）",
 				"Options",
@@ -418,11 +440,29 @@ impl CommandPalettePopup {
 				PaletteAction::ToggleDiffZoom,
 			),
 			PaletteItem::new(
-				"Toggle diff mode (delta side-by-side / unified)",
-				"切换差异模式（并排 / 单栏）",
+				"Resolve merge/rebase conflicts",
+				"打开冲突解决助手",
+				"Git",
+				"冲突",
+				"conflict merge rebase ours theirs resolve 冲突 合并 变基",
+				"[R]".to_owned(),
+				PaletteAction::ResolveConflicts,
+			),
+			PaletteItem::new(
+				"Go to line number",
+				"跳转到指定行号",
+				"Search",
+				"跳转",
+				"goto line jump number 行号 跳转",
+				format!("[{}]", kc.get_hint(kc.keys.goto_line)),
+				PaletteAction::GotoLine,
+			),
+			PaletteItem::new(
+				"Toggle diff mode (native side-by-side / unified)",
+				"切换差异模式（原生双栏并排 / 单栏）",
 				"View",
 				"视图",
-				"差异模式 双栏 单栏 diff mode delta unified",
+				"差异模式 双栏 单栏 diff mode side by side unified",
 				format!("[{}]", kc.get_hint(kc.keys.diff_mode_toggle)),
 				PaletteAction::ToggleDiffMode,
 			),
@@ -859,36 +899,50 @@ impl Component for CommandPalettePopup {
 		}
 
 		if let Event::Key(key) = event {
+			let non_text = crate::keys::is_non_text_key(key);
 			if key_match(key, self.key_config.keys.exit_popup) {
 				self.hide();
 				return Ok(EventState::Consumed);
 			} else if key_match(key, self.key_config.keys.enter) {
 				self.execute_selected();
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.move_down)
-				|| key_match(key, self.key_config.keys.popup_down)
+			} else if (non_text
+				&& (key_match(key, self.key_config.keys.move_down)
+					|| key_match(
+						key,
+						self.key_config.keys.popup_down,
+					)))
 				|| (key.code == KeyCode::Char('n')
 					&& key.modifiers == KeyModifiers::CONTROL)
 			{
 				self.move_selection(ScrollType::Down);
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.move_up)
-				|| key_match(key, self.key_config.keys.popup_up)
+			} else if (non_text
+				&& (key_match(key, self.key_config.keys.move_up)
+					|| key_match(key, self.key_config.keys.popup_up)))
 				|| (key.code == KeyCode::Char('p')
 					&& key.modifiers == KeyModifiers::CONTROL)
 			{
 				self.move_selection(ScrollType::Up);
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.page_down) {
+			} else if non_text
+				&& key_match(key, self.key_config.keys.page_down)
+			{
 				self.move_selection(ScrollType::PageDown);
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.page_up) {
+			} else if non_text
+				&& key_match(key, self.key_config.keys.page_up)
+			{
 				self.move_selection(ScrollType::PageUp);
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.home) {
+			} else if non_text
+				&& key_match(key, self.key_config.keys.home)
+			{
 				self.move_selection(ScrollType::Home);
 				return Ok(EventState::Consumed);
-			} else if key_match(key, self.key_config.keys.end) {
+			} else if non_text
+				&& key_match(key, self.key_config.keys.end)
+			{
 				self.move_selection(ScrollType::End);
 				return Ok(EventState::Consumed);
 			}

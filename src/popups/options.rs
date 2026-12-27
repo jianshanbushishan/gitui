@@ -2,8 +2,8 @@ use crate::{
 	app::Environment,
 	components::{
 		string_width_align, visibility_blocking, CommandBlocking,
-		CommandInfo, Component, DiffComponent, DiffMode,
-		DrawableComponent, EventState, VerticalScroll,
+		CommandInfo, Component, DiffMode, DrawableComponent,
+		EventState, VerticalScroll,
 	},
 	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
@@ -33,6 +33,7 @@ pub enum AppOption {
 	DiffInterhunkLines,
 	ExternalDiffTool,
 	AiCommitBackend,
+	ThemePreset,
 	UiLanguage,
 	MouseSupport,
 	StatusLeftRatio,
@@ -41,7 +42,7 @@ pub enum AppOption {
 }
 
 impl AppOption {
-	const ORDER: [Self; 12] = [
+	const ORDER: [Self; 13] = [
 		Self::StatusShowUntracked,
 		Self::DiffMode,
 		Self::DiffIgnoreWhitespaces,
@@ -49,6 +50,7 @@ impl AppOption {
 		Self::DiffInterhunkLines,
 		Self::ExternalDiffTool,
 		Self::AiCommitBackend,
+		Self::ThemePreset,
 		Self::UiLanguage,
 		Self::MouseSupport,
 		Self::StatusLeftRatio,
@@ -63,8 +65,8 @@ impl AppOption {
 				"未追踪文件显示策略：Gitconfig / No / Normal / All。",
 			),
 			Self::DiffMode => tr(
-				"Switch between Unified diff and delta Side-by-side.",
-				"切换单栏 Unified 或双栏 delta Side-by-side 差异视图。",
+				"Switch between Unified and native Side-by-side diff.",
+				"在单栏 Unified 与原生双栏并排差异视图间切换。",
 			),
 			Self::DiffIgnoreWhitespaces => tr(
 				"Ignore whitespace-only changes in diffs.",
@@ -85,6 +87,10 @@ impl AppOption {
 			Self::AiCommitBackend => tr(
 				"Backend for [Ctrl+g] in Commit popup to draft messages.",
 				"提交弹窗内按 [Ctrl+g] 生成提交说明的 AI 后端。",
+			),
+			Self::ThemePreset => tr(
+				"Switch UI & syntax theme live without restart.",
+				"实时切换界面与语法主题（深色/浅色/高对比/自定义）。",
 			),
 			Self::UiLanguage => tr(
 				"Switch UI display language between English and Chinese.",
@@ -143,25 +149,21 @@ impl OptionsPopup {
 	}
 
 	fn tool_status_line(&self) -> Line<'static> {
-		let delta = if DiffComponent::is_delta_available() {
-			"✓ delta"
-		} else {
-			"✗ delta"
-		};
-		let bat = if ui::bat_available() {
-			"✓ bat"
-		} else {
-			"✗ bat"
-		};
 		let pi = if Self::is_pi_available() {
 			"✓ pi"
 		} else {
 			"✗ pi"
 		};
 		Line::from(vec![
-			Span::styled("Tools: ", self.theme.text(false, false)),
 			Span::styled(
-				format!("{delta}  {bat}  {pi}"),
+				tr("Engine: ", "渲染引擎："),
+				self.theme.text(false, false),
+			),
+			Span::styled(
+				format!(
+					"{}  {pi}",
+					tr("✓ native diff/syntax", "✓ 原生差异/语法高亮")
+				),
 				self.theme.text(false, false),
 			),
 		])
@@ -177,74 +179,89 @@ impl OptionsPopup {
 
 	#[allow(clippy::too_many_lines)]
 	fn add_status(&self, txt: &mut Vec<Line>, width: u16) {
-		self.add_header(txt, "Status");
+		self.add_header(txt, tr("Status", "变更状态"));
 		self.add_entry(
 			txt,
 			width,
-			"Show untracked",
+			tr("Show untracked", "未追踪文件"),
 			match self.options.borrow().status_show_untracked() {
-				None => "Gitconfig",
-				Some(ShowUntrackedFilesConfig::No) => "No",
-				Some(ShowUntrackedFilesConfig::Normal) => "Normal",
-				Some(ShowUntrackedFilesConfig::All) => "All",
+				None => tr("Gitconfig", "跟随 Git 配置"),
+				Some(ShowUntrackedFilesConfig::No) => tr("No", "隐藏"),
+				Some(ShowUntrackedFilesConfig::Normal) => {
+					tr("Normal", "常规")
+				}
+				Some(ShowUntrackedFilesConfig::All) => tr("All", "全部"),
 			},
 			self.is_select(AppOption::StatusShowUntracked),
 		);
 		txt.push(Line::default());
 
 		let diff = self.options.borrow().diff_options();
-		self.add_header(txt, "Diff");
+		self.add_header(txt, tr("Diff", "差异对比"));
 		self.add_entry(
 			txt,
 			width,
-			"Mode",
+			tr("Mode", "视图模式"),
 			match self.options.borrow().diff_mode() {
-				DiffMode::Unified => "Unified",
-				DiffMode::DeltaSideBySide => "Side by side (delta)",
+				DiffMode::Unified => tr("Unified", "单栏 Unified"),
+				DiffMode::SideBySide => {
+					tr("Side by side", "双栏并排")
+				}
 			},
 			self.is_select(AppOption::DiffMode),
 		);
 		self.add_entry(
 			txt,
 			width,
-			"Ignore whitespaces",
-			if diff.ignore_whitespace { "On" } else { "Off" },
+			tr("Ignore whitespaces", "忽略空白变更"),
+			if diff.ignore_whitespace {
+				tr("On", "开启")
+			} else {
+				tr("Off", "关闭")
+			},
 			self.is_select(AppOption::DiffIgnoreWhitespaces),
 		);
 		self.add_entry(
 			txt,
 			width,
-			"Context lines",
+			tr("Context lines", "上下文行数"),
 			&diff.context.to_string(),
 			self.is_select(AppOption::DiffContextLines),
 		);
 		self.add_entry(
 			txt,
 			width,
-			"Inter hunk lines",
+			tr("Inter hunk lines", "合并块间距"),
 			&diff.interhunk_lines.to_string(),
 			self.is_select(AppOption::DiffInterhunkLines),
 		);
 		self.add_entry(
 			txt,
 			width,
-			"External diff tool",
+			tr("External diff tool", "外部对比工具"),
 			self.options.borrow().external_diff_tool().label(),
 			self.is_select(AppOption::ExternalDiffTool),
 		);
 		txt.push(Line::default());
 
-		self.add_header(txt, "Commit / AI");
+		self.add_header(txt, tr("Commit / AI", "提交 / AI"));
 		self.add_entry(
 			txt,
 			width,
-			"AI Backend",
+			tr("AI Backend", "AI 后端"),
 			self.options.borrow().ai_commit_backend().label(),
 			self.is_select(AppOption::AiCommitBackend),
 		);
 		txt.push(Line::default());
 
 		self.add_header(txt, tr("Interface", "界面与交互"));
+		self.add_entry(
+			txt,
+			width,
+			tr("Theme", "界面主题"),
+			self.options.borrow().theme_preset().label(),
+			self.is_select(AppOption::ThemePreset),
+		);
 		self.add_entry(
 			txt,
 			width,
@@ -268,7 +285,7 @@ impl OptionsPopup {
 		self.add_entry(
 			txt,
 			width,
-			"Status split",
+			tr("Status split", "变更页分栏"),
 			&status_ratio,
 			self.is_select(AppOption::StatusLeftRatio),
 		);
@@ -277,7 +294,7 @@ impl OptionsPopup {
 		self.add_entry(
 			txt,
 			width,
-			"Log split",
+			tr("Log split", "历史页分栏"),
 			&log_ratio,
 			self.is_select(AppOption::LogLeftRatio),
 		);
@@ -286,7 +303,7 @@ impl OptionsPopup {
 		self.add_entry(
 			txt,
 			width,
-			"Detail split",
+			tr("Detail split", "详情页分栏"),
 			&detail_ratio,
 			self.is_select(AppOption::DetailLeftRatio),
 		);
@@ -447,6 +464,11 @@ impl OptionsPopup {
 					AiCommitBackend::ALL[(index + step) % count],
 				);
 			}
+			AppOption::ThemePreset => {
+				let mut options = self.options.borrow_mut();
+				let next = options.theme_preset().step(right);
+				options.set_theme_preset(next);
+			}
 			AppOption::UiLanguage => {
 				self.options.borrow_mut().toggle_ui_language();
 			}
@@ -477,20 +499,9 @@ impl OptionsPopup {
 
 	fn switch_diff_mode(&self) -> bool {
 		let next = match self.options.borrow().diff_mode() {
-			DiffMode::Unified => DiffMode::DeltaSideBySide,
-			DiffMode::DeltaSideBySide => DiffMode::Unified,
+			DiffMode::Unified => DiffMode::SideBySide,
+			DiffMode::SideBySide => DiffMode::Unified,
 		};
-
-		if next == DiffMode::DeltaSideBySide
-			&& !DiffComponent::is_delta_available()
-		{
-			self.queue.push(InternalEvent::ShowErrorMsg(
-				"delta not found. Install delta for enhanced diff preview."
-					.to_string(),
-			));
-			return false;
-		}
-
 		self.options.borrow_mut().set_diff_mode(next);
 		true
 	}

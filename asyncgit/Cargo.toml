@@ -4,7 +4,6 @@ version = "0.31.0"
 authors = ["extrawurst <mail@rusticorn.com>"]
 edition = "2021"
 description = "allow using git2 in a asynchronous context"
-homepage = "https://github.com/gitui-org/gitui"
 repository = "https://github.com/gitui-org/gitui"
 readme = "README.md"
 license = "MIT"
@@ -19,13 +18,6 @@ easy-cast = "0.5"
 fuzzy-matcher = "0.3"
 git2 = { version = "0.21", features = ["ssh", "https"] }
 git2-hooks = { path = "../git2-hooks", version = "0.7" }
-gix = { version = "0.86.0", default-features = false, features = [
-  "mailmap",
-  "max-performance",
-  "revision",
-  "sha1",
-  "status",
-] }
 log = "0.4"
 # git2 = { path = "../../extern/git2-rs", features = ["vendored-openssl"]}
 # git2 = { git="https://github.com/extrawurst/git2-rs.git", rev="fc13dcc", features = ["vendored-openssl"]}
@@ -48,7 +40,6 @@ libssh2-sys = { version = "0.3.2", features = ["openssl-on-win32"] }
 
 [dev-dependencies]
 env_logger = "0.11"
-invalidstring = { path = "../invalidstring", version = "0.1" }
 pretty_assertions = "1.4"
 serial_test = "3.3"
 

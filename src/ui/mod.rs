@@ -2,6 +2,7 @@ mod image;
 mod reflow;
 mod scrollbar;
 mod scrolllist;
+mod split_pane;
 mod stateful_paragraph;
 pub mod style;
 mod syntax_text;
@@ -14,11 +15,13 @@ pub use image::{
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 pub use scrollbar::{draw_scrollbar, Orientation};
 pub use scrolllist::{draw_list, draw_list_block};
+pub use split_pane::{SplitPane, SplitSlot};
 pub use stateful_paragraph::{
 	ParagraphState, ScrollPos, StatefulParagraph,
 };
 pub use syntax_text::{
-	bat_available, try_dir_listing, AsyncSyntaxJob, SyntaxText,
+	format_dir_listing, highlight_lines_sync, AsyncSyntaxJob,
+	SyntaxText,
 };
 pub use toast::Toast;
 
@@ -202,6 +205,64 @@ pub fn draw_split_handle(
 			}
 		}
 	}
+}
+
+/// Render a right-aligned validation warning along the bottom border of a
+/// single-line input dialog using terminal display width (CJK-safe).
+pub fn draw_input_warning(
+	f: &mut ratatui::Frame,
+	input_area: Rect,
+	msg: &str,
+	theme: &style::SharedTheme,
+) {
+	use unicode_width::UnicodeWidthStr;
+
+	if input_area.width < 4 || input_area.height == 0 {
+		return;
+	}
+	let msg_w = u16::try_from(msg.width()).unwrap_or(input_area.width);
+	let y = input_area.y + input_area.height.saturating_sub(1);
+	let offset = input_area.width.saturating_sub(msg_w + 1);
+	let rect = Rect::new(
+		input_area.x.saturating_add(offset),
+		y,
+		input_area.width.saturating_sub(offset + 1),
+		1,
+	);
+	let line = ratatui::text::Line::from(ratatui::text::Span::styled(
+		msg,
+		theme.text_danger(),
+	));
+	render_lines(f.buffer_mut(), rect, std::iter::once(&line));
+}
+
+/// Truncate `text` on the right with a trailing `…` to fit within
+/// `max_width` terminal display columns (CJK-width safe).
+pub fn truncate_display(text: &str, max_width: usize) -> String {
+	use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+	if text.width() <= max_width {
+		return text.to_owned();
+	}
+	if max_width == 0 {
+		return String::new();
+	}
+	if max_width == 1 {
+		return "…".to_owned();
+	}
+	let budget = max_width - 1;
+	let mut out = String::new();
+	let mut used = 0;
+	for ch in text.chars() {
+		let w = ch.width().unwrap_or(0);
+		if used + w > budget {
+			break;
+		}
+		out.push(ch);
+		used += w;
+	}
+	out.push('…');
+	out
 }
 
 /// Truncate `text` in the middle to fit within `max_width` terminal columns

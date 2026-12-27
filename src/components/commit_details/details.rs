@@ -85,12 +85,12 @@ impl DetailsComponent {
 				let text = message.clone().combine();
 				if crate::clipboard::copy_string(&text).is_err() {
 					self.queue.push(InternalEvent::ShowErrorMsg(
-						strings::POPUP_FAIL_COPY.to_string(),
+						strings::popup_fail_copy().to_string(),
 					));
 				} else {
 					self.queue.push(
 						InternalEvent::ShowInfoLabeledMsg(
-							strings::POPUP_SUCCESS_COPY.to_string(),
+							strings::popup_success_copy().to_string(),
 							strings::copy_success(&text),
 						),
 					);
@@ -114,11 +114,11 @@ impl DetailsComponent {
 				.join("\n");
 			if crate::clipboard::copy_string(&text).is_err() {
 				self.queue.push(InternalEvent::ShowErrorMsg(
-					strings::POPUP_FAIL_COPY.to_string(),
+					strings::popup_fail_copy().to_string(),
 				));
 			} else {
 				self.queue.push(InternalEvent::ShowInfoLabeledMsg(
-					strings::POPUP_SUCCESS_COPY.to_string(),
+					strings::popup_success_copy().to_string(),
 					strings::copy_success(&text),
 				));
 			}
