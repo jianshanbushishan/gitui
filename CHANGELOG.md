@@ -7,8 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.31.0] - 2026-11-24
+
+### Added
+* Git LFS workflows for staging, restoring, and checking out LFS files, with on-demand downloads and progress reporting.
+* Diff search, line numbers, word-level highlights in unified diffs, and navigation between changed files.
+* A command palette, searchable Help, pane resizing and zoom, and toast notifications.
+* Commit message length guides and a Conventional Commits type picker. The commit editor also remembers its draft and cursor position.
+* Branch sorting by last commit time, upstream and ahead/behind indicators, branch and tag filtering, and inline SVG previews.
+
 ### Changed
 * All Options popup settings are now shared across repositories and saved in the user configuration directory's `options.ron`. This includes untracked-file visibility, diff mode and settings, the external diff tool, and the AI commit backend. Saved choices override tool/backend defaults in `config.ron`; repository state retains only the last tab, commit message history, and draft. Old repository preferences are no longer read or migrated, so set your preferences once in Options after upgrading.
+* AI commit drafts can follow the style of recent commits, and Status refreshes avoid unnecessary repository and line-statistics work.
 
 ### Fixed
 * AI commit message generation accepts complete staged text patches larger than 64 KiB. Binary and non-UTF-8 files remain represented by paths; command timeout and output limits still apply.
