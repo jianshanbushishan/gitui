@@ -95,10 +95,6 @@ impl FilesTab {
 		self.files.goto_line(line);
 	}
 
-	pub fn start_goto_line(&self) -> bool {
-		self.files.start_goto_line()
-	}
-
 	pub fn refresh_theme(&mut self) {
 		self.files.refresh_theme();
 	}

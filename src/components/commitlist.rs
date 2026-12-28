@@ -1108,11 +1108,14 @@ impl Component for CommitList {
 		out: &mut Vec<CommandInfo>,
 		_force_all: bool,
 	) -> CommandBlocking {
-		out.push(CommandInfo::new(
-			strings::commands::scroll(&self.key_config),
-			self.selected_entry().is_some(),
-			true,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::scroll(&self.key_config),
+				self.selected_entry().is_some(),
+				true,
+			)
+			.hidden(),
+		);
 		out.push(CommandInfo::new(
 			strings::commands::commit_list_mark(
 				&self.key_config,
@@ -1162,6 +1165,36 @@ mod tests {
 				empty_hint: "No commits".to_owned(),
 			}
 		}
+	}
+
+	#[test]
+	fn light_theme_selected_commit_message_uses_selection_colors() {
+		use crate::ui::style::Theme;
+		use ratatui::buffer::Buffer;
+
+		let theme = Theme::default_light();
+		let mut list = CommitList::default();
+		list.theme.replace(theme.clone());
+		list.items.set_items(
+			0,
+			vec![CommitInfo {
+				message: "调整布局".into(),
+				time: 0,
+				author: "author".into(),
+				id: CommitId::default(),
+			}],
+			None,
+		);
+
+		let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 1));
+		buffer.set_line(0, 0, &list.get_text(1, 80)[0], 80);
+		let message = buffer
+			.content
+			.iter()
+			.find(|cell| cell.symbol() == "调")
+			.unwrap();
+		assert_eq!(Some(message.fg), theme.selection_fg());
+		assert_eq!(message.bg, theme.selection_bg());
 	}
 
 	#[test]

@@ -8,7 +8,7 @@ use crate::{
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
 	popups::{FileTreeOpen, InspectCommitOpen},
-	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
+	queue::{InternalEvent, Queue, StackablePopupOpen},
 	strings::{self, order},
 	try_or_popup,
 	ui::{style::SharedTheme, SplitPane, SplitSlot},
@@ -70,6 +70,7 @@ pub struct Revlog {
 	list: CommitList,
 	git_log: AsyncLog,
 	viewing_branch: Option<String>,
+	pending_select_commit: Option<CommitId>,
 	search: LogSearch,
 	git_tags: AsyncTags,
 	git_local_branches: AsyncSingleJob<AsyncBranchesJob>,
@@ -101,6 +102,7 @@ impl Revlog {
 			),
 			search: LogSearch::Off,
 			viewing_branch: None,
+			pending_select_commit: None,
 			git_tags: AsyncTags::new(
 				env.repo.borrow().clone(),
 				&env.sender_git,
@@ -130,17 +132,8 @@ impl Revlog {
 		);
 	}
 
-	pub fn copy_selected_commit_hash(&self) -> Result<()> {
-		self.list.copy_commit_hash()
-	}
-
-	/// Returns the selected commit in HEAD history (used as oldest commit
-	/// for interactive rebase), or `None` if viewing another branch or empty.
-	pub fn selected_commit_for_rebase(&self) -> Option<CommitId> {
-		if self.viewing_branch.is_some() {
-			return None;
-		}
-		self.selected_commit()
+	pub const fn marked_count(&self) -> usize {
+		self.list.marked_count()
 	}
 
 	///
@@ -176,6 +169,14 @@ impl Revlog {
 
 			self.list
 				.refresh_extend_data(self.git_log.extract_items()?);
+
+			if let Some(target) = self.pending_select_commit {
+				if self.list.select_commit(target).is_ok()
+					|| !self.git_log.is_pending()
+				{
+					self.pending_select_commit = None;
+				}
+			}
 
 			self.git_tags.request(Duration::from_secs(3), false)?;
 
@@ -319,6 +320,15 @@ impl Revlog {
 
 	///
 	pub fn select_commit(&mut self, id: CommitId) -> Result<()> {
+		if self.list.select_commit(id).is_ok() {
+			self.pending_select_commit = None;
+			let _ = self.update_selection();
+			return Ok(());
+		}
+		if self.git_log.is_pending() || self.list.len() == 0 {
+			self.pending_select_commit = Some(id);
+			return Ok(());
+		}
 		self.list.select_commit(id)
 	}
 
@@ -686,12 +696,12 @@ impl Component for Revlog {
 			if let Event::Key(k) = ev {
 				if self.viewing_branch.is_some()
 					&& [
-						self.key_config.keys.push,
 						self.key_config.keys.log_tag_commit,
 						self.key_config.keys.status_reset_item,
 						self.key_config.keys.log_reset_commit,
 						self.key_config.keys.log_reword_commit,
 						self.key_config.keys.log_interactive_rebase,
+						self.key_config.keys.log_commit_actions,
 					]
 					.iter()
 					.any(|binding| key_match(k, *binding))
@@ -738,11 +748,23 @@ impl Component for Revlog {
 						self.list.copy_commit_hash()
 					);
 					return Ok(EventState::Consumed);
-				} else if key_match(k, self.key_config.keys.push) {
-					self.queue.push(InternalEvent::ConfirmAction(
-						Action::PushTags,
-					));
-					return Ok(EventState::Consumed);
+				} else if key_match(
+					k,
+					self.key_config.keys.log_commit_actions,
+				) && !self.is_search_pending()
+				{
+					return self.list.selected_entry().map_or(
+						Ok(EventState::NotConsumed),
+						|entry| {
+							self.queue.push(
+								InternalEvent::OpenCommitActions {
+									id: entry.id,
+									summary: entry.msg.to_string(),
+								},
+							);
+							Ok(EventState::Consumed)
+						},
+					);
 				} else if key_match(
 					k,
 					self.key_config.keys.log_tag_commit,
@@ -907,38 +929,43 @@ impl Component for Revlog {
 			self.visible,
 		));
 
-		out.push(CommandInfo::new(
-			strings::commands::commit_details_open(&self.key_config),
-			true,
-			(self.visible && self.commit_details.is_visible())
-				|| force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::commit_details_open(
+					&self.key_config,
+				),
+				true,
+				(self.visible && self.commit_details.is_visible())
+					|| force_all,
+			)
+			.hidden(),
+		);
 
-		out.push(CommandInfo::new(
-			strings::commands::open_branch_select_popup(
-				&self.key_config,
-			),
-			true,
-			(self.visible && !self.is_search_pending()) || force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::compare_with_head(
+					&self.key_config,
+				),
+				self.list.marked_count() == 1,
+				(self.visible
+					&& !self.is_search_pending()
+					&& self.list.marked_count() <= 1)
+					|| force_all,
+			)
+			.hidden(),
+		);
 
-		out.push(CommandInfo::new(
-			strings::commands::compare_with_head(&self.key_config),
-			self.list.marked_count() == 1,
-			(self.visible
-				&& !self.is_search_pending()
-				&& self.list.marked_count() <= 1)
-				|| force_all,
-		));
-
-		out.push(CommandInfo::new(
-			strings::commands::compare_commits(&self.key_config),
-			true,
-			(self.visible
-				&& !self.is_search_pending()
-				&& self.list.marked_count() == 2)
-				|| force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::compare_commits(&self.key_config),
+				true,
+				(self.visible
+					&& !self.is_search_pending()
+					&& self.list.marked_count() == 2)
+					|| force_all,
+			)
+			.hidden(),
+		);
 
 		out.push(CommandInfo::new(
 			strings::commands::copy_hash(&self.key_config),
@@ -946,31 +973,27 @@ impl Component for Revlog {
 			self.visible || force_all,
 		));
 
-		out.push(CommandInfo::new(
-			strings::commands::log_tag_commit(&self.key_config),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			self.visible || force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_tag_commit(&self.key_config),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				self.visible || force_all,
+			)
+			.hidden(),
+		);
 
-		out.push(CommandInfo::new(
-			strings::commands::log_checkout_commit(&self.key_config),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			self.visible || force_all,
-		));
-
-		out.push(CommandInfo::new(
-			strings::commands::open_tags_popup(&self.key_config),
-			true,
-			self.visible || force_all,
-		));
-
-		out.push(CommandInfo::new(
-			strings::commands::push_tags(&self.key_config),
-			self.viewing_branch.is_none(),
-			self.visible || force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_checkout_commit(
+					&self.key_config,
+				),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				self.visible || force_all,
+			)
+			.hidden(),
+		);
 
 		out.push(CommandInfo::new(
 			strings::commands::inspect_file_tree(&self.key_config),
@@ -978,38 +1001,70 @@ impl Component for Revlog {
 			(self.visible && !self.is_search_pending()) || force_all,
 		));
 
-		out.push(CommandInfo::new(
-			strings::commands::revert_commit(&self.key_config),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			(self.visible && !self.is_search_pending()) || force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::revert_commit(&self.key_config),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				(self.visible && !self.is_search_pending())
+					|| force_all,
+			)
+			.hidden(),
+		);
 
-		out.push(CommandInfo::new(
-			strings::commands::log_reset_commit(&self.key_config),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			(self.visible && !self.is_search_pending()) || force_all,
-		));
-		out.push(CommandInfo::new(
-			strings::commands::log_reword_commit(&self.key_config),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			(self.visible && !self.is_search_pending()) || force_all,
-		));
-		out.push(CommandInfo::new(
-			strings::commands::log_interactive_rebase(
-				&self.key_config,
-			),
-			self.selected_commit().is_some()
-				&& self.viewing_branch.is_none(),
-			(self.visible && !self.is_search_pending()) || force_all,
-		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_reset_commit(&self.key_config),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				(self.visible && !self.is_search_pending())
+					|| force_all,
+			)
+			.hidden(),
+		);
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_reword_commit(
+					&self.key_config,
+				),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				(self.visible && !self.is_search_pending())
+					|| force_all,
+			)
+			.hidden(),
+		);
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_interactive_rebase(
+					&self.key_config,
+				),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				(self.visible && !self.is_search_pending())
+					|| force_all,
+			)
+			.hidden(),
+		);
 		out.push(CommandInfo::new(
 			strings::commands::log_find_commit(&self.key_config),
 			self.can_start_search(),
 			self.visible || force_all,
 		));
+		out.push(
+			CommandInfo::new(
+				strings::commands::log_commit_actions(
+					&self.key_config,
+				),
+				self.selected_commit().is_some()
+					&& self.viewing_branch.is_none(),
+				(self.visible
+					&& !self.is_search_pending()
+					&& self.viewing_branch.is_none())
+					|| force_all,
+			)
+			.order(order::AVERAGE),
+		);
 
 		visibility_blocking(self)
 	}
@@ -1232,7 +1287,7 @@ mod tests {
 			env.key_config.keys.log_interactive_rebase,
 			env.key_config.keys.status_reset_item,
 			env.key_config.keys.log_tag_commit,
-			env.key_config.keys.push,
+			env.key_config.keys.log_commit_actions,
 		] {
 			press(&mut log, key);
 			assert!(env.queue.pop().is_none());
@@ -1250,7 +1305,7 @@ mod tests {
 			strings::commands::log_interactive_rebase(&env.key_config),
 			strings::commands::revert_commit(&env.key_config),
 			strings::commands::log_tag_commit(&env.key_config),
-			strings::commands::push_tags(&env.key_config),
+			strings::commands::log_commit_actions(&env.key_config),
 		] {
 			assert!(
 				!commands

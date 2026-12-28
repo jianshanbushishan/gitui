@@ -47,8 +47,11 @@ pub enum RepoOperation {
 	InteractiveRebase(InteractiveRebasePlan),
 	FinishPull(String),
 	InitializeLfs,
-	DownloadLfs(Option<String>),
-	RestoreLfs,
+	DownloadLfs(Vec<String>),
+	RestoreLfs(Vec<String>),
+	TrackLfsPattern(String),
+	UntrackLfsPattern(String),
+	PruneLfs,
 }
 
 pub enum OperationOutcome {
@@ -64,7 +67,7 @@ pub enum OperationOutcome {
 	},
 	LfsDone {
 		title: &'static str,
-		message: &'static str,
+		message: String,
 	},
 	InteractiveRebaseDone {
 		new_head: CommitId,
@@ -96,7 +99,10 @@ impl RepoOperation {
 			Self::FinishPull(_) => "Pull",
 			Self::InitializeLfs => "Initializing Git LFS",
 			Self::DownloadLfs(_) => "Downloading LFS objects",
-			Self::RestoreLfs => "Restoring local LFS objects",
+			Self::RestoreLfs(_) => "Restoring local LFS objects",
+			Self::TrackLfsPattern(_) => "Adding LFS tracking rule",
+			Self::UntrackLfsPattern(_) => "Removing LFS tracking rule",
+			Self::PruneLfs => "Pruning Git LFS cache",
 		}
 	}
 
@@ -186,23 +192,56 @@ impl RepoOperation {
 				lfs::initialize(repo)?;
 				return Ok(OperationOutcome::LfsDone {
 					title: "Git LFS initialized",
-					message: "Setup completed for this repository.",
+					message: "Setup completed for this repository."
+						.into(),
 				});
 			}
-			Self::DownloadLfs(path) => {
+			Self::DownloadLfs(paths) => {
 				return download_lfs(
 					repo,
-					path.as_deref(),
+					&paths,
 					progress,
 					cancelled,
 				);
 			}
-			Self::RestoreLfs => {
-				lfs::restore_local(repo, None)?;
+			Self::RestoreLfs(paths) => {
+				lfs::restore_paths(repo, &paths)?;
 				return Ok(OperationOutcome::LfsDone {
 					title: "LFS restore complete",
-					message:
-						"Finished restoring from local LFS storage.",
+					message: if paths.is_empty() {
+						"Finished restoring cached LFS objects."
+							.into()
+					} else {
+						format!(
+							"Restored {} selected LFS file(s) from cache.",
+							paths.len()
+						)
+					},
+				});
+			}
+			Self::TrackLfsPattern(pattern) => {
+				lfs::track_pattern(repo, &pattern)?;
+				return Ok(OperationOutcome::LfsDone {
+					title: "LFS tracking rule added",
+					message: format!(
+						"Added '{pattern}' to .gitattributes."
+					),
+				});
+			}
+			Self::UntrackLfsPattern(pattern) => {
+				lfs::untrack_pattern(repo, &pattern)?;
+				return Ok(OperationOutcome::LfsDone {
+					title: "LFS tracking rule removed",
+					message: format!(
+						"Removed '{pattern}' from .gitattributes."
+					),
+				});
+			}
+			Self::PruneLfs => {
+				let summary = lfs::prune_cache(repo)?;
+				return Ok(OperationOutcome::LfsDone {
+					title: "LFS cache pruned",
+					message: summary,
 				});
 			}
 		};
@@ -216,23 +255,26 @@ impl RepoOperation {
 
 fn download_lfs(
 	repo: &RepoPath,
-	path: Option<&str>,
+	paths: &[String],
 	progress: impl FnMut(lfs::DownloadProgress) + Send,
 	cancelled: &AtomicBool,
 ) -> Result<OperationOutcome> {
-	lfs::download_with_progress_cancellable(
+	lfs::download_paths_with_progress_cancellable(
 		repo,
 		None,
-		path,
+		paths,
 		progress,
 		cancelled,
 	)?;
 	Ok(OperationOutcome::LfsDone {
 		title: "LFS download complete",
-		message: if path.is_some() {
-			"Processed LFS objects for the selected file."
+		message: if paths.is_empty() {
+			"Processed LFS objects for the current commit.".into()
 		} else {
-			"Processed LFS objects for the current commit."
+			format!(
+				"Processed LFS objects for {} selected file(s).",
+				paths.len()
+			)
 		},
 	})
 }

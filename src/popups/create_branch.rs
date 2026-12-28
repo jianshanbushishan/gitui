@@ -10,7 +10,7 @@ use crate::{
 	ui::style::SharedTheme,
 };
 use anyhow::Result;
-use asyncgit::sync::{self, RepoPathRef};
+use asyncgit::sync::{self, CommitId, RepoPathRef};
 use crossterm::event::{Event, KeyCode, KeyEvent};
 use ratatui::{layout::Rect, Frame};
 use std::borrow::Cow;
@@ -18,6 +18,7 @@ use std::borrow::Cow;
 pub struct CreateBranchPopup {
 	repo: RepoPathRef,
 	input: TextInputComponent,
+	base_commit: Option<CommitId>,
 	queue: Queue,
 	key_config: SharedKeyConfig,
 	theme: SharedTheme,
@@ -123,11 +124,22 @@ impl CreateBranchPopup {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			repo: env.repo.clone(),
+			base_commit: None,
 		}
 	}
 
 	///
 	pub fn open(&mut self) -> Result<()> {
+		self.base_commit = None;
+		self.show()?;
+
+		Ok(())
+	}
+
+	/// Open the create-branch dialog targeting a specific commit without
+	/// moving `HEAD`.
+	pub fn open_at(&mut self, commit: CommitId) -> Result<()> {
+		self.base_commit = Some(commit);
 		self.show()?;
 
 		Ok(())
@@ -135,19 +147,34 @@ impl CreateBranchPopup {
 
 	///
 	pub fn create_branch(&mut self) {
-		let name = self.input.get_text();
+		let name = self.input.get_text().to_owned();
 		if name.is_empty()
-			|| !sync::validate_branch_name(name).unwrap_or_default()
+			|| !sync::validate_branch_name(&name).unwrap_or_default()
 		{
 			return;
 		}
-		let res = sync::create_branch(&self.repo.borrow(), name);
+		let base = self.base_commit.take();
+		let res = if let Some(commit) = base {
+			sync::create_branch_at(&self.repo.borrow(), &name, commit)
+		} else {
+			sync::create_branch(&self.repo.borrow(), &name)
+		};
 
 		self.input.clear();
 		self.hide();
 
 		match res {
 			Ok(_) => {
+				if let Some(commit) = base {
+					let short = commit.get_short_string();
+					self.queue.push(InternalEvent::ShowToast(format!(
+						"{} '{name}' @ {short}",
+						crate::i18n::tr(
+							"Created branch",
+							"已创建分支"
+						)
+					)));
+				}
 				self.queue.push(InternalEvent::Update(
 					NeedsUpdate::ALL | NeedsUpdate::BRANCHES,
 				));

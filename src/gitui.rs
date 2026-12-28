@@ -274,7 +274,8 @@ mod tests {
 
 	use crate::{
 		args::CliArgs, gitui::Gitui, keys::KeyConfig,
-		ui::style::Theme, AsyncNotification, Updater,
+		ui::style::Theme, AsyncAppNotification, AsyncNotification,
+		Updater,
 	};
 
 	// Macro adapted from: https://insta.rs/docs/cmd/
@@ -343,72 +344,32 @@ mod tests {
 
 		assert_snapshot!("app_loading_finished", terminal.backend());
 
+		// Ctrl+L opens the dynamic LFS [6] tab with onboarding on non-LFS repos.
 		gitui.input_event(
 			key_config.keys.open_lfs.code,
 			key_config.keys.open_lfs.modifiers,
 		);
+		let deadline = std::time::Instant::now()
+			+ std::time::Duration::from_secs(5);
+		while std::time::Instant::now() < deadline {
+			if let Ok(note) = gitui
+				.rx_app
+				.recv_timeout(std::time::Duration::from_millis(50))
+			{
+				gitui.update_async(AsyncNotification::App(note));
+				if note == AsyncAppNotification::LfsOverview {
+					break;
+				}
+			}
+		}
+		gitui.update();
 		gitui.draw(&mut terminal).unwrap();
 		let rendered = terminal.backend().to_string();
-		let footer = rendered
-			.lines()
-			.skip_while(|line| {
-				!line.contains("↑/↓ Move · ⏎ Run · ⎋ Close")
-			})
-			.collect::<Vec<_>>();
-		assert!(footer[0].contains('│'));
-		let bottom = footer[1]
-			.split_once('╰')
-			.unwrap()
-			.1
-			.split_once('╯')
-			.unwrap()
-			.0;
-		assert!(
-			!bottom.is_empty() && bottom.chars().all(|ch| ch == '─')
-		);
-		assert!(rendered.contains("› Download checkout"));
-		assert!(rendered.contains("Restore from cache"));
-		assert!(rendered.contains("Initialize LFS"));
-		assert!(rendered.contains(
-			"Fetch LFS objects and restore file contents."
-		));
-		let buffer = terminal.backend().buffer();
-		// Backdrop behind modal popup should be dimmed.
-		assert!(buffer[(1, 3)]
-			.modifier
-			.contains(ratatui::style::Modifier::DIM));
-		let marker = buffer
-			.content
-			.iter()
-			.find(|cell| cell.symbol() == "›")
-			.unwrap();
-		assert_eq!(
-			Some(marker.bg),
-			Theme::default().text(true, true).bg
-		);
-		let top = rendered
-			.lines()
-			.find(|line| line.contains("╭ Git LFS ─"))
-			.unwrap();
-		assert!(top.chars().filter(|&c| c == '─').count() < 60);
+		assert!(rendered.contains("LFS [6]"));
+		assert!(rendered.contains("Git LFS"));
+		assert!(rendered.contains("Init/Repair"));
 
-		gitui.input_event(
-			key_config.keys.popup_down.code,
-			key_config.keys.popup_down.modifiers,
-		);
-		let mut narrow =
-			Terminal::new(TestBackend::new(28, 8)).unwrap();
-		gitui.draw(&mut narrow).unwrap();
-		let rendered = narrow.backend().to_string();
-		assert!(rendered.contains("› Restore from cache"));
-		assert!(rendered.contains("Replace pointers with"));
-		assert!(rendered.contains("↑/↓ · ⏎ · ⎋"));
-		gitui.input_event(
-			key_config.keys.exit_popup.code,
-			key_config.keys.exit_popup.modifiers,
-		);
-
-		gitui.input_event(KeyCode::Char('2'), KeyModifiers::empty());
+		// Switch to History [2] and verify streamlined bar + Commit Actions [x].
 		gitui.input_event(
 			key_config.keys.tab_log.code,
 			key_config.keys.tab_log.modifiers,
@@ -417,6 +378,20 @@ mod tests {
 		gitui.wait_for_async_git_notification(
 			AsyncGitNotification::Log,
 		);
+		// Drain follow-up notifications (e.g. AsyncLog completion + AsyncTags)
+		// so the bottom command bar renders deterministically.
+		let log_deadline = std::time::Instant::now()
+			+ std::time::Duration::from_secs(5);
+		while gitui.app.any_work_pending()
+			&& std::time::Instant::now() < log_deadline
+		{
+			if let Ok(note) = gitui
+				.rx_git
+				.recv_timeout(std::time::Duration::from_millis(50))
+			{
+				gitui.update_async(AsyncNotification::Git(note));
+			}
+		}
 
 		gitui.update();
 
@@ -425,6 +400,22 @@ mod tests {
 		assert_snapshot!(
 			"app_log_tab_showing_one_commit",
 			terminal.backend()
+		);
+
+		gitui.input_event(
+			key_config.keys.log_commit_actions.code,
+			key_config.keys.log_commit_actions.modifiers,
+		);
+		let mut tall =
+			Terminal::new(TestBackend::new(90, 24)).unwrap();
+		gitui.draw(&mut tall).unwrap();
+		let actions_view = tall.backend().to_string();
+		assert!(actions_view.contains("Commit Actions"));
+		assert!(actions_view.contains("Tag this commit"));
+		assert!(actions_view.contains("Interactive rebase"));
+		gitui.input_event(
+			key_config.keys.exit_popup.code,
+			key_config.keys.exit_popup.modifiers,
 		);
 	}
 
@@ -460,15 +451,27 @@ mod tests {
 		let mut terminal =
 			Terminal::new(TestBackend::new(96, 14)).unwrap();
 
-		// Legacy key [5] routes cleanly to unified Stashes [4] workspace.
+		// Key [5] routes to unified Stashes [5] workspace.
 		gitui.input_event(
 			key_config.keys.tab_stashes.code,
 			key_config.keys.tab_stashes.modifiers,
 		);
 		gitui.draw(&mut terminal).unwrap();
 		let en_view = terminal.backend().to_string();
-		assert!(en_view.contains("Stashes [4]"));
+		assert!(en_view.contains("Refs [3]"));
+		assert!(en_view.contains("Files [4]"));
+		assert!(en_view.contains("Stashes [5]"));
 		assert!(en_view.contains("No stashes"));
+
+		// Key [3] routes to dedicated Refs workspace.
+		gitui.input_event(
+			key_config.keys.tab_refs.code,
+			key_config.keys.tab_refs.modifiers,
+		);
+		gitui.draw(&mut terminal).unwrap();
+		let refs_view = terminal.backend().to_string();
+		assert!(refs_view.contains("Local ("));
+		assert!(refs_view.contains("Tags ("));
 
 		// Switch UI language to Simplified Chinese at runtime.
 		crate::i18n::set_current_language(crate::i18n::UiLanguage::Zh);
@@ -476,10 +479,96 @@ mod tests {
 		let zh_view = terminal.backend().to_string();
 		assert!(zh_view.contains("变更 [1]"));
 		assert!(zh_view.contains("历史 [2]"));
-		assert!(zh_view.contains("文件 [3]"));
-		assert!(zh_view.contains("储藏 [4]"));
+		assert!(zh_view.contains("分支标签 [3]"));
+		assert!(zh_view.contains("文件 [4]"));
+		assert!(zh_view.contains("储藏 [5]"));
 
 		// Restore English default for subsequent tests.
+		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
+	}
+
+	#[test]
+	fn top_bar_and_keys_omit_help_and_command_palette() {
+		let _guard = I18N_TEST_LOCK
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		let (temp_dir, _repo) = repo_init_suffix(Some("-no-help-cmd"));
+		let path: RepoPath = temp_dir.path().to_str().unwrap().into();
+		let cliargs = CliArgs {
+			theme: PathBuf::from("theme.ron"),
+			select_file: None,
+			repo_path: path,
+			notify_watcher: false,
+			key_bindings_path: None,
+			key_symbols_path: None,
+		};
+
+		let theme = Theme::default();
+		let key_config = KeyConfig::default();
+		let input = crate::input::Input::new();
+		let mut gitui = Gitui::new(
+			cliargs,
+			theme,
+			&key_config,
+			&input,
+			Updater::Ticker,
+		)
+		.unwrap();
+
+		let mut terminal =
+			Terminal::new(TestBackend::new(160, 14)).unwrap();
+
+		for (lang, expect_opt, expect_quit) in [
+			(crate::i18n::UiLanguage::En, "Options", "Quit"),
+			(crate::i18n::UiLanguage::Zh, "设置", "退出"),
+		] {
+			crate::i18n::set_current_language(lang);
+			gitui.draw(&mut terminal).unwrap();
+			let top_bar = terminal
+				.backend()
+				.to_string()
+				.lines()
+				.next()
+				.unwrap_or_default()
+				.to_owned();
+			assert!(top_bar.contains(expect_opt));
+			assert!(top_bar.contains(expect_quit));
+			for forbidden in [
+				"Help",
+				"帮助",
+				"Commands",
+				"命令",
+				"[h]",
+				"[^p]",
+			] {
+				assert!(
+					!top_bar.contains(forbidden),
+					"top bar unexpectedly contained `{forbidden}`: {top_bar}"
+				);
+			}
+		}
+
+		// Pressing `h` or `Ctrl+P` must not open Help or Command Palette.
+		for (code, mods) in [
+			(KeyCode::Char('h'), KeyModifiers::empty()),
+			(KeyCode::Char('p'), KeyModifiers::CONTROL),
+		] {
+			gitui.input_event(code, mods);
+			gitui.draw(&mut terminal).unwrap();
+			let rendered = terminal.backend().to_string();
+			for forbidden in [
+				"Help:",
+				"Command Palette",
+				"帮助",
+				"命令面板",
+			] {
+				assert!(
+					!rendered.contains(forbidden),
+					"unexpected overlay text `{forbidden}` after key {code:?}/{mods:?}"
+				);
+			}
+		}
+
 		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);
 	}
 }

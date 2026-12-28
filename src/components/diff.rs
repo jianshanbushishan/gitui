@@ -515,11 +515,11 @@ impl DiffComponent {
 		let inner_w = usize::from(self.current_size.get().0);
 		if self.effective_sbs() {
 			let col_w = inner_w.saturating_sub(1) / 2;
-			let overhead = model.line_num_width + 3; // marker + num + ' ' + sign
+			let overhead = model.line_num_width + 2; // marker + num + ' '
 			let avail = col_w.saturating_sub(overhead);
 			model.longest_sbs_cell.saturating_sub(avail)
 		} else {
-			let overhead = model.line_num_width * 2 + 4;
+			let overhead = model.line_num_width * 2 + 3; // marker + old + ' ' + new + ' '
 			let avail = inner_w.saturating_sub(overhead);
 			model.longest_unified.saturating_sub(avail)
 		}
@@ -1513,8 +1513,10 @@ mod tests {
 			.draw(|f| diff.draw(f, f.area()).unwrap())
 			.unwrap();
 		let rendered = terminal.backend().to_string();
-		assert!(rendered.contains("let b = 2;"));
-		assert!(rendered.contains("let b = 3;"));
+		assert!(rendered.contains("2 let b = 2;"));
+		assert!(rendered.contains("2 let b = 3;"));
+		assert!(!rendered.contains("-let b = 2;"));
+		assert!(!rendered.contains("+let b = 3;"));
 		assert!(rendered.contains('│'));
 
 		// GotoLine jumps directly to line 2 in Side-by-Side mode.
@@ -1548,7 +1550,9 @@ mod tests {
 		narrow.draw(|f| diff.draw(f, f.area()).unwrap()).unwrap();
 		assert!(diff.is_auto_unified());
 		let text = narrow.backend().to_string();
-		assert!(text.contains("let b = 2;"));
-		assert!(text.contains("let b = 3;"));
+		assert!(text.contains("2   let b = 2;"));
+		assert!(text.contains("  2 let b = 3;"));
+		assert!(!text.contains("-let b = 2;"));
+		assert!(!text.contains("+let b = 3;"));
 	}
 }

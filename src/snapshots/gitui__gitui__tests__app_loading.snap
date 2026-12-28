@@ -2,7 +2,7 @@
 source: src/gitui.rs
 expression: terminal.backend()
 ---
-"  Changes [1]  |  History [2]  |  Files [3]  |  Stashes [4]      (master) · Commands [^p] "
+"  Changes [1]  |  History [2]  |  Refs [3]  |  Files [4]  |  Stashes [5]         (master) "
 " ──────────────────────────────────────────────────────────────────────────────────────── "
 "╭● Unstaged Changes─────────────────────────╮╭Diff───────────────────────────────────────╮"
 "│⠋ Loading…                                 ││Select a file to view diff.                │"
@@ -13,4 +13,4 @@ expression: terminal.backend()
 "│⠋ Loading…                                 ││                                           │"
 "│──────────────────                         ││                                           │"
 "╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
-"⠋ Loading repository… · Commands [^p]                                                     "
+"⠋ Loading repository…                                                                     "

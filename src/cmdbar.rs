@@ -216,18 +216,6 @@ impl CommandBar {
 						format!("⠋ {hint}"),
 						self.theme.toast_info(),
 					),
-					Span::styled(
-						strings::cmd_splitter(&self.key_config),
-						self.theme.commandbar_splitter(),
-					),
-					Span::styled(
-						format!("{} ", tr("Commands", "命令面板")),
-						self.theme.commandbar_label(),
-					),
-					Span::styled(
-						"[^p]",
-						self.theme.commandbar_key(),
-					),
 				]));
 			}
 			return;

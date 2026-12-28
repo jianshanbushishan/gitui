@@ -2,15 +2,15 @@
 source: src/gitui.rs
 expression: terminal.backend()
 ---
-"  Changes [1]  |  History [2]  |  Files [3]  |  Stashes [4]      (master) · Commands [^p] "
+"  Changes [1]  |  History [2]  |  Refs [3]  |  Files [4]  |  Stashes [5]         (master) "
 " ──────────────────────────────────────────────────────────────────────────────────────── "
 "╭● Unstaged Changes─────────────────────────╮╭Diff───────────────────────────────────────╮"
 "│✓ Working tree clean                       ││Select a file to view diff.                │"
-"│[b] branches · [f] pull                    ││                                           │"
-"│[p] push · [^p] commands                   ││                                           │"
+"│[b] branches · [f] pull · [p] push         ││                                           │"
+"│                                           ││                                           │"
 "╰───────────────────────────────────────────╯│                                           │"
 "╭Staged Changes─────────────────────────────╮│                                           │"
 "│No staged changes                          ││                                           │"
 "│Stage with [⏎]                             ││                                           │"
 "╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
-"Branches [b] · Undo Commit [⇧U] · Submodules [⇧S] · Filter [/] · To stage [w]             "
+"Undo Commit [⇧U] · Submodules [⇧S] · Filter [/] · To stage [w]                            "

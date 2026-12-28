@@ -1001,6 +1001,10 @@ struct LfsFiles {
 #[derive(Deserialize)]
 struct LfsPath {
 	name: String,
+	#[serde(default)]
+	oid: Option<String>,
+	#[serde(default)]
+	size: Option<u64>,
 }
 
 fn lfs_files(
@@ -1678,6 +1682,697 @@ fn download_inner(
 	)
 }
 
+/// High-level working-tree state for a file tracked by Git LFS.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LfsWorktreeStatus {
+	/// Actual file content is present in the working tree.
+	Ready,
+	/// Working tree holds a pointer, and the real object exists in local LFS cache.
+	CachedPointer,
+	/// Working tree holds a pointer and the real object is missing locally.
+	Pointer,
+	/// Path is absent from the working tree.
+	Missing,
+	/// Status could not be determined.
+	Unknown,
+}
+
+impl LfsWorktreeStatus {
+	const fn sort_rank(self) -> u8 {
+		match self {
+			Self::Pointer => 0,
+			Self::CachedPointer => 1,
+			Self::Missing => 2,
+			Self::Unknown => 3,
+			Self::Ready => 4,
+		}
+	}
+}
+
+/// Inventory row for a single Git LFS-tracked file in the repository.
+#[derive(Clone, Debug)]
+pub struct LfsTrackedFile {
+	/// Repository-relative path.
+	pub path: String,
+	/// SHA-256 object ID when known.
+	pub oid: Option<String>,
+	/// Declared size in bytes.
+	pub size: u64,
+	/// Whether the real object exists in the local LFS cache directory.
+	pub local_object: bool,
+	/// Combined working-tree/cache status.
+	pub status: LfsWorktreeStatus,
+	/// First matching `.gitattributes` `filter=lfs` pattern, if found.
+	pub matched_rule: Option<String>,
+}
+
+/// Summary of a single `filter=lfs` rule found in `.gitattributes`.
+#[derive(Clone, Debug)]
+pub struct LfsTrackRule {
+	/// Glob pattern as written in `.gitattributes`.
+	pub pattern: String,
+	/// Repository-relative attributes file path (e.g. `.gitattributes`).
+	pub source_file: String,
+	/// Number of tracked LFS files matching this rule.
+	pub file_count: usize,
+	/// Combined declared size of matching files.
+	pub total_bytes: u64,
+}
+
+/// Summary of the local Git LFS environment and cache storage.
+#[derive(Clone, Debug, Default)]
+pub struct LfsCacheSummary {
+	/// Reported `LocalMediaDir` path from `git lfs env`.
+	pub local_media_dir: Option<String>,
+	/// Reported `Endpoint` URL from `git lfs env`.
+	pub endpoint: Option<String>,
+	/// Reported `FetchInclude` config from `git lfs env`.
+	pub fetch_include: Option<String>,
+	/// Reported `FetchExclude` config from `git lfs env`.
+	pub fetch_exclude: Option<String>,
+	/// Total number of object files found in `LocalMediaDir`.
+	pub total_objects: usize,
+	/// Total size of all object files in `LocalMediaDir`.
+	pub total_bytes: u64,
+	/// Total size of unique objects referenced by current tracked files.
+	pub referenced_bytes: u64,
+}
+
+/// Output of `git lfs prune --dry-run`.
+#[derive(Clone, Debug, Default)]
+pub struct LfsPrunePreview {
+	/// Human-readable summary emitted by `git lfs prune --dry-run`.
+	pub raw_summary: String,
+	/// Best-effort parsed count of prunable objects.
+	pub prunable_objects: Option<usize>,
+	/// Best-effort parsed bytes reclaimable.
+	pub prunable_bytes: Option<u64>,
+}
+
+/// Complete snapshot powering the dedicated Git LFS workspace tab.
+#[derive(Clone, Debug)]
+pub struct LfsOverview {
+	/// Whether the repository configures Git LFS rules or `.lfsconfig`.
+	pub is_lfs_repo: bool,
+	/// Client/filter/hook diagnostics.
+	pub env: LfsEnvironment,
+	/// Tracked LFS files sorted with actionable pointers first.
+	pub files: Vec<LfsTrackedFile>,
+	/// `.gitattributes` rules with `filter=lfs`.
+	pub rules: Vec<LfsTrackRule>,
+	/// Local LFS cache and endpoint summary.
+	pub cache: LfsCacheSummary,
+}
+
+/// Collect an asynchronous-friendly snapshot of Git LFS status, tracked files,
+/// `.gitattributes` rules, and local cache usage.
+#[allow(clippy::too_many_lines)]
+pub fn overview(repo_path: &RepoPath) -> Result<LfsOverview> {
+	let repo = repo(repo_path)?;
+	let is_lfs_repo = is_repo(&repo)?;
+	if !is_lfs_repo {
+		let env = LfsEnvironment {
+			version: git_lfs_version(&repo),
+			filters_ready: filters_ready(&repo),
+			pre_push_hook: git2_hooks::hook_available(
+				&repo,
+				None,
+				git2_hooks::HOOK_PRE_PUSH,
+			)?,
+		};
+		return Ok(LfsOverview {
+			is_lfs_repo: false,
+			env,
+			files: Vec::new(),
+			rules: Vec::new(),
+			cache: LfsCacheSummary::default(),
+		});
+	}
+
+	// Single `git lfs env` invocation provides both version and paths.
+	let raw_env = lfs_env(&repo).ok();
+	let version = raw_env
+		.as_deref()
+		.and_then(|s| s.lines().next())
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.map(str::to_owned);
+	let env = LfsEnvironment {
+		version,
+		filters_ready: filters_ready(&repo),
+		pre_push_hook: git2_hooks::hook_available(
+			&repo,
+			None,
+			git2_hooks::HOOK_PRE_PUSH,
+		)?,
+	};
+	let local_media_dir = raw_env
+		.as_deref()
+		.and_then(|s| env_value(s, "LocalMediaDir="))
+		.map(str::to_owned);
+	let endpoint = raw_env
+		.as_deref()
+		.and_then(|s| env_value(s, "Endpoint="))
+		.map(str::to_owned);
+	let fetch_include = raw_env
+		.as_deref()
+		.and_then(|s| env_value(s, "FetchInclude="))
+		.map(str::to_owned);
+	let fetch_exclude = raw_env
+		.as_deref()
+		.and_then(|s| env_value(s, "FetchExclude="))
+		.map(str::to_owned);
+
+	let media_path = local_media_dir.as_deref().map(Path::new);
+	let root = repo.workdir();
+	let mut rules = collect_lfs_rules(&repo, root);
+
+	let raw_files = if env.version.is_some() {
+		lfs_files(&repo, &[]).unwrap_or_default()
+	} else {
+		Vec::new()
+	};
+
+	let index = repo.index().ok();
+	let odb = repo.odb().ok();
+	let mut files = Vec::with_capacity(raw_files.len());
+	let mut referenced_oids: HashSet<String> = HashSet::new();
+	let mut referenced_bytes = 0_u64;
+
+	for item in raw_files {
+		let rel = Path::new(&item.name);
+		let mut oid = item.oid.filter(|s| valid_oid(s));
+		let mut size = item.size.unwrap_or(0);
+		if oid.is_none() || size == 0 {
+			if let (Some(idx), Some(odb_ref)) = (&index, &odb) {
+				if let Some(entry) = idx.get_path(rel, 0) {
+					if let Some(ptr) =
+						blob_pointer_in_odb(&repo, odb_ref, entry.id)
+					{
+						if oid.is_none() {
+							oid = Some(ptr.oid);
+						}
+						if size == 0 {
+							size = ptr.size;
+						}
+					}
+				}
+			}
+		}
+
+		let local_object = oid
+			.as_deref()
+			.zip(media_path)
+			.is_some_and(|(o, store)| {
+				store.join(&o[..2]).join(&o[2..4]).join(o).is_file()
+			});
+
+		let worktree_kind = root.map_or(LfsWorktree::Unknown, |dir| {
+			file_pointer(&dir.join(rel)).0
+		});
+		let status = match worktree_kind {
+			LfsWorktree::Content => LfsWorktreeStatus::Ready,
+			LfsWorktree::Pointer if local_object => {
+				LfsWorktreeStatus::CachedPointer
+			}
+			LfsWorktree::Pointer => LfsWorktreeStatus::Pointer,
+			LfsWorktree::Missing => LfsWorktreeStatus::Missing,
+			LfsWorktree::Unknown => LfsWorktreeStatus::Unknown,
+		};
+
+		if let Some(ref o) = oid {
+			if referenced_oids.insert(o.clone()) {
+				referenced_bytes =
+					referenced_bytes.saturating_add(size);
+			}
+		}
+
+		let mut matched_rule = None;
+		for rule in &mut rules {
+			if rule_matches_path(
+				&rule.source_file,
+				&rule.pattern,
+				&item.name,
+			) {
+				if matched_rule.is_none() {
+					matched_rule = Some(rule.pattern.clone());
+				}
+				rule.file_count = rule.file_count.saturating_add(1);
+				rule.total_bytes =
+					rule.total_bytes.saturating_add(size);
+			}
+		}
+
+		files.push(LfsTrackedFile {
+			path: item.name,
+			oid,
+			size,
+			local_object,
+			status,
+			matched_rule,
+		});
+	}
+
+	files.sort_unstable_by(|a, b| {
+		a.status
+			.sort_rank()
+			.cmp(&b.status.sort_rank())
+			.then_with(|| a.path.cmp(&b.path))
+	});
+
+	let (total_objects, total_bytes) =
+		media_path.map_or((0, 0), scan_lfs_media_dir);
+
+	Ok(LfsOverview {
+		is_lfs_repo: true,
+		env,
+		files,
+		rules,
+		cache: LfsCacheSummary {
+			local_media_dir,
+			endpoint,
+			fetch_include,
+			fetch_exclude,
+			total_objects,
+			total_bytes,
+			referenced_bytes,
+		},
+	})
+}
+
+fn collect_lfs_rules(
+	repo: &Repository,
+	workdir: Option<&Path>,
+) -> Vec<LfsTrackRule> {
+	let mut attr_sources = Vec::new();
+	if workdir.is_some_and(|dir| dir.join(".gitattributes").is_file())
+	{
+		attr_sources.push(".gitattributes".to_owned());
+	}
+	if let Ok(index) = repo.index() {
+		for entry in index.iter() {
+			if entry.path == b".gitattributes"
+				|| entry.path.ends_with(b"/.gitattributes")
+			{
+				if let Ok(s) = std::str::from_utf8(&entry.path) {
+					if !attr_sources.iter().any(|p| p == s) {
+						attr_sources.push(s.to_owned());
+					}
+				}
+			}
+		}
+	}
+
+	let mut rules = Vec::new();
+	let mut seen = HashSet::new();
+	for source_file in attr_sources {
+		let bytes = workdir
+			.and_then(|dir| fs::read(dir.join(&source_file)).ok())
+			.or_else(|| {
+				repo.index()
+					.ok()
+					.and_then(|idx| {
+						idx.get_path(Path::new(&source_file), 0)
+					})
+					.and_then(|entry| repo.find_blob(entry.id).ok())
+					.map(|blob| blob.content().to_vec())
+			});
+		let Some(bytes) = bytes else {
+			continue;
+		};
+		for pattern in parse_lfs_attr_patterns(&bytes) {
+			let key = (source_file.clone(), pattern.clone());
+			if seen.insert(key) {
+				rules.push(LfsTrackRule {
+					pattern,
+					source_file: source_file.clone(),
+					file_count: 0,
+					total_bytes: 0,
+				});
+			}
+		}
+	}
+	rules
+}
+
+fn parse_lfs_attr_patterns(bytes: &[u8]) -> Vec<String> {
+	let mut out = Vec::new();
+	let text = String::from_utf8_lossy(bytes);
+	for line in text.lines() {
+		let trimmed = line.trim();
+		if trimmed.is_empty() || trimmed.starts_with('#') {
+			continue;
+		}
+		let mut fields = trimmed.split_whitespace();
+		let Some(pattern) = fields.next() else {
+			continue;
+		};
+		if fields.any(|f| f == "filter=lfs") {
+			out.push(pattern.replace("[[:space:]]", " "));
+		}
+	}
+	out
+}
+
+fn rule_matches_path(
+	source_file: &str,
+	pattern: &str,
+	file_path: &str,
+) -> bool {
+	let rel = if source_file == ".gitattributes" {
+		file_path
+	} else if let Some(dir) =
+		source_file.strip_suffix(".gitattributes")
+	{
+		let Some(stripped) = file_path.strip_prefix(dir) else {
+			return false;
+		};
+		stripped
+	} else {
+		file_path
+	};
+	let target = if pattern.contains('/') {
+		rel.trim_start_matches('/')
+	} else {
+		rel.rsplit('/').next().unwrap_or(rel)
+	};
+	let pat = pattern.trim_start_matches('/');
+	simple_glob_match(pat, target)
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+	let p: Vec<char> = pattern.chars().collect();
+	let t: Vec<char> = text.chars().collect();
+	let (mut pi, mut ti) = (0_usize, 0_usize);
+	let mut star_pattern: Option<usize> = None;
+	let mut star_match_pos = 0_usize;
+
+	while ti < t.len() {
+		if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+			pi += 1;
+			ti += 1;
+		} else if pi < p.len() && p[pi] == '*' {
+			star_pattern = Some(pi);
+			pi += 1;
+			star_match_pos = ti;
+		} else if let Some(sp) = star_pattern {
+			pi = sp + 1;
+			star_match_pos += 1;
+			ti = star_match_pos;
+		} else {
+			return false;
+		}
+	}
+	while pi < p.len() && p[pi] == '*' {
+		pi += 1;
+	}
+	pi == p.len()
+}
+
+fn scan_lfs_media_dir(store: &Path) -> (usize, u64) {
+	let mut count = 0_usize;
+	let mut bytes = 0_u64;
+	let Ok(l1) = fs::read_dir(store) else {
+		return (0, 0);
+	};
+	for e1 in l1.flatten() {
+		if e1.file_name().len() != 2 {
+			continue;
+		}
+		let Ok(l2) = fs::read_dir(e1.path()) else {
+			continue;
+		};
+		for e2 in l2.flatten() {
+			if e2.file_name().len() != 2 {
+				continue;
+			}
+			let Ok(objs) = fs::read_dir(e2.path()) else {
+				continue;
+			};
+			for obj in objs.flatten() {
+				if let Ok(meta) = fs::symlink_metadata(obj.path()) {
+					if meta.is_file() {
+						count = count.saturating_add(1);
+						bytes = bytes.saturating_add(meta.len());
+					}
+				}
+			}
+		}
+	}
+	(count, bytes)
+}
+
+/// Run `git lfs prune --dry-run` to preview reclaimable local cache objects.
+pub fn prune_dry_run(repo_path: &RepoPath) -> Result<LfsPrunePreview> {
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	let output = git(&repo, ["lfs", "prune", "--dry-run"], false)?;
+	let text = String::from_utf8_lossy(&output).trim().to_owned();
+	let (prunable_objects, prunable_bytes) =
+		parse_prune_summary(&text);
+	Ok(LfsPrunePreview {
+		raw_summary: if text.is_empty() {
+			"No prunable objects reported.".into()
+		} else {
+			text
+		},
+		prunable_objects,
+		prunable_bytes,
+	})
+}
+
+fn parse_prune_summary(text: &str) -> (Option<usize>, Option<u64>) {
+	// Typical git-lfs output contains e.g. "3 local objects, 2 retained" and
+	// "1 file would be pruned (12 MB)" or "1 file pruned (12 MB)".
+	let mut objects = None;
+	let mut bytes = None;
+	for line in text.lines() {
+		let lower = line.to_ascii_lowercase();
+		if lower.contains("would be pruned")
+			|| lower.contains("file pruned")
+			|| lower.contains("files pruned")
+		{
+			if let Some(first) = line.split_whitespace().next() {
+				objects = first.parse::<usize>().ok();
+			}
+			if let Some(start) = line.find('(') {
+				if let Some(end) = line[start + 1..].find(')') {
+					bytes = parse_human_bytes(
+						&line[start + 1..start + 1 + end],
+					);
+				}
+			}
+		}
+	}
+	(objects, bytes)
+}
+
+fn parse_human_bytes(s: &str) -> Option<u64> {
+	let mut parts = s.split_whitespace();
+	let num: f64 = parts.next()?.parse().ok()?;
+	let unit = parts.next().unwrap_or("B").to_ascii_uppercase();
+	let factor: f64 = match unit.as_str() {
+		"B" => 1.0,
+		"KB" | "KIB" => 1024.0,
+		"MB" | "MIB" => 1024.0 * 1024.0,
+		"GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+		"TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+		_ => return None,
+	};
+	#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+	let val = (num * factor).max(0.0) as u64;
+	Some(val)
+}
+
+/// Prune unreferenced old objects from local Git LFS cache.
+pub fn prune_cache(repo_path: &RepoPath) -> Result<String> {
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	let output = git(&repo, ["lfs", "prune"], false)?;
+	let text = String::from_utf8_lossy(&output).trim().to_owned();
+	Ok(if text.is_empty() {
+		"Git LFS cache prune completed.".into()
+	} else {
+		text
+	})
+}
+
+fn validate_track_pattern(pattern: &str) -> Result<&str> {
+	let trimmed = pattern.trim();
+	if trimmed.is_empty() {
+		return Err(Error::Generic(
+			"LFS tracking pattern cannot be empty.".into(),
+		));
+	}
+	if trimmed.contains(['\r', '\n', '\0']) {
+		return Err(Error::Generic(
+			"LFS tracking pattern contains invalid characters.".into(),
+		));
+	}
+	Ok(trimmed)
+}
+
+/// Add a `filter=lfs` tracking pattern via `git lfs track`.
+pub fn track_pattern(
+	repo_path: &RepoPath,
+	pattern: &str,
+) -> Result<()> {
+	let pattern = validate_track_pattern(pattern)?;
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	git(&repo, ["lfs", "track", "--", pattern], false)?;
+	Ok(())
+}
+
+/// Remove a `filter=lfs` tracking pattern via `git lfs untrack`.
+pub fn untrack_pattern(
+	repo_path: &RepoPath,
+	pattern: &str,
+) -> Result<()> {
+	let pattern = validate_track_pattern(pattern)?;
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	git(&repo, ["lfs", "untrack", "--", pattern], false)?;
+	Ok(())
+}
+
+/// Restore selected working-tree pointers (or all when `paths` is empty)
+/// from local LFS cache.
+pub fn restore_paths(
+	repo_path: &RepoPath,
+	paths: &[String],
+) -> Result<()> {
+	if paths.is_empty() {
+		return restore_local(repo_path, None);
+	}
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+	checkout_index_local(&repo, &refs)
+}
+
+/// Download objects for `paths` (or entire current checkout when `paths` is empty)
+/// and restore matching worktree pointers with progress and cancellation support.
+#[allow(clippy::too_many_lines)]
+pub fn download_paths_with_progress_cancellable(
+	repo_path: &RepoPath,
+	remote: Option<&str>,
+	paths: &[String],
+	mut progress: impl FnMut(DownloadProgress) + Send,
+	cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+	progress(DownloadProgress::Fetching);
+	if paths.is_empty() {
+		return download_inner(
+			repo_path,
+			remote,
+			None,
+			Some(&mut progress),
+			Some(cancelled),
+		);
+	}
+	if paths.len() == 1 {
+		return download_inner(
+			repo_path,
+			remote,
+			Some(&paths[0]),
+			Some(&mut progress),
+			Some(cancelled),
+		);
+	}
+
+	let repo = repo(repo_path)?;
+	require_ready(&repo)?;
+	let head_ref = repo.head()?;
+	let head = head_ref.peel_to_commit()?;
+	let tree = head.tree()?;
+	let head_id = head.id().to_string();
+	let index = repo.index()?;
+	let env = lfs_env(&repo)?;
+
+	let mut eligible_paths: Vec<&str> = Vec::new();
+	let mut patterns: Vec<String> = Vec::new();
+	for path in paths {
+		let file = Path::new(path);
+		checked_path(file)?;
+		let is_pointer = tree.get_path(file).is_ok_and(|entry| {
+			matches!(entry.filemode(), 0o100_644 | 0o100_755)
+				&& index.get_path(file, 0).is_some_and(|staged| {
+					matches!(staged.mode, 0o100_644 | 0o100_755)
+						&& staged.id == entry.id()
+				}) && blob_pointer(&repo, entry.id()).is_some()
+		});
+		if !is_pointer {
+			continue;
+		}
+		if path.contains(',') {
+			return Err(Error::Generic(
+				"One of the selected file names contains a comma and cannot be batched with --include. Download the current version instead.".into(),
+			));
+		}
+		patterns.push(literal_pattern(path)?);
+		eligible_paths.push(path.as_str());
+	}
+	if eligible_paths.is_empty() {
+		return Err(Error::Generic(
+			"No selected LFS files have index pointers matching HEAD."
+				.into(),
+		));
+	}
+
+	let include = format!("--include={}", patterns.join(","));
+	let default_remote;
+	let remote = if let Some(remote) = remote {
+		remote
+	} else {
+		default_remote = repo
+			.head()
+			.ok()
+			.and_then(|h| {
+				h.shorthand().ok().and_then(|name| {
+					config_value(
+						&repo,
+						&format!("branch.{name}.remote"),
+					)
+				})
+			})
+			.or_else(|| config_value(&repo, "remote.lfsdefault"))
+			.or_else(|| {
+				super::get_default_remote_for_fetch(repo_path).ok()
+			})
+			.unwrap_or_else(|| "origin".into());
+		&default_remote
+	};
+	let args = [
+		"-c",
+		"lfs.fetchrecentalways=false",
+		"lfs",
+		"fetch",
+		include.as_str(),
+		"--exclude=",
+		"--",
+		remote,
+		&head_id,
+	];
+	download_progress::fetch(
+		&repo,
+		&args,
+		&tree,
+		&mut progress,
+		Some(cancelled),
+	)?;
+	let current = repo.head()?;
+	if current.name_bytes() != head_ref.name_bytes()
+		|| current.peel_to_commit()?.id() != head.id()
+	{
+		return Err(Error::Generic(
+			"Git LFS objects were downloaded, but HEAD changed. Run restore for the current version.".into(),
+		));
+	}
+	progress(DownloadProgress::Restoring);
+	checkout_index_paths(&repo, &eligible_paths, Some(&tree), &env)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -1735,5 +2430,63 @@ mod tests {
 		.unwrap();
 		assert!(is_repo(&repo).unwrap());
 		assert!(is_repo_at(&repo, "HEAD").unwrap());
+	}
+
+	#[test]
+	fn parse_rules_and_glob_matching() {
+		let attrs = b"# comment\n*.fbx filter=lfs diff=lfs merge=lfs -text\nassets/*.png filter=lfs -text\n*.txt text\n";
+		let patterns = parse_lfs_attr_patterns(attrs);
+		assert_eq!(patterns, vec!["*.fbx", "assets/*.png"]);
+		assert!(rule_matches_path(
+			".gitattributes",
+			"*.fbx",
+			"assets/vfx/water_rain.fbx"
+		));
+		assert!(rule_matches_path(
+			".gitattributes",
+			"assets/*.png",
+			"assets/mask.png"
+		));
+		assert!(!rule_matches_path(
+			".gitattributes",
+			"assets/*.png",
+			"src/icon.png"
+		));
+		assert!(rule_matches_path(
+			"assets/.gitattributes",
+			"*.wav",
+			"assets/audio/rain.wav"
+		));
+		assert!(!rule_matches_path(
+			"assets/.gitattributes",
+			"*.wav",
+			"other/rain.wav"
+		));
+	}
+
+	#[test]
+	fn overview_non_lfs_repo_returns_fast_empty_state() {
+		let (temp, _repo) = repo_init().unwrap();
+		let path = RepoPath::Path(temp.path().to_path_buf());
+		let data = overview(&path).unwrap();
+		assert!(!data.is_lfs_repo);
+		assert!(data.files.is_empty());
+		assert!(data.rules.is_empty());
+	}
+
+	#[test]
+	fn overview_collects_rules_in_lfs_repo() {
+		let (temp, repo) = repo_init().unwrap();
+		write_commit_file(
+			&repo,
+			".gitattributes",
+			"*.fbx filter=lfs diff=lfs merge=lfs -text\n",
+			"add lfs rule",
+		);
+		let path = RepoPath::Path(temp.path().to_path_buf());
+		let data = overview(&path).unwrap();
+		assert!(data.is_lfs_repo);
+		assert_eq!(data.rules.len(), 1);
+		assert_eq!(data.rules[0].pattern, "*.fbx");
 	}
 }

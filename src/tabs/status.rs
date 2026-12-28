@@ -248,8 +248,10 @@ impl DrawableComponent for Status {
 					format!(
 						"{}\n\n{}",
 						self.lfs.lines.join("\n"),
-						strings::commands::open_lfs(&self.key_config)
-							.name,
+						crate::i18n::tr(
+							"Press [6] or [^l] to download/manage in LFS tab",
+							"按 [6] 或 [^l] 前往 LFS 标签页下载与管理",
+						),
 					)
 				};
 				f.render_widget(
@@ -421,7 +423,7 @@ impl Status {
 
 	fn build_wd_empty_hint(key_config: &SharedKeyConfig) -> String {
 		format!(
-			"{}\n[{}] {} · [{}] {}\n[{}] {} · [^p] {}",
+			"{}\n[{}] {} · [{}] {} · [{}] {}",
 			crate::i18n::tr(
 				"✓ Working tree clean",
 				"✓ 工作区干净"
@@ -432,7 +434,6 @@ impl Status {
 			crate::i18n::tr("pull", "拉取"),
 			key_config.get_hint(key_config.keys.push),
 			crate::i18n::tr("push", "推送"),
-			crate::i18n::tr("commands", "命令"),
 		)
 	}
 
@@ -633,54 +634,6 @@ impl Status {
 		Ok(false)
 	}
 
-	pub fn open_external_diff(&self) -> bool {
-		if let Some((item, staged)) = self.selected_status_item() {
-			self.queue.push(InternalEvent::OpenExternalDiff(
-				item.path,
-				if staged {
-					DiffType::Stage
-				} else {
-					DiffType::WorkDir
-				},
-			));
-			return true;
-		}
-		false
-	}
-
-	pub fn start_content_search(&self) -> bool {
-		match self.right_pane {
-			RightPane::Diff => {
-				self.diff.start_search();
-				true
-			}
-			RightPane::File => {
-				self.file_preview.start_search();
-				true
-			}
-			RightPane::Lfs => false,
-		}
-	}
-
-	pub fn stage_all_changes(&self) {
-		self.queue.push(InternalEvent::RepoOperation(
-			crate::repo_operation::RepoOperation::StageAll {
-				path: "*".into(),
-				config: self.options.borrow().status_show_untracked(),
-				last: true,
-			},
-		));
-	}
-
-	pub fn unstage_all_changes(&self) {
-		self.queue.push(InternalEvent::RepoOperation(
-			crate::repo_operation::RepoOperation::Unstage {
-				path: "*".into(),
-				last: true,
-			},
-		));
-	}
-
 	pub fn content_search_selected(
 		&mut self,
 		query: &str,
@@ -707,14 +660,6 @@ impl Status {
 				.diff
 				.goto_line(u32::try_from(line).unwrap_or(u32::MAX)),
 			RightPane::Lfs => {}
-		}
-	}
-
-	pub fn start_goto_line(&self) -> bool {
-		match self.right_pane {
-			RightPane::File => self.file_preview.start_goto_line(),
-			RightPane::Diff => self.diff.start_goto_line(),
-			RightPane::Lfs => false,
 		}
 	}
 
@@ -2528,13 +2473,16 @@ impl Component for Status {
 				.order(-1),
 			);
 
-			out.push(CommandInfo::new(
-				strings::commands::open_branch_select_popup(
-					&self.key_config,
-				),
-				true,
-				!focus_on_diff,
-			));
+			out.push(
+				CommandInfo::new(
+					strings::commands::open_branch_select_popup(
+						&self.key_config,
+					),
+					true,
+					!focus_on_diff,
+				)
+				.hidden(),
+			);
 
 			out.push(CommandInfo::new(
 				strings::commands::status_push(&self.key_config),

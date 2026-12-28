@@ -364,10 +364,6 @@ impl RevisionFilesComponent {
 		self.current_file.goto_line(line);
 	}
 
-	pub fn start_goto_line(&self) -> bool {
-		self.current_file.start_goto_line()
-	}
-
 	pub fn refresh_theme(&mut self) {
 		if self.tree.selected_file().is_none()
 			&& self.tree.selected_item().is_some()

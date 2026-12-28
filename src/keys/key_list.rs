@@ -55,9 +55,11 @@ impl From<&GituiKeyEvent> for KeyEvent {
 pub struct KeysList {
 	pub tab_status: GituiKeyEvent,
 	pub tab_log: GituiKeyEvent,
+	pub tab_refs: GituiKeyEvent,
 	pub tab_files: GituiKeyEvent,
 	pub tab_stashing: GituiKeyEvent,
 	pub tab_stashes: GituiKeyEvent,
+	pub tab_lfs: GituiKeyEvent,
 	pub tab_toggle: GituiKeyEvent,
 	pub tab_toggle_reverse: GituiKeyEvent,
 	pub toggle_workarea: GituiKeyEvent,
@@ -66,7 +68,6 @@ pub struct KeysList {
 	pub exit_popup: GituiKeyEvent,
 	pub open_commit: GituiKeyEvent,
 	pub open_commit_editor: GituiKeyEvent,
-	pub open_help: GituiKeyEvent,
 	pub open_options: GituiKeyEvent,
 	pub open_lfs: GituiKeyEvent,
 	pub move_left: GituiKeyEvent,
@@ -105,6 +106,7 @@ pub struct KeysList {
 	pub log_reset_commit: GituiKeyEvent,
 	pub log_reword_commit: GituiKeyEvent,
 	pub log_interactive_rebase: GituiKeyEvent,
+	pub log_commit_actions: GituiKeyEvent,
 	pub log_find: GituiKeyEvent,
 	pub find_commit_sha: GituiKeyEvent,
 	pub commit_amend: GituiKeyEvent,
@@ -153,7 +155,6 @@ pub struct KeysList {
 	pub newline: GituiKeyEvent,
 	pub goto_line: GituiKeyEvent,
 	pub diff_mode_toggle: GituiKeyEvent,
-	pub command_palette: GituiKeyEvent,
 	pub pane_zoom: GituiKeyEvent,
 	pub split_narrower: GituiKeyEvent,
 	pub split_wider: GituiKeyEvent,
@@ -167,9 +168,11 @@ impl Default for KeysList {
 		Self {
 			tab_status: GituiKeyEvent::new(KeyCode::Char('1'), KeyModifiers::empty()),
 			tab_log: GituiKeyEvent::new(KeyCode::Char('2'),  KeyModifiers::empty()),
-			tab_files: GituiKeyEvent::new(KeyCode::Char('3'),  KeyModifiers::empty()),
-			tab_stashing: GituiKeyEvent::new(KeyCode::Char('4'),  KeyModifiers::empty()),
+			tab_refs: GituiKeyEvent::new(KeyCode::Char('3'),  KeyModifiers::empty()),
+			tab_files: GituiKeyEvent::new(KeyCode::Char('4'),  KeyModifiers::empty()),
+			tab_stashing: GituiKeyEvent::new(KeyCode::Char('5'),  KeyModifiers::empty()),
 			tab_stashes: GituiKeyEvent::new(KeyCode::Char('5'),  KeyModifiers::empty()),
+			tab_lfs: GituiKeyEvent::new(KeyCode::Char('6'),  KeyModifiers::empty()),
 			tab_toggle: GituiKeyEvent::new(KeyCode::Tab,  KeyModifiers::empty()),
 			tab_toggle_reverse: GituiKeyEvent::new(KeyCode::BackTab,  KeyModifiers::SHIFT),
 			toggle_workarea: GituiKeyEvent::new(KeyCode::Char('w'),  KeyModifiers::empty()),
@@ -178,7 +181,6 @@ impl Default for KeysList {
 			exit_popup: GituiKeyEvent::new(KeyCode::Esc,  KeyModifiers::empty()),
 			open_commit: GituiKeyEvent::new(KeyCode::Char('c'),  KeyModifiers::empty()),
 			open_commit_editor: GituiKeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
-			open_help: GituiKeyEvent::new(KeyCode::Char('h'),  KeyModifiers::empty()),
 			open_options: GituiKeyEvent::new(KeyCode::Char('o'),  KeyModifiers::empty()),
 			open_lfs: GituiKeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
 			move_left: GituiKeyEvent::new(KeyCode::Left,  KeyModifiers::empty()),
@@ -217,6 +219,7 @@ impl Default for KeysList {
 			log_reset_commit: GituiKeyEvent { code: KeyCode::Char('R'), modifiers: KeyModifiers::SHIFT },
 			log_reword_commit: GituiKeyEvent { code: KeyCode::Char('r'), modifiers: KeyModifiers::empty() },
 			log_interactive_rebase: GituiKeyEvent::new(KeyCode::Char('i'), KeyModifiers::empty()),
+			log_commit_actions: GituiKeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()),
 			log_find: GituiKeyEvent { code: KeyCode::Char('f'), modifiers: KeyModifiers::empty() },
 			find_commit_sha: GituiKeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
 			commit_amend: GituiKeyEvent::new(KeyCode::Char('a'),  KeyModifiers::CONTROL),
@@ -265,7 +268,6 @@ impl Default for KeysList {
 			newline: GituiKeyEvent::new(KeyCode::Enter,  KeyModifiers::empty()),
 			goto_line: GituiKeyEvent::new(KeyCode::Char('L'),  KeyModifiers::SHIFT),
 			diff_mode_toggle: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::ALT),
-			command_palette: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::CONTROL),
 			pane_zoom: GituiKeyEvent::new(KeyCode::Char('z'),  KeyModifiers::empty()),
 			split_narrower: GituiKeyEvent::new(KeyCode::Char('<'),  KeyModifiers::empty()),
 			split_wider: GituiKeyEvent::new(KeyCode::Char('>'),  KeyModifiers::empty()),
@@ -334,9 +336,11 @@ impl KeysList {
 			self.tab_toggle_reverse,
 			self.tab_status,
 			self.tab_log,
+			self.tab_refs,
 			self.tab_files,
 			self.tab_stashing,
 			self.tab_stashes,
+			self.tab_lfs,
 			self.toggle_workarea,
 			self.move_left,
 			self.move_right,
@@ -429,6 +433,32 @@ mod tests {
 			keys.move_up,
 			GituiKeyEvent::new(
 				KeyCode::Char('h'),
+				KeyModifiers::NONE
+			)
+		);
+	}
+
+	#[test]
+	fn legacy_removed_key_bindings_are_ignored() {
+		let mut file = NamedTempFile::new().unwrap();
+
+		writeln!(
+			file,
+			r#"
+(
+	open_help: Some((code: F(1), modifiers: "")),
+	command_palette: Some((code: Char('p'), modifiers: "CONTROL")),
+	move_down: Some((code: Char('j'), modifiers: ""))
+)
+"#
+		)
+		.unwrap();
+
+		let keys = KeysList::init(file.path().to_path_buf());
+		assert_eq!(
+			keys.move_down,
+			GituiKeyEvent::new(
+				KeyCode::Char('j'),
 				KeyModifiers::NONE
 			)
 		);

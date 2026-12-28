@@ -67,7 +67,7 @@ impl AsyncJob for SelectionJob {
 		self.lines =
 			match lfs::file_info(&self.repo, &self.file.0, source) {
 				Ok(Some(info)) => {
-					crate::popups::lfs_file_details(&info, source)
+					crate::tabs::lfs_file_details(&info, source)
 				}
 				Ok(None) => {
 					vec!["LFS path · pointer unavailable".into()]

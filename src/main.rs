@@ -154,8 +154,14 @@ pub enum AsyncAppNotification {
 	RepoOperation(u64),
 	/// The active LFS download's progress changed.
 	LfsDownloadProgress,
-	/// The LFS menu diagnostics are ready.
-	LfsDiagnostics,
+	/// The Refs tab async data load finished.
+	RefsData,
+	/// The Refs tab right-pane commit preview is ready.
+	RefsInspector,
+	/// The dedicated LFS tab overview snapshot is ready.
+	LfsOverview,
+	/// The LFS prune dry-run preview is ready.
+	LfsPruneDryRun,
 	/// The status view's LFS information is ready.
 	LfsStatus,
 	/// Metadata for the selected status entry is ready.

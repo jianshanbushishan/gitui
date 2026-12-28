@@ -300,19 +300,10 @@ impl InteractiveRebasePopup {
 			RebaseAction::Pick => {
 				self.theme.diff_line(DiffLineType::Add, selected)
 			}
-			RebaseAction::Reword => {
-				self.theme.branch(selected, true)
-			}
-			RebaseAction::Squash | RebaseAction::Fixup => {
-				let style = self.theme.warning();
-				if selected {
-					style.bg(self.theme.with(
-						crate::ui::style::Theme::selection_bg,
-					))
-				} else {
-					style
-				}
-			}
+			RebaseAction::Reword => self.theme.branch(selected, true),
+			RebaseAction::Squash | RebaseAction::Fixup => self
+				.theme
+				.with(|t| t.apply_select(t.warning(), selected)),
 			RebaseAction::Drop => {
 				self.theme.diff_line(DiffLineType::Delete, selected)
 			}
@@ -889,6 +880,23 @@ mod tests {
 
 	fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
 		Event::Key(KeyEvent::new(code, modifiers))
+	}
+
+	#[test]
+	fn selected_squash_and_fixup_use_selection_colors() {
+		let env = Environment::test_env();
+		let theme = crate::ui::style::Theme::default_light();
+		env.theme.replace(theme.clone());
+		let popup = InteractiveRebasePopup::new(&env);
+		for action in [RebaseAction::Squash, RebaseAction::Fixup] {
+			let style = popup.action_style(action, true);
+			assert_eq!(style.fg, theme.selection_fg());
+			assert_eq!(style.bg, Some(theme.selection_bg()));
+			assert_eq!(
+				popup.action_style(action, false).fg,
+				theme.warning().fg
+			);
+		}
 	}
 
 	#[test]

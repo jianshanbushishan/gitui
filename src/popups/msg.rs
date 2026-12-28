@@ -8,7 +8,6 @@ use crate::{
 	clipboard::copy_string,
 	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
-	popups::PaletteAction,
 	queue::{InternalEvent, Queue},
 	strings, ui,
 };
@@ -288,9 +287,8 @@ impl Component for MsgPopup {
 					&& e.code == KeyCode::Char('p')
 				{
 					self.hide();
-					self.queue.push(InternalEvent::PaletteAction(
-						PaletteAction::Pull,
-					));
+					self.queue
+						.push(InternalEvent::PullCurrentBranch);
 					return Ok(EventState::Consumed);
 				}
 				if key_match(e, self.key_config.keys.exit_popup)
@@ -527,16 +525,6 @@ impl MsgPopup {
 		)
 	}
 
-	///
-	pub fn show_info(&mut self, msg: &str) -> Result<()> {
-		self.set_new_msg(
-			msg,
-			strings::msg_title_info(&self.key_config),
-			false,
-			true,
-		)
-	}
-
 	pub fn show_success(
 		&mut self,
 		title: &str,
@@ -665,7 +653,7 @@ mod tests {
 		assert!(!popup.is_visible());
 		assert!(matches!(
 			env.queue.pop(),
-			Some(InternalEvent::PaletteAction(PaletteAction::Pull))
+			Some(InternalEvent::PullCurrentBranch)
 		));
 	}
 }

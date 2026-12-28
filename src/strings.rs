@@ -59,12 +59,6 @@ pub fn push_tags_states_done() -> &'static str {
 pub fn popup_title_submodules() -> &'static str {
 	tr("Submodules", "子模块")
 }
-pub fn popup_title_remotes() -> &'static str {
-	tr("Remotes", "远程仓库")
-}
-pub fn popup_subtitle_remotes() -> &'static str {
-	tr("Details", "详情")
-}
 pub fn popup_title_fuzzy_find() -> &'static str {
 	tr("Fuzzy Finder", "模糊查找")
 }
@@ -97,12 +91,6 @@ pub mod symbol {
 	pub const EMPTY_STR: &str = "";
 }
 
-pub fn title_branches() -> String {
-	tr("Branches", "分支管理").to_string()
-}
-pub fn title_tags() -> String {
-	tr("Tags", "标签管理").to_string()
-}
 pub fn title_status(_key_config: &SharedKeyConfig) -> String {
 	tr("Unstaged Changes", "未暂存变更").to_string()
 }
@@ -126,6 +114,13 @@ pub fn tab_log(key_config: &SharedKeyConfig) -> String {
 		key_config.get_hint(key_config.keys.tab_log)
 	)
 }
+pub fn tab_refs(key_config: &SharedKeyConfig) -> String {
+	format!(
+		"{} [{}]",
+		tr("Refs", "分支标签"),
+		key_config.get_hint(key_config.keys.tab_refs)
+	)
+}
 pub fn tab_files(key_config: &SharedKeyConfig) -> String {
 	format!(
 		"{} [{}]",
@@ -140,6 +135,12 @@ pub fn tab_stashes(key_config: &SharedKeyConfig) -> String {
 		key_config.get_hint(key_config.keys.tab_stashing)
 	)
 }
+pub fn tab_lfs(key_config: &SharedKeyConfig) -> String {
+	format!(
+		"LFS [{}]",
+		key_config.get_hint(key_config.keys.tab_lfs)
+	)
+}
 pub fn tab_divider(_key_config: &SharedKeyConfig) -> String {
 	" | ".to_string()
 }
@@ -151,9 +152,6 @@ pub fn msg_opening_editor(_key_config: &SharedKeyConfig) -> String {
 }
 pub fn msg_title_error(_key_config: &SharedKeyConfig) -> String {
 	tr("Error", "操作失败").to_string()
-}
-pub fn msg_title_info(_key_config: &SharedKeyConfig) -> String {
-	tr("Info", "提示").to_string()
 }
 pub fn commit_title() -> String {
 	tr("Commit", "提交变更").to_string()
@@ -508,9 +506,6 @@ pub fn tag_popup_annotation_msg() -> String {
 pub fn stashlist_title(_key_config: &SharedKeyConfig) -> String {
 	tr("Stashes", "储藏列表").to_string()
 }
-pub fn help_title(_key_config: &SharedKeyConfig) -> String {
-	tr("Help: all commands", "帮助：全部快捷键").to_string()
-}
 pub fn loading_text(_key_config: &SharedKeyConfig) -> String {
 	tr("Loading…", "正在加载…").to_string()
 }
@@ -812,12 +807,9 @@ pub mod commands {
 		key_config: &SharedKeyConfig,
 	) -> CommandText {
 		let keys = format!(
-			"{}{}{}{}{}",
+			"{}-{}",
 			key_config.get_hint(key_config.keys.tab_status),
-			key_config.get_hint(key_config.keys.tab_log),
-			key_config.get_hint(key_config.keys.tab_files),
-			key_config.get_hint(key_config.keys.tab_stashing),
-			key_config.get_hint(key_config.keys.tab_stashes),
+			key_config.get_hint(key_config.keys.tab_lfs),
 		);
 		cmd(
 			"Tab",
@@ -840,23 +832,135 @@ pub mod commands {
 			group_general(),
 		)
 	}
-	pub fn help_open(key_config: &SharedKeyConfig) -> CommandText {
+	pub fn open_lfs(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
-			"Help",
-			"帮助",
-			&key_config.get_hint(key_config.keys.open_help),
-			"open this help screen",
-			"打开快捷键帮助界面",
+			"Git LFS",
+			"Git LFS",
+			&key_config.get_hint(key_config.keys.open_lfs),
+			"open Git LFS manager tab",
+			"打开 Git LFS 管理标签页",
 			group_general(),
 		)
 	}
-	pub fn open_lfs(key_config: &SharedKeyConfig) -> CommandText {
+	pub fn log_commit_actions(
+		key_config: &SharedKeyConfig,
+	) -> CommandText {
 		cmd(
-			"Git LFS / Download",
-			"Git LFS / 下载",
-			&key_config.get_hint(key_config.keys.open_lfs),
-			"show Git LFS information and file download actions",
-			"查看 Git LFS 信息并下载对象",
+			"Actions",
+			"提交操作",
+			&key_config.get_hint(key_config.keys.log_commit_actions),
+			"open commit actions menu (tag, branch, reword, revert, reset, rebase)",
+			"打开提交操作菜单（标签/分支/改说明/回滚/重置/变基）",
+			group_log(),
+		)
+	}
+	pub fn refs_switch_subtab() -> CommandText {
+		cmd(
+			"Sub-tab",
+			"切换子页",
+			"[/]",
+			"switch between local, remote, tags, and remotes sub-tabs",
+			"在本地分支/远程分支/标签/远程仓库间切换",
+			group_branches(),
+		)
+	}
+	pub fn lfs_download_selected() -> CommandText {
+		cmd(
+			"Download",
+			"下载选中",
+			"d",
+			"download selected or marked LFS file(s)",
+			"下载当前或已标记的 LFS 文件",
+			group_general(),
+		)
+	}
+	pub fn lfs_download_all() -> CommandText {
+		cmd(
+			"Download All",
+			"下载全部",
+			"⇧D",
+			"download all pending LFS objects for HEAD",
+			"下载当前 HEAD 全部待拉取的 LFS 对象",
+			group_general(),
+		)
+	}
+	pub fn lfs_restore() -> CommandText {
+		cmd(
+			"Restore",
+			"缓存还原",
+			"r",
+			"restore cached LFS pointers without downloading",
+			"从本地缓存离线还原 LFS 文件",
+			group_general(),
+		)
+	}
+	pub fn lfs_filter_status() -> CommandText {
+		cmd(
+			"Filter",
+			"筛选状态",
+			"u",
+			"cycle LFS file status filter",
+			"切换 LFS 文件状态筛选",
+			group_general(),
+		)
+	}
+	pub fn lfs_mark() -> CommandText {
+		cmd(
+			"Mark",
+			"多选",
+			"˽",
+			"toggle mark on selected LFS file",
+			"标记/取消标记当前 LFS 文件",
+			group_general(),
+		)
+	}
+	pub fn lfs_add_rule() -> CommandText {
+		cmd(
+			"Add Rule",
+			"添加规则",
+			"a",
+			"add a Git LFS tracking pattern to .gitattributes",
+			"向 .gitattributes 添加 LFS 追踪规则",
+			group_general(),
+		)
+	}
+	pub fn lfs_remove_rule() -> CommandText {
+		cmd(
+			"Remove Rule",
+			"移除规则",
+			"⇧D",
+			"remove the selected Git LFS tracking pattern",
+			"移除选中的 LFS 追踪规则",
+			group_general(),
+		)
+	}
+	pub fn lfs_prune() -> CommandText {
+		cmd(
+			"Prune Cache",
+			"清理缓存",
+			"⇧P",
+			"prune old unreferenced LFS objects from local cache",
+			"清理本地过期未引用的 LFS 缓存对象",
+			group_general(),
+		)
+	}
+	pub fn lfs_init() -> CommandText {
+		cmd(
+			"Init/Repair",
+			"初始化/修复",
+			"⇧I",
+			"install or repair Git LFS filters and pre-push hook",
+			"安装或修复 Git LFS 过滤器与 pre-push 钩子",
+			group_general(),
+		)
+	}
+	pub fn lfs_refresh() -> CommandText {
+		cmd(
+			"Refresh",
+			"刷新",
+			"R",
+			"refresh Git LFS overview",
+			"刷新 Git LFS 状态概览",
 			group_general(),
 		)
 	}
@@ -1022,18 +1126,6 @@ pub mod commands {
 			&key_config.get_hint(key_config.keys.log_mark_commit),
 			"toggle search option selected",
 			"切换当前选中的搜索选项",
-			group_log(),
-		)
-	}
-	pub fn show_tag_annotation(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Annotation",
-			"附注",
-			&key_config.get_hint(key_config.keys.move_right),
-			"show tag annotation",
-			"查看标签附注",
 			group_log(),
 		)
 	}
@@ -1215,7 +1307,6 @@ pub mod commands {
 			"关闭提示弹窗",
 			group_general(),
 		)
-		.hide_help()
 	}
 	pub fn validate_msg(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
@@ -1226,7 +1317,6 @@ pub mod commands {
 			"确认输入",
 			group_general(),
 		)
-		.hide_help()
 	}
 	pub fn abort_merge(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
@@ -1257,16 +1347,6 @@ pub mod commands {
 			&key_config.get_hint(key_config.keys.view_submodules),
 			"open submodule view",
 			"打开子模块列表",
-			group_general(),
-		)
-	}
-	pub fn view_remotes(key_config: &SharedKeyConfig) -> CommandText {
-		cmd(
-			"Remotes",
-			"远程仓库",
-			&key_config.get_hint(key_config.keys.view_remotes),
-			"open remotes view",
-			"打开远程仓库管理",
 			group_general(),
 		)
 	}
@@ -1329,7 +1409,6 @@ pub mod commands {
 			"确认远程仓库名称",
 			group_branches(),
 		)
-		.hide_help()
 	}
 	pub fn remote_confirm_url_msg(
 		key_config: &SharedKeyConfig,
@@ -1342,7 +1421,6 @@ pub mod commands {
 			"确认远程仓库地址",
 			group_branches(),
 		)
-		.hide_help()
 	}
 	pub fn open_submodule(
 		key_config: &SharedKeyConfig,
@@ -1482,7 +1560,6 @@ pub mod commands {
 			"执行提交（提交说明非空时可用）",
 			group_commit_popup(),
 		)
-		.hide_help()
 	}
 	pub fn commit_generate(
 		key_config: &SharedKeyConfig,
@@ -1506,7 +1583,6 @@ pub mod commands {
 			"插入换行",
 			group_commit_popup(),
 		)
-		.hide_help()
 	}
 	pub fn toggle_verify(
 		key_config: &SharedKeyConfig,
@@ -1968,16 +2044,6 @@ pub mod commands {
 			group_log(),
 		)
 	}
-	pub fn reset_branch(key_config: &SharedKeyConfig) -> CommandText {
-		cmd(
-			"Reset",
-			"重置",
-			&key_config.get_hint(key_config.keys.reset_branch),
-			"confirm reset",
-			"重置到该分支",
-			group_branches(),
-		)
-	}
 	pub fn reset_type(key_config: &SharedKeyConfig) -> CommandText {
 		let keys = format!(
 			"{}{}",
@@ -2033,7 +2099,6 @@ pub mod commands {
 			"确认创建分支",
 			group_branches(),
 		)
-		.hide_help()
 	}
 	pub fn open_branch_create_popup(
 		key_config: &SharedKeyConfig,
@@ -2058,7 +2123,6 @@ pub mod commands {
 			"确认重命名分支",
 			group_branches(),
 		)
-		.hide_help()
 	}
 	pub fn rename_branch_popup(
 		key_config: &SharedKeyConfig,
@@ -2156,19 +2220,6 @@ pub mod commands {
 			group_branches(),
 		)
 	}
-	pub fn toggle_branch_popup(
-		key_config: &SharedKeyConfig,
-		local: bool,
-	) -> CommandText {
-		cmd(
-			if local { "Remote" } else { "Local" },
-			if local { "远程分支" } else { "本地分支" },
-			&key_config.get_hint(key_config.keys.tab_toggle),
-			"toggle branch type (remote/local)",
-			"切换查看本地或远程分支",
-			group_branches(),
-		)
-	}
 	pub fn open_branch_select_popup(
 		key_config: &SharedKeyConfig,
 	) -> CommandText {
@@ -2179,18 +2230,6 @@ pub mod commands {
 			"open branch popup",
 			"打开分支管理弹窗",
 			group_branches(),
-		)
-	}
-	pub fn open_tags_popup(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Tags",
-			"标签",
-			&key_config.get_hint(key_config.keys.tags),
-			"open tags popup",
-			"打开标签管理弹窗",
-			group_general(),
 		)
 	}
 	pub fn delete_tag_popup(

@@ -493,13 +493,6 @@ impl InspectCommitPopup {
 		}
 	}
 
-	pub fn start_goto_line(&self) -> bool {
-		match self.right_pane {
-			RightPane::Diff => self.diff.start_goto_line(),
-			RightPane::File => self.file_preview.start_goto_line(),
-		}
-	}
-
 	pub fn refresh_theme(&mut self) {
 		self.diff.rebuild_model();
 		self.file_preview.refresh_theme();

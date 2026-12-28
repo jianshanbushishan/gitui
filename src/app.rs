@@ -2,7 +2,7 @@ use crate::{
 	args::CliArgs,
 	cmdbar::{CommandBar, PrimaryCta},
 	components::{
-		command_pump, event_pump, CommandInfo, CommandText,
+		command_pump, event_pump, CommandInfo,
 		Component, DrawableComponent, FuzzyFinderTarget,
 	},
 	i18n::{current_language, tr, UiLanguage},
@@ -15,19 +15,17 @@ use crate::{
 	popup_stack::PopupStack,
 	popups::{
 		draw_lfs_progress, AppOption, BlameFilePopup,
-		BranchListPopup, CheckoutOptionPopup, CommandPalettePopup,
+		CheckoutOptionPopup, CommitActionsPopup,
 		CommitPopup, CompareCommitsPopup, ConfirmPopup,
 		ConflictResolverPopup, ContentSearchPopup, CreateBranchPopup,
-		CreateRemotePopup,
-		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
-		FuzzyFindPopup, GotoLinePopup, HelpPopup, InspectCommitPopup,
-		InteractiveRebasePopup, LfsPopup, LogSearchPopup, MsgPopup, OptionsPopup,
-		PaletteAction, PaletteContext, PullPopup, PushPopup,
-		PushTagsPopup, RemoteListPopup, RenameBranchPopup,
+		CreateRemotePopup, ExternalEditorPopup, FetchPopup,
+		FileRevlogPopup, FuzzyFindPopup, GotoLinePopup,
+		InspectCommitPopup, InteractiveRebasePopup, LogSearchPopup,
+		MsgPopup, OptionsPopup,
+		PullPopup, PushPopup, PushTagsPopup, RenameBranchPopup,
 		RenameRemotePopup, ResetPopup, RevisionFilesPopup,
 		StashMsgPopup, StashingOptions, SubmodulesListPopup,
-		TagCommitPopup,
-		TagListPopup, UpdateRemoteUrlPopup,
+		TagCommitPopup, UpdateRemoteUrlPopup,
 	},
 	queue::{
 		Action, AppTabs, InternalEvent, NeedsUpdate, Queue,
@@ -38,7 +36,7 @@ use crate::{
 		RepoOperation,
 	},
 	strings::{self, order},
-	tabs::{FilesTab, Revlog, StashList, Status},
+	tabs::{FilesTab, LfsTab, RefsSubTab, RefsTab, Revlog, StashList, Status},
 	try_or_popup,
 	ui::{
 		style::{SharedTheme, Theme, ThemePreset},
@@ -84,7 +82,6 @@ pub enum QuitState {
 pub struct App {
 	repo: RepoPathRef,
 	do_quit: QuitState,
-	help_popup: HelpPopup,
 	msg_popup: MsgPopup,
 	confirm_popup: ConfirmPopup,
 	conflict_resolver_popup: ConflictResolverPopup,
@@ -109,16 +106,12 @@ pub struct App {
 	create_remote_popup: CreateRemotePopup,
 	rename_remote_popup: RenameRemotePopup,
 	update_remote_url_popup: UpdateRemoteUrlPopup,
-	remotes_popup: RemoteListPopup,
 	rename_branch_popup: RenameBranchPopup,
-	select_branch_popup: BranchListPopup,
+	commit_actions_popup: CommitActionsPopup,
 	options_popup: OptionsPopup,
-	command_palette_popup: CommandPalettePopup,
 	submodule_popup: SubmodulesListPopup,
-	tags_popup: TagListPopup,
 	reset_popup: ResetPopup,
 	checkout_option_popup: CheckoutOptionPopup,
-	lfs_popup: LfsPopup,
 	repo_operation: Option<PendingOperation>,
 	repo_operation_sender: Sender<AsyncAppNotification>,
 	cmdbar: RefCell<CommandBar>,
@@ -126,11 +119,14 @@ pub struct App {
 	top_bar_area: Cell<Rect>,
 	tab_hit_ranges: RefCell<Vec<(u16, u16)>>,
 	repo_uses_lfs: bool,
+	lfs_tab_forced: bool,
 	tab: usize,
 	revlog: Revlog,
 	status_tab: Status,
+	refs_tab: RefsTab,
 	stashlist_tab: StashList,
 	files_tab: FilesTab,
+	lfs_tab: LfsTab,
 	queue: Queue,
 	theme: SharedTheme,
 	theme_path: PathBuf,
@@ -223,20 +219,20 @@ impl App {
 					select_file = Some(Path::new(".").join(path));
 				}
 			}
-			2
+			3
 		} else {
 			env.options.borrow().current_tab()
 		};
 
-		let repo_uses_lfs = repo_work_dir(&env.repo.borrow())
-			.ok()
-			.and_then(|dir| {
-				std::fs::read_to_string(
-					Path::new(&dir).join(".gitattributes"),
-				)
-				.ok()
-			})
-			.is_some_and(|attrs| attrs.contains("filter=lfs"));
+		let repo_uses_lfs =
+			repo_work_dir(&env.repo.borrow()).is_ok_and(|dir| {
+				let root = Path::new(&dir);
+				root.join(".lfsconfig").exists()
+					|| std::fs::read_to_string(
+						root.join(".gitattributes"),
+					)
+					.is_ok_and(|attrs| attrs.contains("filter=lfs"))
+			});
 
 		if env.options.borrow().mouse_support() {
 			crate::set_mouse_capture(true);
@@ -268,12 +264,9 @@ impl App {
 			create_remote_popup: CreateRemotePopup::new(&env),
 			rename_remote_popup: RenameRemotePopup::new(&env),
 			update_remote_url_popup: UpdateRemoteUrlPopup::new(&env),
-			remotes_popup: RemoteListPopup::new(&env),
 			rename_branch_popup: RenameBranchPopup::new(&env),
-			select_branch_popup: BranchListPopup::new(&env),
-			tags_popup: TagListPopup::new(&env),
+			commit_actions_popup: CommitActionsPopup::new(&env),
 			options_popup: OptionsPopup::new(&env),
-			command_palette_popup: CommandPalettePopup::new(&env),
 			submodule_popup: SubmodulesListPopup::new(&env),
 			log_search_popup: LogSearchPopup::new(&env),
 			fuzzy_find_popup: FuzzyFindPopup::new(&env),
@@ -287,14 +280,15 @@ impl App {
 			top_bar_area: Cell::new(Rect::default()),
 			tab_hit_ranges: RefCell::new(Vec::new()),
 			repo_uses_lfs,
-			help_popup: HelpPopup::new(&env),
+			lfs_tab_forced: false,
 			msg_popup: MsgPopup::new(&env),
 			revlog: Revlog::new(&env),
 			status_tab: Status::new(&env),
+			refs_tab: RefsTab::new(&env),
 			stashlist_tab: StashList::new(&env),
 			files_tab: FilesTab::new(&env, select_file),
+			lfs_tab: LfsTab::new(&env),
 			checkout_option_popup: CheckoutOptionPopup::new(&env),
-			lfs_popup: LfsPopup::new(&env),
 			repo_operation: None,
 			repo_operation_sender: env.sender_app.clone(),
 			goto_line_popup: GotoLinePopup::new(&env),
@@ -314,6 +308,9 @@ impl App {
 		};
 
 		app.set_tab(tab)?;
+		if app.repo_uses_lfs {
+			app.lfs_tab.trigger_background_refresh();
+		}
 		if let Some(warning) =
 			app.options.borrow_mut().take_startup_warning()
 		{
@@ -372,8 +369,10 @@ impl App {
 			match self.tab {
 				0 => self.status_tab.draw(f, chunks_main[1])?,
 				1 => self.revlog.draw(f, chunks_main[1])?,
-				2 => self.files_tab.draw(f, chunks_main[1])?,
-				3 => self.stashlist_tab.draw(f, chunks_main[1])?,
+				2 => self.refs_tab.draw(f, chunks_main[1])?,
+				3 => self.files_tab.draw(f, chunks_main[1])?,
+				4 => self.stashlist_tab.draw(f, chunks_main[1])?,
+				5 => self.lfs_tab.draw(f, chunks_main[1])?,
 				_ => bail!("unknown tab"),
 			}
 		}
@@ -516,25 +515,6 @@ impl App {
 			} else if let Event::Key(k) = &ev {
 				let new_flags = if key_match(
 					k,
-					self.key_config.keys.command_palette,
-				) && !self.any_popup_visible()
-				{
-					let (staged_count, unstaged_count) =
-						self.status_tab.dirty_counts();
-					self.command_palette_popup.open_with_context(
-						PaletteContext {
-							staged_count,
-							unstaged_count,
-							has_branch: self
-								.status_tab
-								.branch_name_cached()
-								.is_some(),
-							active_tab: self.tab,
-						},
-					)?;
-					NeedsUpdate::COMMANDS
-				} else if key_match(
-					k,
 					self.key_config.keys.stashing_save,
 				) && self.tab == 0
 					&& !self.any_popup_visible()
@@ -587,6 +567,9 @@ impl App {
 					self.key_config.keys.tab_log,
 				) || key_match(
 					k,
+					self.key_config.keys.tab_refs,
+				) || key_match(
+					k,
 					self.key_config.keys.tab_files,
 				) || key_match(
 					k,
@@ -594,6 +577,9 @@ impl App {
 				) || key_match(
 					k,
 					self.key_config.keys.tab_stashes,
+				) || key_match(
+					k,
+					self.key_config.keys.tab_lfs,
 				) {
 					self.switch_tab(k)?;
 					NeedsUpdate::COMMANDS
@@ -609,17 +595,11 @@ impl App {
 				) {
 					self.options_popup.show()?;
 					NeedsUpdate::ALL
-				} else if key_match(
-					k,
-					self.key_config.keys.open_help,
-				) {
-					self.help_popup.show()?;
-					NeedsUpdate::COMMANDS
 				} else if key_match(k, self.key_config.keys.open_lfs)
 					&& self.repo_operation.is_none()
 					&& !self.any_popup_visible()
 				{
-					self.open_lfs_menu();
+					self.open_lfs_tab()?;
 					NeedsUpdate::COMMANDS
 				} else {
 					NeedsUpdate::empty()
@@ -699,6 +679,7 @@ impl App {
 			self.status_tab.refresh_repo_context();
 		}
 		self.revlog.update()?;
+		self.refs_tab.update();
 		self.files_tab.update()?;
 		self.stashlist_tab.update()?;
 		self.reset_popup.update()?;
@@ -724,13 +705,20 @@ impl App {
 			return Ok(());
 		}
 		self.status_tab.update_async(ev)?;
+		if !self.repo_uses_lfs && self.status_tab.has_lfs_paths() {
+			self.repo_uses_lfs = true;
+			self.lfs_tab.trigger_background_refresh();
+		}
 		if let AsyncNotification::App(
 			AsyncAppNotification::RepoOperation(id),
 		) = ev
 		{
 			self.finish_repo_operation(id)?;
 		}
-		self.lfs_popup.update_async(ev);
+		if self.lfs_tab.update_async(ev) {
+			self.repo_uses_lfs = true;
+		}
+		self.refs_tab.update_async(ev);
 		self.commit_popup.update_async(ev);
 		self.inspect_commit_popup.update_async(ev);
 
@@ -745,7 +733,6 @@ impl App {
 			self.push_tags_popup.update_git(ev)?;
 			self.pull_popup.update_git(ev);
 			self.fetch_popup.update_git(ev);
-			self.select_branch_popup.update_git(ev)?;
 		}
 
 		self.files_tab.update_async(ev);
@@ -753,7 +740,6 @@ impl App {
 		self.content_search_popup.update(ev);
 		self.blame_file_popup.update_async(ev)?;
 		self.revision_files_popup.update(ev);
-		self.tags_popup.update(ev);
 
 		//TODO: better system for this
 		// can we simply process the queue here and everyone just uses the queue to schedule a cmd update?
@@ -779,6 +765,8 @@ impl App {
 			|| self.repo_operation.is_some()
 			|| self.commit_popup.any_work_pending()
 			|| self.revlog.any_work_pending()
+			|| self.refs_tab.any_work_pending()
+			|| self.lfs_tab.any_work_pending()
 			|| self.files_tab.anything_pending()
 			|| self.blame_file_popup.any_work_pending()
 			|| self.file_revlog_popup.any_work_pending()
@@ -790,7 +778,6 @@ impl App {
 			|| self.pull_popup.any_work_pending()
 			|| self.fetch_popup.any_work_pending()
 			|| self.revision_files_popup.any_work_pending()
-			|| self.tags_popup.any_work_pending()
 	}
 
 	/// a push is currently running (drives ticker-based popup redraws)
@@ -827,11 +814,11 @@ impl App {
 					.options
 					.borrow_mut()
 					.adjust_status_left_ratio(delta),
-				1 | 3 => self
+				1 | 2 | 4 | 5 => self
 					.options
 					.borrow_mut()
 					.adjust_log_left_ratio(delta),
-				2 => self
+				3 => self
 					.options
 					.borrow_mut()
 					.adjust_detail_left_ratio(delta),
@@ -894,18 +881,14 @@ impl App {
 			interactive_rebase_popup,
 		],
 		modal: [
-			command_palette_popup,
 			options_popup,
-			tags_popup,
+			commit_actions_popup,
 			submodule_popup,
-			select_branch_popup,
 			rename_branch_popup,
-			remotes_popup,
 			update_remote_url_popup,
 			rename_remote_popup,
 			create_remote_popup,
 			create_branch_popup,
-			lfs_popup,
 			checkout_option_popup,
 			reset_popup,
 			tag_commit_popup,
@@ -920,15 +903,16 @@ impl App {
 			fuzzy_find_popup,
 			log_search_popup,
 			goto_line_popup,
-			help_popup,
 			confirm_popup,
 			msg_popup,
 		],
 		tabs: [
 			revlog,
 			status_tab,
+			refs_tab,
 			files_tab,
 			stashlist_tab,
+			lfs_tab,
 		]
 	);
 
@@ -936,10 +920,10 @@ impl App {
 		let lang = self.options.borrow().ui_language();
 		self.status_tab.refresh_locale();
 		self.revlog.refresh_locale();
+		self.refs_tab.refresh_locale();
 		self.stashlist_tab.refresh_locale();
+		self.lfs_tab.refresh_locale();
 		self.blame_file_popup.refresh_locale();
-		self.command_palette_popup.refresh_locale();
-		self.help_popup.refresh_locale();
 		self.cmdbar.borrow_mut().refresh_locale();
 		self.toast.show(format!(
 			"{}: {}",
@@ -997,17 +981,34 @@ impl App {
 		false
 	}
 
+	fn show_lfs_tab(&self) -> bool {
+		self.repo_uses_lfs
+			|| self.status_tab.has_lfs_paths()
+			|| self.lfs_tab.has_lfs_repo()
+			|| self.lfs_tab_forced
+	}
+
+	fn visible_tab_count(&self) -> usize {
+		if self.show_lfs_tab() {
+			6
+		} else {
+			5
+		}
+	}
+
 	fn get_tabs(&mut self) -> Vec<&mut dyn Component> {
 		vec![
 			&mut self.status_tab,
 			&mut self.revlog,
+			&mut self.refs_tab,
 			&mut self.files_tab,
 			&mut self.stashlist_tab,
+			&mut self.lfs_tab,
 		]
 	}
 
 	fn toggle_tabs(&mut self, reverse: bool) -> Result<()> {
-		let tabs_len = self.get_tabs().len();
+		let tabs_len = self.visible_tab_count();
 		let new_tab = if reverse {
 			self.tab.wrapping_sub(1).min(tabs_len.saturating_sub(1))
 		} else {
@@ -1022,22 +1023,25 @@ impl App {
 			self.switch_to_tab(&AppTabs::Status)?;
 		} else if key_match(k, self.key_config.keys.tab_log) {
 			self.switch_to_tab(&AppTabs::Log)?;
+		} else if key_match(k, self.key_config.keys.tab_refs) {
+			self.switch_to_tab(&AppTabs::Refs)?;
 		} else if key_match(k, self.key_config.keys.tab_files) {
 			self.switch_to_tab(&AppTabs::Files)?;
-		} else if key_match(k, self.key_config.keys.tab_stashing) {
-			self.switch_to_tab(&AppTabs::Stashing)?;
-		} else if key_match(k, self.key_config.keys.tab_stashes) {
+		} else if key_match(k, self.key_config.keys.tab_stashing)
+			|| key_match(k, self.key_config.keys.tab_stashes)
+		{
 			self.switch_to_tab(&AppTabs::Stashlist)?;
+		} else if key_match(k, self.key_config.keys.tab_lfs) {
+			self.switch_to_tab(&AppTabs::Lfs)?;
 		}
 
 		Ok(())
 	}
 
 	fn set_tab(&mut self, tab: usize) -> Result<()> {
+		let max_tabs = self.visible_tab_count();
+		let tab = tab.min(max_tabs.saturating_sub(1));
 		let tabs = self.get_tabs();
-		// Clamp a persisted tab index that is out of range (e.g. the old
-		// Reflog tab was removed), so no tab is silently left unshown.
-		let tab = tab.min(tabs.len().saturating_sub(1));
 		for (i, t) in tabs.into_iter().enumerate() {
 			if tab == i {
 				t.show()?;
@@ -1056,18 +1060,68 @@ impl App {
 		match tab {
 			AppTabs::Status => self.set_tab(0)?,
 			AppTabs::Log => self.set_tab(1)?,
-			AppTabs::Files => self.set_tab(2)?,
-			// Both key [4] (Stashing) and legacy key [5] (Stashlist) map
-			// cleanly to the unified Stashes [4] workspace.
-			AppTabs::Stashing | AppTabs::Stashlist => {
-				self.set_tab(3)?;
+			AppTabs::Refs => self.set_tab(2)?,
+			AppTabs::Files => self.set_tab(3)?,
+			AppTabs::Stashlist => {
+				self.set_tab(4)?;
+			}
+			AppTabs::Lfs => {
+				if self.show_lfs_tab() {
+					self.set_tab(5)?;
+				}
 			}
 		}
 		Ok(())
 	}
 
+	#[allow(clippy::too_many_lines)]
 	fn compute_primary_cta(&self) -> Option<PrimaryCta> {
-		if self.any_popup_visible() || self.tab != 0 {
+		if self.any_popup_visible() {
+			return None;
+		}
+		if self.tab == 1 {
+			let marked = self.revlog.marked_count();
+			if marked == 1 {
+				return Some(PrimaryCta {
+					label: format!(
+						"▶ {} [⇧C]",
+						tr("Compare HEAD", "对比 HEAD")
+					),
+					is_danger: false,
+				});
+			}
+			if marked == 2 {
+				return Some(PrimaryCta {
+					label: format!(
+						"▶ {} [⇧C]",
+						tr("Compare 2 commits", "对比 2 个提交")
+					),
+					is_danger: false,
+				});
+			}
+			return None;
+		}
+		if self.tab == 2 {
+			let unpushed = self.refs_tab.unpushed_tags_count();
+			if self.refs_tab.is_tags_subtab() && unpushed > 0 {
+				return Some(PrimaryCta {
+					label: match current_language() {
+						UiLanguage::En => {
+							format!("↑ Push {unpushed} tags [p]")
+						}
+						UiLanguage::Zh => {
+							format!("↑ 推送 {unpushed} 个标签 [p]")
+						}
+					},
+					is_danger: false,
+				});
+			}
+			return None;
+		}
+		if self.tab == 5 {
+			return self.lfs_tab.primary_cta(&self.key_config);
+		}
+		if self.tab != 0 {
 			return None;
 		}
 		let repo_state = self.status_tab.repo_state();
@@ -1160,28 +1214,27 @@ impl App {
 		None
 	}
 
-	fn update_commands(&mut self) {
-		if self.help_popup.is_visible() {
-			self.help_popup.set_cmds(self.commands(true));
-		}
+	fn update_commands(&self) {
 		let cta = self.compute_primary_cta();
-		let loading_hint = if let Some(op) = &self.repo_operation {
-			Some(format!(
-				"{}… · [Esc] {}",
-				op.label,
-				tr("Cancel", "取消")
-			))
-		} else if self.status_tab.anything_pending() {
-			Some(
-				tr("Loading repository…", "正在加载仓库…").to_owned(),
-			)
-		} else {
-			None
-		};
+		let loading_hint = self.repo_operation.as_ref().map_or_else(
+			|| {
+				self.status_tab.anything_pending().then(|| {
+					tr("Loading repository…", "正在加载仓库…")
+						.to_owned()
+				})
+			},
+			|op| {
+				Some(format!(
+					"{}… · [Esc] {}",
+					op.label,
+					tr("Cancel", "取消")
+				))
+			},
+		);
 		let mut cmdbar = self.cmdbar.borrow_mut();
 		cmdbar.set_primary_cta(cta);
 		cmdbar.set_loading_hint(loading_hint);
-		cmdbar.set_cmds(self.commands(false));
+		cmdbar.set_cmds(self.commands());
 	}
 
 	fn process_queue(&mut self, flags: NeedsUpdate) -> Result<()> {
@@ -1206,10 +1259,10 @@ impl App {
 			self.update_commands();
 		}
 		if flags.contains(NeedsUpdate::BRANCHES) {
-			self.select_branch_popup.update_branches()?;
+			self.refs_tab.update_branches();
 		}
 		if flags.contains(NeedsUpdate::REMOTES) {
-			self.remotes_popup.update_remotes()?;
+			self.refs_tab.update_remotes();
 		}
 
 		Ok(())
@@ -1269,9 +1322,6 @@ impl App {
 			InternalEvent::RepoOperation(operation) => {
 				self.start_repo_operation(operation);
 			}
-			InternalEvent::OpenLfs(file) => {
-				self.lfs_popup.open(file)?;
-			}
 			InternalEvent::ConfirmedAction(action) => {
 				self.process_confirmed_action(action, &mut flags)?;
 			}
@@ -1281,11 +1331,6 @@ impl App {
 			}
 			InternalEvent::ShowErrorMsg(msg) => {
 				self.msg_popup.show_error(msg.as_str())?;
-				flags
-					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
-			}
-			InternalEvent::ShowInfoMsg(msg) => {
-				self.msg_popup.show_info(msg.as_str())?;
 				flags
 					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 			}
@@ -1302,8 +1347,11 @@ impl App {
 			InternalEvent::ShowWarningToast(msg) => {
 				self.toast.show_warning(msg);
 			}
-			InternalEvent::PaletteAction(action) => {
-				self.execute_palette_action(action, &mut flags)?;
+			InternalEvent::PullCurrentBranch => {
+				if let Some(branch) = self.status_tab.current_branch() {
+					self.queue.push(InternalEvent::Pull(branch));
+				}
+				flags.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::Update(u) => flags.insert(u),
 			InternalEvent::OpenCommit => {
@@ -1347,18 +1395,23 @@ impl App {
 				self.update_remote_url_popup
 					.open(remote_name, cur_url)?;
 			}
-			InternalEvent::ViewRemotes => {
-				self.remotes_popup.open()?;
-			}
 			InternalEvent::CreateBranch => {
 				self.create_branch_popup.open()?;
+			}
+			InternalEvent::CreateBranchAt(id) => {
+				self.create_branch_popup.open_at(id)?;
+			}
+			InternalEvent::OpenCommitActions { id, summary } => {
+				self.commit_actions_popup.open(id, summary)?;
 			}
 			InternalEvent::RenameBranch(branch_ref, cur_name) => {
 				self.rename_branch_popup
 					.open(branch_ref, cur_name)?;
 			}
 			InternalEvent::SelectBranch => {
-				self.select_branch_popup.open()?;
+				self.refs_tab.open_sub_tab(RefsSubTab::Local);
+				self.set_tab(2)?;
+				flags.insert(NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::ViewBranchLog { reference, name } => {
 				match self.revlog.view_branch(reference, name) {
@@ -1376,7 +1429,9 @@ impl App {
 				self.submodule_popup.open()?;
 			}
 			InternalEvent::Tags => {
-				self.tags_popup.open()?;
+				self.refs_tab.open_sub_tab(RefsSubTab::Tags);
+				self.set_tab(2)?;
+				flags.insert(NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::TabSwitchStatus => self.set_tab(0)?,
 			InternalEvent::TabSwitch(tab) => {
@@ -1384,13 +1439,15 @@ impl App {
 				flags.insert(NeedsUpdate::ALL);
 			}
 			InternalEvent::SelectCommitInRevlog(id) => {
+				self.set_tab(1)?;
 				if let Err(error) = self.revlog.select_commit(id) {
 					self.queue.push(InternalEvent::ShowErrorMsg(
 						error.to_string(),
 					));
 				} else {
-					self.tags_popup.hide();
-					flags.insert(NeedsUpdate::ALL);
+					flags.insert(
+						NeedsUpdate::ALL | NeedsUpdate::COMMANDS,
+					);
 				}
 			}
 			InternalEvent::OpenExternalDiff(path, diff_type) => {
@@ -1591,8 +1648,8 @@ impl App {
 			) => {
 				match target {
 					FuzzyFinderTarget::Branches => self
-						.select_branch_popup
-						.branch_finder_update(idx)?,
+						.refs_tab
+						.branch_finder_update(idx),
 					FuzzyFinderTarget::Files => {
 						self.files_tab.file_finder_update(
 							&PathBuf::from(content.clone()),
@@ -1740,10 +1797,10 @@ impl App {
 					));
 				}
 
-				self.select_branch_popup.update_branches()?;
+				self.refs_tab.update_branches();
 			}
 			Action::DeleteRemoteBranch(branch_ref) => {
-				self.delete_remote_branch(&branch_ref)?;
+				self.delete_remote_branch(&branch_ref);
 			}
 			Action::MergeBranch(branch_name, branch_type) => {
 				let res = sync::merge_branch(
@@ -1756,7 +1813,6 @@ impl App {
 						format!("merge branch error:\n{e}"),
 					));
 				} else {
-					self.select_branch_popup.hide();
 					let unclean = sync::repo_state(&self.repo.borrow())?
 						!= RepoState::Clean;
 					if unclean {
@@ -1775,7 +1831,6 @@ impl App {
 						format!("rebase error:\n{e}"),
 					));
 				} else {
-					self.select_branch_popup.hide();
 					let unclean = sync::repo_state(&self.repo.borrow())?
 						!= RepoState::Clean;
 					if unclean {
@@ -1824,229 +1879,18 @@ impl App {
 			Action::PushTags => {
 				self.push_tags_popup.push_tags()?;
 			}
+			Action::LfsUntrack(pattern) => {
+				self.start_repo_operation(
+					RepoOperation::UntrackLfsPattern(pattern),
+				);
+			}
+			Action::LfsPrune => {
+				self.start_repo_operation(RepoOperation::PruneLfs);
+			}
 		}
 
 		flags.insert(NeedsUpdate::ALL);
 
-		Ok(())
-	}
-
-	#[allow(clippy::too_many_lines)]
-	fn execute_palette_action(
-		&mut self,
-		action: PaletteAction,
-		flags: &mut NeedsUpdate,
-	) -> Result<()> {
-		match action {
-			PaletteAction::TabStatus => self.set_tab(0)?,
-			PaletteAction::TabLog => self.set_tab(1)?,
-			PaletteAction::TabFiles => self.set_tab(2)?,
-			PaletteAction::TabStashes => self.set_tab(3)?,
-			PaletteAction::NewStash => {
-				self.stashmsg_popup.options(StashingOptions {
-					stash_untracked: true,
-					keep_index: false,
-				});
-				self.stashmsg_popup.show()?;
-			}
-			PaletteAction::CycleTheme => {
-				let next = self
-					.options
-					.borrow()
-					.theme_preset()
-					.step(true);
-				self.options.borrow_mut().set_theme_preset(next);
-				self.apply_theme_refresh();
-			}
-			PaletteAction::ToggleLanguage => {
-				self.options.borrow_mut().toggle_ui_language();
-				self.apply_locale_refresh();
-			}
-			PaletteAction::ResolveConflicts => {
-				if let Some(path) =
-					self.status_tab.conflicted_file_for_resolver()
-				{
-					self.queue.push(
-						InternalEvent::OpenConflictResolver(path),
-					);
-				} else {
-					self.toast.show_info(tr(
-						"No conflicted files in working tree",
-						"当前工作区没有冲突文件",
-					));
-				}
-			}
-			PaletteAction::GotoLine => {
-				let opened = if self.blame_file_popup.is_visible() {
-					self.blame_file_popup.start_goto_line()
-				} else if self.inspect_commit_popup.is_visible() {
-					self.inspect_commit_popup.start_goto_line()
-				} else if self.compare_commits_popup.is_visible() {
-					self.compare_commits_popup.start_goto_line()
-				} else if self.file_revlog_popup.is_visible() {
-					self.file_revlog_popup.start_goto_line()
-				} else if self.revision_files_popup.is_visible() {
-					self.revision_files_popup.start_goto_line()
-				} else if self.files_tab.is_visible() {
-					self.files_tab.start_goto_line()
-				} else if self.status_tab.is_visible() {
-					self.status_tab.start_goto_line()
-				} else {
-					false
-				};
-				if !opened {
-					self.toast.show_warning(tr(
-						"Open a diff, file preview, or blame view to jump to a line",
-						"请先打开差异、文件预览或逐行追溯视图再跳转行号",
-					));
-				}
-			}
-			PaletteAction::Commit => {
-				self.commit_popup
-					.set_staged_summary(self.status_tab.staged_summary());
-				self.commit_popup.show()?;
-			}
-			PaletteAction::Branches => {
-				self.select_branch_popup.open()?;
-			}
-			PaletteAction::CreateBranch => {
-				self.create_branch_popup.open()?;
-			}
-			PaletteAction::Tags => self.tags_popup.open()?,
-			PaletteAction::Remotes => self.remotes_popup.open()?,
-			PaletteAction::Submodules => {
-				self.submodule_popup.open()?;
-			}
-			PaletteAction::Lfs => self.open_lfs_menu(),
-			PaletteAction::Options => self.options_popup.show()?,
-			PaletteAction::Help => self.help_popup.show()?,
-			PaletteAction::ToggleDiffZoom => {
-				if self.tab != 0 {
-					self.set_tab(0)?;
-				}
-				if !self.status_tab.toggle_diff_zoom()? {
-					self.toast
-						.show_warning("Select a file to zoom diff");
-				}
-			}
-			PaletteAction::ExternalDiff => {
-				if !self.status_tab.open_external_diff() {
-					self.toast.show_warning(
-						"No modified file selected for external diff",
-					);
-				}
-			}
-			PaletteAction::ContentSearch => {
-				if self.tab == 0 {
-					if !self.status_tab.start_content_search() {
-						self.toast.show_warning(
-							"No searchable diff or file open",
-						);
-					}
-				} else {
-					self.toast.show_warning(
-						"Open a file or diff to search content",
-					);
-				}
-			}
-			PaletteAction::FindFile => {
-				self.set_tab(2)?;
-				self.files_tab.update()?;
-				self.queue.push(InternalEvent::Update(
-					NeedsUpdate::COMMANDS,
-				));
-				self.toast
-					.show_info("Switched to Files · press [f] to search");
-			}
-			PaletteAction::StageAll => {
-				self.status_tab.stage_all_changes();
-			}
-			PaletteAction::UnstageAll => {
-				self.status_tab.unstage_all_changes();
-			}
-			PaletteAction::CopyCommitHash => {
-				if self.tab != 1 {
-					self.set_tab(1)?;
-				}
-				self.revlog.copy_selected_commit_hash()?;
-			}
-			PaletteAction::ToggleDiffMode => {
-				let next = match self.options.borrow().diff_mode() {
-					crate::components::DiffMode::Unified => {
-						crate::components::DiffMode::SideBySide
-					}
-					crate::components::DiffMode::SideBySide => {
-						crate::components::DiffMode::Unified
-					}
-				};
-				self.options.borrow_mut().set_diff_mode(next);
-				self.status_tab.sync_diff_mode();
-				self.file_revlog_popup.sync_diff_mode();
-				self.inspect_commit_popup.sync_diff_mode();
-				self.compare_commits_popup.sync_diff_mode();
-				self.toast.show(match next {
-					crate::components::DiffMode::Unified => {
-						tr("Diff mode: Unified", "差异视图：单栏")
-					}
-					crate::components::DiffMode::SideBySide => {
-						tr("Diff mode: Side-by-side", "差异视图：双栏并排")
-					}
-				});
-			}
-			PaletteAction::Fetch => {
-				self.queue.push(InternalEvent::FetchRemotes);
-			}
-			PaletteAction::Pull => {
-				if let Some(branch) = self.status_tab.current_branch() {
-					self.queue.push(InternalEvent::Pull(branch));
-				}
-			}
-			PaletteAction::Push => {
-				if let Some(branch) = self.status_tab.current_branch() {
-					self.queue.push(InternalEvent::ConfirmAction(
-						Action::ForcePush(branch, false),
-					));
-				}
-			}
-			PaletteAction::SearchLog => {
-				self.set_tab(1)?;
-				self.log_search_popup.open()?;
-			}
-			PaletteAction::InteractiveRebase => {
-				if self.tab != 1 {
-					self.set_tab(1)?;
-				}
-				if let Some(id) =
-					self.revlog.selected_commit_for_rebase()
-				{
-					self.queue.push(
-						InternalEvent::OpenInteractiveRebase(id),
-					);
-				} else {
-					self.toast.show_warning(tr(
-						"Select a commit on HEAD in History to start interactive rebase",
-						"请在「历史」页选中当前分支的提交以启动交互式变基",
-					));
-				}
-			}
-			PaletteAction::ToggleMouse => {
-				let enabled =
-					self.options.borrow_mut().toggle_mouse_support();
-				crate::set_mouse_capture(enabled);
-				self.toast.show(if enabled {
-					tr("Mouse support enabled", "已开启鼠标支持")
-				} else {
-					tr("Mouse support disabled", "已关闭鼠标支持")
-				});
-			}
-			PaletteAction::SplitWider => {
-				self.adjust_active_split(5);
-			}
-			PaletteAction::SplitNarrower => {
-				self.adjust_active_split(-5);
-			}
-		}
-		flags.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 		Ok(())
 	}
 
@@ -2057,19 +1901,19 @@ impl App {
 		self.key_config.keys.can_browse_while_busy(key)
 	}
 
-	fn open_lfs_menu(&self) {
-		let file = if self.status_tab.is_visible() {
+	fn open_lfs_tab(&mut self) -> Result<()> {
+		let path = if self.status_tab.is_visible() {
 			self.status_tab
 				.selected_status_item()
-				.map(|(item, staged)| (item.path, staged))
+				.map(|(item, _)| item.path)
 		} else if self.files_tab.is_visible() {
-			self.files_tab
-				.selected_file_path()
-				.map(|path| (path, false))
+			self.files_tab.selected_file_path()
 		} else {
 			None
 		};
-		self.queue.push(InternalEvent::OpenLfs(file));
+		self.lfs_tab_forced = true;
+		self.lfs_tab.select_path(path);
+		self.set_tab(5)
 	}
 
 	fn start_repo_operation(&mut self, operation: RepoOperation) {
@@ -2163,7 +2007,8 @@ impl App {
 			}) => {
 				self.toast.show(format!("{label} done"));
 				if reopen_branches {
-					self.select_branch_popup.show_local()?;
+					self.refs_tab.open_sub_tab(RefsSubTab::Local);
+					self.set_tab(2)?;
 				}
 			}
 			Ok(OperationOutcome::PullMerge { incoming, rebase }) => {
@@ -2172,7 +2017,13 @@ impl App {
 				));
 			}
 			Ok(OperationOutcome::LfsDone { title, message }) => {
-				self.msg_popup.show_success(title, message)?;
+				self.lfs_tab.trigger_background_refresh();
+				if message.contains('\n') {
+					self.msg_popup
+						.show_success(title, message.as_str())?;
+				} else {
+					self.toast.show(format!("{title}: {message}"));
+				}
 			}
 			Ok(OperationOutcome::InteractiveRebaseDone {
 				new_head,
@@ -2217,15 +2068,12 @@ impl App {
 				Action::DeleteRemoteTag(tag_name, remote),
 			));
 
-			self.tags_popup.update_tags()?;
+			self.refs_tab.update_tags();
 		}
 		Ok(())
 	}
 
-	fn delete_remote_branch(
-		&mut self,
-		branch_ref: &str,
-	) -> Result<()> {
+	fn delete_remote_branch(&mut self, branch_ref: &str) {
 		self.queue.push(
 			//TODO: check if this is correct based on the fix in `c6abbaf`
 			branch_ref.rsplit('/').next().map_or_else(
@@ -2245,9 +2093,7 @@ impl App {
 			),
 		);
 
-		self.select_branch_popup.update_branches()?;
-
-		Ok(())
+		self.refs_tab.update_branches();
 	}
 
 	fn delete_remote(&self, remote_name: &str) {
@@ -2268,18 +2114,17 @@ impl App {
 		}
 	}
 
-	fn commands(&self, force_all: bool) -> Vec<CommandInfo> {
+	fn commands(&self) -> Vec<CommandInfo> {
 		let mut res = Vec::new();
 
-		command_pump(&mut res, force_all, &self.components());
+		command_pump(&mut res, false, &self.components());
 
 		res.push(CommandInfo::new(
 			strings::commands::find_file(&self.key_config),
 			!self.fuzzy_find_popup.is_visible(),
 			(!self.any_popup_visible()
 				&& self.files_tab.is_visible())
-				|| self.revision_files_popup.is_visible()
-				|| force_all,
+				|| self.revision_files_popup.is_visible(),
 		));
 
 		res.push(
@@ -2312,26 +2157,10 @@ impl App {
 			.hidden(),
 		);
 
-		let lfs_cmd = CommandInfo::new(
-			strings::commands::open_lfs(&self.key_config),
-			self.repo_operation.is_none(),
-			!self.any_popup_visible(),
-		)
-		.order(order::PRIORITY);
-		if self.repo_uses_lfs || self.status_tab.has_lfs_paths() {
-			res.push(lfs_cmd);
-		} else {
-			res.push(lfs_cmd.hidden());
-		}
-
 		res.push(
 			CommandInfo::new(
-				crate::components::CommandText::new(
-					"Commands [^p]".to_owned(),
-					"open fuzzy command palette",
-					"-- General --",
-				),
-				true,
+				strings::commands::open_lfs(&self.key_config),
+				self.repo_operation.is_none(),
 				!self.any_popup_visible(),
 			)
 			.order(order::NAV)
@@ -2527,34 +2356,56 @@ impl App {
 		} else {
 			strings::tab_stashes(&self.key_config)
 		};
-		let mut tab_strings = [
+		let show_lfs = self.show_lfs_tab();
+		let mut tab_strings: Vec<String> = vec![
 			status_tab,
 			strings::tab_log(&self.key_config),
+			strings::tab_refs(&self.key_config),
 			strings::tab_files(&self.key_config),
 			stashes_tab,
 		];
+		if show_lfs {
+			let (pending, needs_repair) = self.lfs_tab.badge_info();
+			let lfs_label = if needs_repair {
+				format!("{} (!)", strings::tab_lfs(&self.key_config))
+			} else if pending > 0 {
+				format!(
+					"{} ({pending}↓)",
+					strings::tab_lfs(&self.key_config)
+				)
+			} else {
+				strings::tab_lfs(&self.key_config)
+			};
+			tab_strings.push(lfs_label);
+		}
 		let divider = strings::tab_divider(&self.key_config);
 		let divider_w = divider.width();
 		let full_tabs_w: usize = tab_strings
 			.iter()
 			.map(|s| s.width() + 2)
 			.sum::<usize>()
-			+ divider_w * 3;
+			+ divider_w * tab_strings.len().saturating_sub(1);
 		if full_tabs_w > usize::from(r.width) {
-			tab_strings = match current_language() {
-				UiLanguage::En => [
+			let mut short = match current_language() {
+				UiLanguage::En => vec![
 					"1:Chg".to_owned(),
 					"2:His".to_owned(),
-					"3:Fil".to_owned(),
-					"4:Sth".to_owned(),
+					"3:Ref".to_owned(),
+					"4:Fil".to_owned(),
+					"5:Sth".to_owned(),
 				],
-				UiLanguage::Zh => [
+				UiLanguage::Zh => vec![
 					"1:变更".to_owned(),
 					"2:历史".to_owned(),
-					"3:文件".to_owned(),
-					"4:储藏".to_owned(),
+					"3:分支".to_owned(),
+					"4:文件".to_owned(),
+					"5:储藏".to_owned(),
 				],
 			};
+			if show_lfs {
+				short.push("6:LFS".to_owned());
+			}
+			tab_strings = short;
 		}
 
 		// Record each tab's horizontal hit range for mouse click switching.
@@ -2590,20 +2441,13 @@ impl App {
 			strings::commands::toggle_tabs_direct(kc),
 			strings::commands::toggle_tabs(kc),
 			strings::commands::options_popup(kc),
-			strings::commands::help_open(kc),
 			strings::commands::quit(kc),
-			CommandText::with_key(
-				tr("Commands", "命令"),
-				&kc.get_hint(kc.keys.command_palette),
-				"",
-				"",
-			),
 		];
 		let sep_before_quick = if context_w > 0 { 3 } else { 0 };
 		let available_for_quick = right_budget
 			.saturating_sub(context_w)
 			.saturating_sub(sep_before_quick);
-		let mut chosen: &[CommandText] = &[];
+		let mut chosen: &[crate::components::CommandText] = &[];
 		for start_idx in 0..=all_quick.len() {
 			let slice = &all_quick[start_idx..];
 			let needed = if slice.is_empty() {

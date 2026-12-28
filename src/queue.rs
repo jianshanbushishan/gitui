@@ -2,7 +2,7 @@ use crate::{
 	components::FuzzyFinderTarget,
 	popups::{
 		AppOption, BlameFileOpen, FileRevOpen, FileTreeOpen,
-		InspectCommitOpen, PaletteAction, StashingOptions,
+		InspectCommitOpen, StashingOptions,
 	},
 	repo_operation::RepoOperation,
 };
@@ -63,6 +63,8 @@ pub enum Action {
 	AbortRevert,
 	UndoCommit,
 	PushTags,
+	LfsUntrack(String),
+	LfsPrune,
 }
 
 #[derive(Debug)]
@@ -82,9 +84,10 @@ pub enum StackablePopupOpen {
 pub enum AppTabs {
 	Status,
 	Log,
+	Refs,
 	Files,
-	Stashing,
 	Stashlist,
+	Lfs,
 }
 
 ///
@@ -94,15 +97,11 @@ pub enum InternalEvent {
 	///
 	RepoOperation(RepoOperation),
 	///
-	OpenLfs(Option<(String, bool)>),
-	///
 	ConfirmAction(Action),
 	///
 	ConfirmedAction(Action),
 	///
 	ShowErrorMsg(String),
-	///
-	ShowInfoMsg(String),
 	/// Like `ShowInfoMsg` but with a green label line shown above the
 	/// body. Used for copy-success popups so the "Copied Text:" label
 	/// stands out from the copied content.
@@ -113,8 +112,8 @@ pub enum InternalEvent {
 	ShowInfoToast(String),
 	/// Non-blocking warning toast notification.
 	ShowWarningToast(String),
-	/// Execute an action picked from the Command Palette.
-	PaletteAction(PaletteAction),
+	/// Pull the current branch (used by error recovery shortcuts).
+	PullCurrentBranch,
 	///
 	Update(NeedsUpdate),
 	/// open commit msg input
@@ -133,6 +132,13 @@ pub enum InternalEvent {
 	Tags,
 	///
 	CreateBranch,
+	/// Create a local branch at a specific commit without changing HEAD.
+	CreateBranchAt(CommitId),
+	/// Open the grouped Commit Actions popup for a commit in History.
+	OpenCommitActions {
+		id: CommitId,
+		summary: String,
+	},
 	///
 	RenameRemote(String),
 	///
@@ -179,8 +185,6 @@ pub enum InternalEvent {
 	PopupStackPush(StackablePopupOpen),
 	///
 	ViewSubmodules,
-	///
-	ViewRemotes,
 	///
 	CreateRemote,
 	///

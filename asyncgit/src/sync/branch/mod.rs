@@ -583,6 +583,48 @@ pub fn create_branch(
 	Ok(branch_ref_name)
 }
 
+/// Create a local branch pointing at `commit_id` without changing `HEAD`.
+pub fn create_branch_at(
+	repo_path: &RepoPath,
+	name: &str,
+	commit_id: CommitId,
+) -> Result<String> {
+	scope_time!("create_branch_at");
+
+	let repo = repo(repo_path)?;
+	let target_commit = repo.find_commit(commit_id.into())?;
+	let branch = repo.branch(name, &target_commit, false)?;
+	let branch_ref = branch.into_reference();
+	bytes2string(branch_ref.name_bytes())
+}
+
+/// Return up to `limit` most recent commits reachable from `tip` in
+/// topological/time order.
+pub fn get_branch_recent_commits(
+	repo_path: &RepoPath,
+	tip: CommitId,
+	limit: usize,
+) -> Result<Vec<super::CommitInfo>> {
+	scope_time!("get_branch_recent_commits");
+
+	if limit == 0 {
+		return Ok(Vec::new());
+	}
+	let repo = repo(repo_path)?;
+	let mut revwalk = repo.revwalk()?;
+	revwalk.set_sorting(git2::Sort::TIME)?;
+	revwalk.push(tip.into())?;
+
+	let mut ids = Vec::with_capacity(limit);
+	for entry in revwalk.take(limit) {
+		ids.push(CommitId::from(entry?));
+	}
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	super::get_commits_info(repo_path, &ids, 120)
+}
+
 #[cfg(test)]
 mod tests_branch_name {
 	use super::*;

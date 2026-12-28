@@ -42,9 +42,9 @@ pub mod utils;
 pub use blame::{blame_file, BlameHunk, FileBlame};
 pub use branch::{
 	branch_compare_upstream, checkout_branch, checkout_commit,
-	config_is_pull_rebase, create_branch, delete_branch,
-	get_branch_remote, get_branch_upstream_merge, get_branches_info,
-	has_remote_branches,
+	config_is_pull_rebase, create_branch, create_branch_at,
+	delete_branch, get_branch_recent_commits, get_branch_remote,
+	get_branch_upstream_merge, get_branches_info, has_remote_branches,
 	merge_commit::merge_upstream_commit,
 	merge_ff::branch_merge_upstream_fastforward,
 	merge_rebase::merge_upstream_rebase, rename::rename_branch,

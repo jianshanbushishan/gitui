@@ -1,7 +1,7 @@
 use crate::strings::order;
 use ratatui::{style::Style, text::Span};
 
-/// Structured command descriptor rendered in the command bar, top bar, and Help.
+/// Structured command descriptor rendered in the command bar and top bar.
 #[derive(Clone, PartialEq, PartialOrd, Ord, Eq)]
 pub struct CommandText {
 	/// Formatted display string (`"<label> [<key>]"`).
@@ -9,12 +9,6 @@ pub struct CommandText {
 	/// Byte boundary separating the action label from its trailing `[key]` badge
 	/// (`None` when the command has no separate key badge).
 	key_split: Option<usize>,
-	/// Detailed description shown in Help.
-	pub desc: &'static str,
-	/// Semantic group header in Help.
-	pub group: &'static str,
-	/// When true, omitted from Help reference.
-	pub hide_help: bool,
 }
 
 impl CommandText {
@@ -22,17 +16,11 @@ impl CommandText {
 	/// badge if present. Prefer [`Self::with_key`] for structured labels.
 	pub fn new(
 		name: String,
-		desc: &'static str,
-		group: &'static str,
+		_desc: &'static str,
+		_group: &'static str,
 	) -> Self {
 		let key_split = detect_key_split(&name);
-		Self {
-			name,
-			key_split,
-			desc,
-			group,
-			hide_help: false,
-		}
+		Self { name, key_split }
 	}
 
 	/// Construct a command with an explicit label and key hint so rendering never
@@ -40,8 +28,8 @@ impl CommandText {
 	pub fn with_key(
 		label: &str,
 		key_hint: &str,
-		desc: &'static str,
-		group: &'static str,
+		_desc: &'static str,
+		_group: &'static str,
 	) -> Self {
 		let mut name =
 			String::with_capacity(label.len() + key_hint.len() + 3);
@@ -56,9 +44,6 @@ impl CommandText {
 		Self {
 			name,
 			key_split: Some(key_split),
-			desc,
-			group,
-			hide_help: false,
 		}
 	}
 
@@ -98,13 +83,6 @@ impl CommandText {
 				out.push(Span::styled(full.to_owned(), label_style));
 			}
 		}
-	}
-
-	///
-	pub const fn hide_help(self) -> Self {
-		let mut tmp = self;
-		tmp.hide_help = true;
-		tmp
 	}
 }
 

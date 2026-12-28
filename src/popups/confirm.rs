@@ -57,6 +57,7 @@ impl ConfirmPopup {
 				| Action::AbortRebase
 				| Action::AbortRevert
 				| Action::UndoCommit
+				| Action::LfsUntrack(_)
 		)
 	}
 
@@ -88,6 +89,10 @@ impl ConfirmPopup {
 			Action::UndoCommit => tr(
 				"Recovery: Moves HEAD back 1 commit; changes remain staged.",
 				"恢复说明：回退最近 1 个提交，代码改动仍保留在暂存区。",
+			),
+			Action::LfsUntrack(_) => tr(
+				"Impact: Future files matching this pattern won't be tracked by Git LFS.",
+				"影响：后续匹配该规则的文件将不再由 Git LFS 追踪（已追踪历史对象不受影响）。",
 			),
 			_ => tr(
 				"Impact: This high-risk action may not be easily reversible.",
@@ -496,6 +501,27 @@ impl ConfirmPopup {
 				Action::PushTags => (
 					strings::confirm_title_push_tags(),
 					strings::confirm_msg_push_tags(),
+				),
+				Action::LfsUntrack(pattern) => (
+					tr("Remove LFS Rule", "移除 LFS 追踪规则")
+						.to_owned(),
+					match crate::i18n::current_language() {
+						crate::i18n::UiLanguage::En => format!(
+							"Stop tracking '{pattern}' with Git LFS in .gitattributes?"
+						),
+						crate::i18n::UiLanguage::Zh => format!(
+							"确定从 .gitattributes 中移除追踪规则 '{pattern}'？"
+						),
+					},
+				),
+				Action::LfsPrune => (
+					tr("Prune LFS Cache", "清理 LFS 过期缓存")
+						.to_owned(),
+					tr(
+						"Remove old unreferenced Git LFS objects from local cache? Remote copies stay intact.",
+						"确定清理本地缓存中已过期且未被引用的 Git LFS 对象？远端对象不会受到影响。",
+					)
+					.to_owned(),
 				),
 			};
 		}

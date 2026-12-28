@@ -376,14 +376,12 @@ impl Theme {
 	}
 
 	pub fn text(&self, enabled: bool, selected: bool) -> Style {
-		match (enabled, selected) {
-			(false, false) => Style::default().fg(self.disabled_fg),
-			(false, true) => Style::default().bg(self.selection_bg),
-			(true, false) => Style::default(),
-			(true, true) => Style::default()
-				.fg(self.command_fg)
-				.bg(self.selection_bg),
-		}
+		let style = if enabled {
+			Style::default()
+		} else {
+			Style::default().fg(self.disabled_fg)
+		};
+		self.apply_select(style, selected)
 	}
 
 	pub fn item(&self, typ: StatusItemType, selected: bool) -> Style {
@@ -423,14 +421,14 @@ impl Theme {
 		self.apply_select(style, selected)
 	}
 
-	const fn apply_select(
+	pub(crate) const fn apply_select(
 		&self,
 		style: Style,
 		selected: bool,
 	) -> Style {
 		if selected {
-			if self.use_selection_fg {
-				style.bg(self.selection_bg).fg(self.selection_fg)
+			if let Some(fg) = self.selection_fg() {
+				style.bg(self.selection_bg).fg(fg)
 			} else {
 				style.bg(self.selection_bg)
 			}
@@ -448,11 +446,7 @@ impl Theme {
 	}
 
 	pub fn diff_hunk_marker(&self, selected: bool) -> Style {
-		if selected {
-			Style::default().bg(self.selection_bg)
-		} else {
-			Style::default().fg(self.disabled_fg)
-		}
+		self.text(false, selected)
 	}
 
 	pub fn diff_line(
@@ -470,11 +464,7 @@ impl Theme {
 			DiffLineType::Header => Style::default()
 				.fg(self.disabled_fg)
 				.add_modifier(Modifier::BOLD),
-			DiffLineType::None => Style::default().fg(if selected {
-				self.command_fg
-			} else {
-				Color::Reset
-			}),
+			DiffLineType::None => Style::default().fg(Color::Reset),
 		};
 
 		self.apply_select(style, selected)
@@ -823,6 +813,29 @@ mod tests {
 	}
 
 	#[test]
+	fn selected_text_uses_the_palette_for_every_builtin_theme() {
+		for theme in [
+			Theme::default_light(),
+			Theme::default(),
+			Theme::high_contrast(),
+		] {
+			for style in [
+				theme.text(true, true),
+				theme.text(false, true),
+				theme.diff_hunk_marker(true),
+				theme.diff_line(DiffLineType::None, true),
+			] {
+				assert_eq!(style.fg, Some(theme.selection_fg));
+				assert_eq!(style.bg, Some(theme.selection_bg));
+			}
+			assert_eq!(
+				theme.primary_cta().fg,
+				Some(theme.command_fg)
+			);
+		}
+	}
+
+	#[test]
 	fn test_light_theme_selected_styles_contrast() {
 		let theme = Theme::default_light();
 		assert_ne!(theme.branch_fg, theme.selection_fg);
@@ -846,6 +859,15 @@ mod tests {
 
 		let mut custom = theme;
 		custom.use_selection_fg = false;
+		for enabled in [false, true] {
+			let selected = custom.text(enabled, true);
+			assert_eq!(selected.bg, Some(custom.selection_bg));
+			assert_eq!(selected.fg, custom.text(enabled, false).fg);
+		}
+		assert_eq!(
+			custom.diff_line(DiffLineType::None, true).fg,
+			custom.diff_line(DiffLineType::None, false).fg
+		);
 		let custom_selected_branch = custom.branch(true, true);
 		assert_eq!(custom_selected_branch.bg, Some(custom.selection_bg));
 		assert_eq!(custom_selected_branch.fg, Some(custom.branch_fg));

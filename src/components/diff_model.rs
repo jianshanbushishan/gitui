@@ -401,50 +401,28 @@ impl DiffModel {
 			|| " ".repeat(w),
 			|n| format!("{n:w$}"),
 		);
-		let sign = match row.line_type {
-			DiffLineType::Add => "+",
-			DiffLineType::Delete => "-",
-			_ => " ",
-		};
-		let sel_bg = selected.then(|| theme.selection_bg());
-		let selected_text_fg =
-			if selected { theme.selection_fg() } else { None };
-		let mut gutter_style = theme.text(false, false);
-		if let Some(bg) = sel_bg {
-			gutter_style = gutter_style.bg(bg);
-		}
-		if let Some(fg) = selected_text_fg {
-			gutter_style = gutter_style.fg(fg);
-		}
-		let mut sign_style = theme.diff_line(row.line_type, selected);
-		if !selected {
-			if let Some(bg) = row_tint_bg(row.line_type, theme) {
-				sign_style = sign_style.bg(bg);
-			}
-		}
+		let gutter_style = theme.text(false, selected);
+		let row_style =
+			diff_row_style(row.line_type, selected, theme);
 
-		let prefix_w = 1 + w + 1 + w + 2; // marker + old + ' ' + new + ' ' + sign
+		let prefix_w = 1 + w + 1 + w + 1; // marker + old + ' ' + new + ' '
 		let content_budget =
 			usize::from(inner_width).saturating_sub(prefix_w);
-		let fill_bg = sel_bg.or_else(|| row_tint_bg(row.line_type, theme));
 
-		let mut spans: Vec<Span<'a>> = Vec::with_capacity(12);
+		let mut spans: Vec<Span<'a>> = Vec::with_capacity(11);
 		spans.push(Span::styled(marker, marker_style));
 		spans.push(Span::styled(
 			format!("{old_s} {new_s} "),
 			gutter_style,
 		));
-		spans.push(Span::styled(sign, sign_style));
 
 		push_content_viewport(
 			&mut spans,
 			row,
-			sign_style,
+			row_style,
 			content_budget,
 			scrolled_right,
-			sel_bg,
-			selected_text_fg,
-			fill_bg,
+			selected,
 			theme,
 			search,
 		);
@@ -469,9 +447,6 @@ impl DiffModel {
 			return Some(Line::default());
 		}
 
-		let sel_bg = selected.then(|| theme.selection_bg());
-		let selected_text_fg =
-			if selected { theme.selection_fg() } else { None };
 		let marker_style = theme.diff_hunk_marker(hunk_selected);
 
 		match row.kind {
@@ -480,14 +455,8 @@ impl DiffModel {
 					.unified
 					.get(u)
 					.map_or("", |r| r.plain.as_str());
-				let mut style =
+				let style =
 					theme.diff_line(DiffLineType::Header, selected);
-				if let Some(bg) = sel_bg {
-					style = style.bg(bg);
-				}
-				if let Some(fg) = selected_text_fg {
-					style = style.fg(fg);
-				}
 				let mut content = vec![Span::styled(
 					header.to_owned(),
 					style,
@@ -506,7 +475,7 @@ impl DiffModel {
 				));
 				spans.push(Span::styled(" ", style));
 				spans.extend(content);
-				pad_or_clip_owned(&mut spans, total_w, sel_bg);
+				pad_or_clip_owned(&mut spans, total_w, style.bg);
 				Some(Line::from(spans))
 			}
 			SbsRowKind::Split { left, right } => {
@@ -532,11 +501,10 @@ impl DiffModel {
 					theme,
 					search,
 				);
-				let mut div_style = theme.text(false, false);
-				if let Some(bg) = sel_bg {
-					div_style = div_style.bg(bg);
-				}
-				out.push(Span::styled("│", div_style));
+				out.push(Span::styled(
+					"│",
+					theme.text(false, selected),
+				));
 				self.push_sbs_half(
 					&mut out,
 					right.and_then(|i| self.unified.get(i)),
@@ -590,55 +558,30 @@ impl DiffModel {
 			|| " ".repeat(w),
 			|n| format!("{n:w$}"),
 		);
-		let sign = match cell.line_type {
-			DiffLineType::Add => "+",
-			DiffLineType::Delete => "-",
-			_ => " ",
-		};
-
-		let sel_bg = selected.then(|| theme.selection_bg());
-		let selected_text_fg =
-			if selected { theme.selection_fg() } else { None };
-		let mut gutter_style = theme.text(false, false);
-		let mut sign_style = theme.diff_line(cell.line_type, selected);
-		let fill_bg = sel_bg.map_or_else(
-			|| {
-				row_tint_bg(cell.line_type, theme).inspect(|&bg| {
-					sign_style = sign_style.bg(bg);
-				})
-			},
-			|bg| {
-				gutter_style = gutter_style.bg(bg);
-				if let Some(fg) = selected_text_fg {
-					gutter_style = gutter_style.fg(fg);
-				}
-				Some(bg)
-			},
-		);
+		let gutter_style = theme.text(false, selected);
+		let row_style =
+			diff_row_style(cell.line_type, selected, theme);
 
 		let prefix = format!("{num_s} ");
-		let prefix_w = w + 2; // num_s + ' ' + sign
+		let prefix_w = w + 1; // num_s + ' '
 		if width <= prefix_w {
 			let mut tiny: Vec<Span<'a>> =
 				vec![Span::styled(prefix, gutter_style)];
-			pad_or_clip_owned(&mut tiny, width, fill_bg);
+			pad_or_clip_owned(&mut tiny, width, row_style.bg);
 			out.extend(tiny);
 			return;
 		}
 
 		out.push(Span::styled(prefix, gutter_style));
-		out.push(Span::styled(sign, sign_style));
 
 		let content_w = width.saturating_sub(prefix_w);
 		push_content_viewport(
 			out,
 			cell,
-			sign_style,
+			row_style,
 			content_w,
 			scrolled_right,
-			sel_bg,
-			selected_text_fg,
-			fill_bg,
+			selected,
 			theme,
 			search,
 		);
@@ -655,32 +598,25 @@ impl DiffModel {
 fn push_content_viewport<'a>(
 	out: &mut Vec<Span<'a>>,
 	row: &'a UnifiedRow,
-	sign_style: Style,
+	row_style: Style,
 	max_width: usize,
 	scrolled_right: usize,
-	sel_bg: Option<Color>,
-	selected_text_fg: Option<Color>,
-	fill_bg: Option<Color>,
+	selected: bool,
 	theme: &Theme,
 	search: Option<(&str, bool)>,
 ) {
 	if max_width == 0 {
 		return;
 	}
+	let fill_bg = row_style.bg;
 
 	if row.spans.is_empty()
 		&& matches!(
 			row.line_type,
 			DiffLineType::Add | DiffLineType::Delete
-		)
-	{
-		let lb = theme.line_break();
-		let mut lb_style =
-			sel_bg.map_or(sign_style, |bg| sign_style.bg(bg));
-		if let Some(fg) = selected_text_fg {
-			lb_style = lb_style.fg(fg);
-		}
-		let mut tmp = vec![Span::styled(lb, lb_style)];
+		) {
+		let mut tmp =
+			vec![Span::styled(theme.line_break(), row_style)];
 		if scrolled_right > 0 {
 			tmp = trim_spans_horizontal(tmp, scrolled_right);
 		}
@@ -696,12 +632,9 @@ fn push_content_viewport<'a>(
 		highlight_line_matches(&mut tmp, needle, is_active);
 		let mut spans =
 			trim_spans_horizontal(tmp.spans, scrolled_right);
-		if let Some(bg) = sel_bg {
+		if selected {
 			for sp in &mut spans {
-				sp.style = sp.style.bg(bg);
-				if let Some(fg) = selected_text_fg {
-					sp.style = sp.style.fg(fg);
-				}
+				sp.style = theme.apply_select(sp.style, true);
 			}
 		}
 		pad_or_clip_owned(&mut spans, max_width, fill_bg);
@@ -718,11 +651,7 @@ fn push_content_viewport<'a>(
 			break;
 		}
 		let text = span.content.as_ref();
-		let mut style =
-			sel_bg.map_or(span.style, |bg| span.style.bg(bg));
-		if let Some(fg) = selected_text_fg {
-			style = style.fg(fg);
-		}
+		let style = theme.apply_select(span.style, selected);
 
 		let visible_slice = if skip > 0 {
 			let mut byte_skip = 0_usize;
@@ -800,6 +729,18 @@ fn push_content_viewport<'a>(
 			pad_style,
 		));
 	}
+}
+
+fn diff_row_style(
+	line_type: DiffLineType,
+	selected: bool,
+	theme: &Theme,
+) -> Style {
+	let mut style = theme.diff_line(line_type, selected);
+	if !selected {
+		style.bg = row_tint_bg(line_type, theme);
+	}
+	style
 }
 
 fn row_tint_bg(line_type: DiffLineType, theme: &Theme) -> Option<Color> {
@@ -1280,6 +1221,33 @@ mod tests {
 	}
 
 	#[test]
+	fn selected_diff_rows_use_selection_colors_across_columns() {
+		let theme = Theme::default_light();
+		let model =
+			DiffModel::build("main.rs", &sample_diff(), &theme);
+		let fg = theme.selection_fg();
+		let bg = Some(theme.selection_bg());
+		for search in [None, Some(("let", true))] {
+			let unified = model
+				.render_unified_row(
+					2, 80, true, true, 0, &theme, search,
+				)
+				.unwrap();
+			let split = model
+				.render_sbs_row(2, 80, true, true, 0, &theme, search)
+				.unwrap();
+			for line in [unified, split] {
+				for span in line.spans {
+					if !span.content.trim().is_empty() {
+						assert_eq!(span.style.fg, fg);
+						assert_eq!(span.style.bg, bg);
+					}
+				}
+			}
+		}
+	}
+
+	#[test]
 	fn renders_sbs_row_to_exact_column_width_with_cjk() {
 		let theme = Theme::default();
 		let diff = FileDiff {
@@ -1319,6 +1287,57 @@ mod tests {
 			.map(|s| s.content.as_ref().width())
 			.sum();
 		assert_eq!(w, 60);
+	}
+
+	#[test]
+	fn diff_rows_omit_leading_plus_and_minus_signs() {
+		let theme = Theme::default();
+		let model =
+			DiffModel::build("src/main.rs", &sample_diff(), &theme);
+
+		let del_row = model
+			.render_unified_row(2, 80, false, false, 0, &theme, None)
+			.unwrap();
+		let del_text: String = del_row
+			.spans
+			.iter()
+			.map(|s| s.content.as_ref())
+			.collect();
+		assert!(del_text.starts_with("│2       let x = 1;"));
+		assert_eq!(del_text.width(), 80);
+		assert!(del_row
+			.spans
+			.iter()
+			.any(|s| s.style.bg == Some(theme.diff_delete_bg())));
+
+		let add_row = model
+			.render_unified_row(3, 80, false, false, 0, &theme, None)
+			.unwrap();
+		let add_text: String = add_row
+			.spans
+			.iter()
+			.map(|s| s.content.as_ref())
+			.collect();
+		assert!(add_text.starts_with("│  2     let x = 2;"));
+		assert_eq!(add_text.width(), 80);
+		assert!(add_row
+			.spans
+			.iter()
+			.any(|s| s.style.bg == Some(theme.diff_add_bg())));
+
+		let sbs_row = model
+			.render_sbs_row(2, 80, false, false, 0, &theme, None)
+			.unwrap();
+		let sbs_text: String = sbs_row
+			.spans
+			.iter()
+			.map(|s| s.content.as_ref())
+			.collect();
+		assert!(sbs_text.starts_with("│2     let x = 1;"));
+		assert!(sbs_text.contains("│2     let x = 2;"));
+		assert!(!sbs_text.contains('-'));
+		assert!(!sbs_text.contains('+'));
+		assert_eq!(sbs_text.width(), 80);
 	}
 
 	#[test]

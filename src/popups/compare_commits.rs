@@ -362,10 +362,6 @@ impl CompareCommitsPopup {
 			.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
 	}
 
-	pub fn start_goto_line(&self) -> bool {
-		self.diff.start_goto_line()
-	}
-
 	pub fn refresh_theme(&mut self) {
 		self.diff.rebuild_model();
 	}
