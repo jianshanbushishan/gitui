@@ -39,7 +39,7 @@ use crate::{
 	try_or_popup,
 	ui::{
 		style::{SharedTheme, Theme, ThemePreset},
-		Toast,
+		SplitSlot, Toast,
 	},
 	AsyncAppNotification, AsyncNotification,
 };
@@ -914,29 +914,25 @@ impl App {
 	}
 
 	fn adjust_active_split(&mut self, delta: i16) {
-		let ratio = if self.inspect_commit_popup.is_visible()
+		let slot = if self.inspect_commit_popup.is_visible()
 			|| self.compare_commits_popup.is_visible()
 			|| self.file_revlog_popup.is_visible()
 			|| self.revision_files_popup.is_visible()
 		{
-			self.options.borrow_mut().adjust_detail_left_ratio(delta)
+			SplitSlot::Detail
 		} else {
 			match self.tab {
-				0 => self
-					.options
-					.borrow_mut()
-					.adjust_status_left_ratio(delta),
-				1 | 2 | 4 | 5 => self
-					.options
-					.borrow_mut()
-					.adjust_log_left_ratio(delta),
-				3 => self
-					.options
-					.borrow_mut()
-					.adjust_detail_left_ratio(delta),
+				0 => SplitSlot::Status,
+				1 => SplitSlot::Log,
+				2 => SplitSlot::Refs,
+				3 => SplitSlot::Files,
+				4 => SplitSlot::Stashes,
+				5 => SplitSlot::Lfs,
 				_ => return,
 			}
 		};
+		let ratio =
+			self.options.borrow_mut().adjust_split_ratio(slot, delta);
 		self.toast.show(format!("Split ratio: {ratio}%"));
 	}
 
@@ -1751,9 +1747,7 @@ impl App {
 				match o {
 					AppOption::ExternalDiffTool
 					| AppOption::AiCommitBackend
-					| AppOption::StatusLeftRatio
-					| AppOption::LogLeftRatio
-					| AppOption::DetailLeftRatio => {}
+					| AppOption::Split(_) => {}
 					AppOption::ThemePreset => {
 						self.apply_theme_refresh();
 						return Ok(NeedsUpdate::COMMANDS);

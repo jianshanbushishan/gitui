@@ -28,7 +28,11 @@ impl FilesTab {
 	) -> Self {
 		Self {
 			visible: false,
-			files: RevisionFilesComponent::new(env, select_file),
+			files: RevisionFilesComponent::with_split(
+				env,
+				select_file,
+				crate::ui::SplitSlot::Files,
+			),
 			repo: env.repo.clone(),
 		}
 	}

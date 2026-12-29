@@ -1,7 +1,9 @@
 #[cfg(not(test))]
 use crate::args::get_app_config_path;
 use crate::{
-	components::DiffMode, i18n::UiLanguage, ui::style::ThemePreset,
+	components::DiffMode,
+	i18n::UiLanguage,
+	ui::{style::ThemePreset, SplitSlot},
 };
 use anyhow::{bail, Result};
 use asyncgit::sync::{
@@ -15,6 +17,7 @@ use ron::{
 use serde::{Deserialize, Serialize};
 use std::{
 	cell::RefCell,
+	collections::BTreeMap,
 	fs::{self, File},
 	io::{Read, Write},
 	path::{Path, PathBuf},
@@ -143,10 +146,59 @@ struct GlobalConfig {
 	pub theme_preset: ThemePreset,
 	pub status_left_ratio: Option<u16>,
 	pub log_left_ratio: Option<u16>,
+	pub refs_left_ratio: Option<u16>,
+	pub files_left_ratio: Option<u16>,
+	pub stashes_left_ratio: Option<u16>,
+	pub lfs_left_ratio: Option<u16>,
 	pub detail_left_ratio: Option<u16>,
 	/// Max recursion depth of the directory tree shown in the Files
 	/// preview when a folder is focused. Defaults to 2; clamped to `[1, 10]`.
 	pub preview_tree_depth: Option<u16>,
+}
+
+impl GlobalConfig {
+	fn split_ratio(&self, slot: SplitSlot) -> u16 {
+		let log = self.log_left_ratio.unwrap_or(60);
+		let detail = self.detail_left_ratio.unwrap_or(50);
+		clamp_ratio(match slot {
+			SplitSlot::Status => self.status_left_ratio.unwrap_or(50),
+			SplitSlot::Log => log,
+			SplitSlot::Refs => self.refs_left_ratio.unwrap_or(log),
+			SplitSlot::Files => {
+				self.files_left_ratio.unwrap_or(detail)
+			}
+			SplitSlot::Stashes => {
+				self.stashes_left_ratio.unwrap_or(log)
+			}
+			SplitSlot::Lfs => self.lfs_left_ratio.unwrap_or(log),
+			SplitSlot::Detail => detail,
+		})
+	}
+
+	fn set_split_ratio(&mut self, slot: SplitSlot, ratio: u16) {
+		// Preserve inherited widths before changing a formerly shared setting.
+		match slot {
+			SplitSlot::Status => self.status_left_ratio = Some(ratio),
+			SplitSlot::Log => {
+				let old = self.split_ratio(slot);
+				self.refs_left_ratio.get_or_insert(old);
+				self.stashes_left_ratio.get_or_insert(old);
+				self.lfs_left_ratio.get_or_insert(old);
+				self.log_left_ratio = Some(ratio);
+			}
+			SplitSlot::Refs => self.refs_left_ratio = Some(ratio),
+			SplitSlot::Files => self.files_left_ratio = Some(ratio),
+			SplitSlot::Stashes => {
+				self.stashes_left_ratio = Some(ratio);
+			}
+			SplitSlot::Lfs => self.lfs_left_ratio = Some(ratio),
+			SplitSlot::Detail => {
+				let old = self.split_ratio(slot);
+				self.files_left_ratio.get_or_insert(old);
+				self.detail_left_ratio = Some(ratio);
+			}
+		}
+	}
 }
 
 /// Legacy schema for `~/.config/gitui/options.ron`, read once during automatic
@@ -201,9 +253,7 @@ pub struct Options {
 	config_dir: Option<PathBuf>,
 	config_corrupt: bool,
 	startup_warning: Option<String>,
-	pending_status_ratio: Option<u16>,
-	pending_log_ratio: Option<u16>,
-	pending_detail_ratio: Option<u16>,
+	pending_ratios: BTreeMap<SplitSlot, u16>,
 	#[cfg(test)]
 	_test_dir: Option<Rc<tempfile::TempDir>>,
 }
@@ -220,9 +270,7 @@ impl Options {
 			config_dir: Some(dir.path().join("config")),
 			config_corrupt: false,
 			startup_warning: None,
-			pending_status_ratio: None,
-			pending_log_ratio: None,
-			pending_detail_ratio: None,
+			pending_ratios: BTreeMap::new(),
 			_test_dir: Some(dir),
 		}
 	}
@@ -250,9 +298,7 @@ impl Options {
 			config_dir,
 			config_corrupt: false,
 			startup_warning: None,
-			pending_status_ratio: None,
-			pending_log_ratio: None,
-			pending_detail_ratio: None,
+			pending_ratios: BTreeMap::new(),
 			#[cfg(test)]
 			_test_dir: None,
 		};
@@ -478,99 +524,42 @@ impl Options {
 		});
 	}
 
-	pub fn status_left_ratio(&self) -> u16 {
-		self.config
-			.status_left_ratio
-			.map_or(50, clamp_ratio)
+	pub fn split_ratio(&self, slot: SplitSlot) -> u16 {
+		self.pending_ratios
+			.get(&slot)
+			.copied()
+			.unwrap_or_else(|| self.config.split_ratio(slot))
 	}
 
-	pub fn adjust_status_left_ratio(&mut self, delta: i16) -> u16 {
-		let next = adjust_ratio(self.status_left_ratio(), delta);
-		self.pending_status_ratio = None;
-		self.update_config(|cfg| {
-			cfg.status_left_ratio = Some(next);
-		});
+	pub fn adjust_split_ratio(
+		&mut self,
+		slot: SplitSlot,
+		delta: i16,
+	) -> u16 {
+		let next = adjust_ratio(self.split_ratio(slot), delta);
+		self.pending_ratios.remove(&slot);
+		self.update_config(|cfg| cfg.set_split_ratio(slot, next));
 		next
 	}
 
-	/// Update the status split ratio in-memory (for live mouse drag
-	/// without writing to disk on every pointer event).
-	pub const fn set_status_left_ratio_preview(
+	/// Preview a drag without writing to disk on every pointer event.
+	pub fn preview_split_ratio(
 		&mut self,
+		slot: SplitSlot,
 		ratio: u16,
-	) -> u16 {
-		let clamped = clamp_ratio(ratio);
-		self.config.status_left_ratio = Some(clamped);
-		self.pending_status_ratio = Some(clamped);
-		clamped
+	) {
+		self.pending_ratios.insert(slot, clamp_ratio(ratio));
 	}
 
-	pub fn log_left_ratio(&self) -> u16 {
-		self.config.log_left_ratio.map_or(60, clamp_ratio)
-	}
-
-	pub fn adjust_log_left_ratio(&mut self, delta: i16) -> u16 {
-		let next = adjust_ratio(self.log_left_ratio(), delta);
-		self.pending_log_ratio = None;
-		self.update_config(|cfg| {
-			cfg.log_left_ratio = Some(next);
-		});
-		next
-	}
-
-	pub const fn set_log_left_ratio_preview(
-		&mut self,
-		ratio: u16,
-	) -> u16 {
-		let clamped = clamp_ratio(ratio);
-		self.config.log_left_ratio = Some(clamped);
-		self.pending_log_ratio = Some(clamped);
-		clamped
-	}
-
-	pub fn detail_left_ratio(&self) -> u16 {
-		self.config
-			.detail_left_ratio
-			.map_or(50, clamp_ratio)
-	}
-
-	pub fn adjust_detail_left_ratio(&mut self, delta: i16) -> u16 {
-		let next = adjust_ratio(self.detail_left_ratio(), delta);
-		self.pending_detail_ratio = None;
-		self.update_config(|cfg| {
-			cfg.detail_left_ratio = Some(next);
-		});
-		next
-	}
-
-	pub const fn set_detail_left_ratio_preview(
-		&mut self,
-		ratio: u16,
-	) -> u16 {
-		let clamped = clamp_ratio(ratio);
-		self.config.detail_left_ratio = Some(clamped);
-		self.pending_detail_ratio = Some(clamped);
-		clamped
-	}
-
-	/// Persist only the fields modified by live preview drags so concurrent
-	/// `gitui` instances cannot have unrelated settings overwritten.
+	/// Merge only dragged widths with the latest config on mouse release.
 	pub fn save_preferences_now(&mut self) {
-		let status = self.pending_status_ratio.take();
-		let log = self.pending_log_ratio.take();
-		let detail = self.pending_detail_ratio.take();
-		if status.is_none() && log.is_none() && detail.is_none() {
+		if self.pending_ratios.is_empty() {
 			return;
 		}
+		let pending = std::mem::take(&mut self.pending_ratios);
 		self.update_config(|cfg| {
-			if let Some(r) = status {
-				cfg.status_left_ratio = Some(r);
-			}
-			if let Some(r) = log {
-				cfg.log_left_ratio = Some(r);
-			}
-			if let Some(r) = detail {
-				cfg.detail_left_ratio = Some(r);
+			for (&slot, &ratio) in &pending {
+				cfg.set_split_ratio(slot, ratio);
 			}
 		});
 	}
@@ -854,7 +843,7 @@ impl Options {
 
 #[cfg(test)]
 mod tests {
-	use super::{Options, RepoLocalState};
+	use super::{Options, RepoLocalState, SplitSlot};
 	use crate::{app::Environment, ui::style::ThemePreset};
 	use asyncgit::sync::RepoPath;
 	use std::cell::RefCell;
@@ -1024,7 +1013,7 @@ mod tests {
 			assert_eq!(o.ai_commit_command().unwrap().command, "custom-ai");
 			assert_eq!(o.diff_mode(), DiffMode::Unified);
 			assert!(o.mouse_support());
-			assert_eq!(o.status_left_ratio(), 38);
+			assert_eq!(o.split_ratio(SplitSlot::Status), 38);
 			assert_eq!(o.preview_tree_depth(), 4);
 		}
 
@@ -1144,7 +1133,7 @@ mod tests {
 			assert!(diff.ignore_whitespace);
 			assert_eq!(diff.context, 5);
 			assert_eq!(diff.interhunk_lines, 1);
-			assert_eq!(options.status_left_ratio(), 41);
+			assert_eq!(options.split_ratio(SplitSlot::Status), 41);
 		}
 		let first_state = Options::read_repo_state(&RefCell::new(
 			first_dir.path().to_path_buf().into(),
@@ -1402,6 +1391,63 @@ mod tests {
 	}
 
 	#[test]
+	fn old_split_widths_are_inherited_once() -> anyhow::Result<()> {
+		let mut options = Options::test_env();
+		let dir = options.config_dir.as_ref().expect("test config");
+		std::fs::create_dir_all(dir)?;
+		std::fs::write(
+			dir.join("config.ron"),
+			"(log_left_ratio: Some(37), detail_left_ratio: Some(46), refs_left_ratio: Some(22))",
+		)?;
+		options.config = options.read_config()?;
+
+		options.preview_split_ratio(SplitSlot::Log, 32);
+		assert_eq!(options.split_ratio(SplitSlot::Stashes), 37);
+		assert_eq!(options.split_ratio(SplitSlot::Lfs), 37);
+		assert_eq!(options.split_ratio(SplitSlot::Files), 46);
+		assert_eq!(options.read_config()?.log_left_ratio, Some(37));
+		options.save_preferences_now();
+		options.adjust_split_ratio(SplitSlot::Detail, 5);
+
+		let saved = options.read_config()?;
+		assert_eq!(saved.log_left_ratio, Some(32));
+		assert_eq!(saved.refs_left_ratio, Some(22));
+		assert_eq!(saved.stashes_left_ratio, Some(37));
+		assert_eq!(saved.lfs_left_ratio, Some(37));
+		assert_eq!(saved.files_left_ratio, Some(46));
+		assert_eq!(saved.detail_left_ratio, Some(51));
+		Ok(())
+	}
+
+	#[test]
+	fn split_ratios_clamp_and_persist_independently() {
+		let mut options = Options::test_env();
+		let widths = [
+			(SplitSlot::Status, 30),
+			(SplitSlot::Log, 35),
+			(SplitSlot::Refs, 40),
+			(SplitSlot::Files, 45),
+			(SplitSlot::Stashes, 50),
+			(SplitSlot::Lfs, 55),
+			(SplitSlot::Detail, 60),
+		];
+		for (slot, width) in widths {
+			assert_eq!(options.adjust_split_ratio(slot, -100), 15);
+			options.preview_split_ratio(slot, 100);
+			assert_eq!(options.split_ratio(slot), 75);
+			options.preview_split_ratio(slot, width);
+		}
+		options.save_preferences_now();
+		let reloaded = Options::with_config_dir(
+			options.repo.clone(),
+			options.config_dir.clone(),
+		);
+		for (slot, width) in widths {
+			assert_eq!(reloaded.borrow().split_ratio(slot), width);
+		}
+	}
+
+	#[test]
 	fn save_preferences_now_persists_preview_ratios_without_clobbering_other_fields()
 	{
 		use super::ExternalDiffTool;
@@ -1428,19 +1474,25 @@ mod tests {
 		// opts1 drags split ratios and saves: must NOT revert external_diff_tool!
 		{
 			let mut o = opts1.borrow_mut();
-			assert_eq!(o.set_status_left_ratio_preview(35), 35);
-			assert_eq!(o.set_log_left_ratio_preview(42), 42);
-			assert_eq!(o.set_detail_left_ratio_preview(28), 28);
+			o.preview_split_ratio(SplitSlot::Status, 35);
+			o.preview_split_ratio(SplitSlot::Log, 42);
+			o.preview_split_ratio(SplitSlot::Detail, 28);
 			o.save_preferences_now();
-			assert_eq!(o.status_left_ratio(), 35);
-			assert_eq!(o.log_left_ratio(), 42);
-			assert_eq!(o.detail_left_ratio(), 28);
+			assert_eq!(o.split_ratio(SplitSlot::Status), 35);
+			assert_eq!(o.split_ratio(SplitSlot::Log), 42);
+			assert_eq!(o.split_ratio(SplitSlot::Detail), 28);
 		}
 
 		let reloaded = Options::with_config_dir(repo, config_dir);
-		assert_eq!(reloaded.borrow().status_left_ratio(), 35);
-		assert_eq!(reloaded.borrow().log_left_ratio(), 42);
-		assert_eq!(reloaded.borrow().detail_left_ratio(), 28);
+		assert_eq!(
+			reloaded.borrow().split_ratio(SplitSlot::Status),
+			35
+		);
+		assert_eq!(reloaded.borrow().split_ratio(SplitSlot::Log), 42);
+		assert_eq!(
+			reloaded.borrow().split_ratio(SplitSlot::Detail),
+			28
+		);
 		assert_eq!(
 			reloaded.borrow().external_diff_tool(),
 			ExternalDiffTool::Vscode

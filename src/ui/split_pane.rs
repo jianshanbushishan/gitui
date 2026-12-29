@@ -10,10 +10,14 @@ use ratatui::{
 };
 use std::cell::Cell;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SplitSlot {
 	Status,
 	Log,
+	Refs,
+	Files,
+	Stashes,
+	Lfs,
 	Detail,
 }
 
@@ -69,30 +73,6 @@ impl SplitPane {
 		self.right_area.get()
 	}
 
-	pub fn ratio(&self, options: &SharedOptions) -> u16 {
-		let opts = options.borrow();
-		match self.slot {
-			SplitSlot::Status => opts.status_left_ratio(),
-			SplitSlot::Log => opts.log_left_ratio(),
-			SplitSlot::Detail => opts.detail_left_ratio(),
-		}
-	}
-
-	fn set_preview_ratio(&self, options: &SharedOptions, ratio: u16) {
-		let mut opts = options.borrow_mut();
-		match self.slot {
-			SplitSlot::Status => {
-				opts.set_status_left_ratio_preview(ratio);
-			}
-			SplitSlot::Log => {
-				opts.set_log_left_ratio_preview(ratio);
-			}
-			SplitSlot::Detail => {
-				opts.set_detail_left_ratio_preview(ratio);
-			}
-		}
-	}
-
 	/// Split `rect` into `(left, right)` and cache areas for mouse hit-testing.
 	///
 	/// - When `!right_visible`, `left` occupies all of `rect` and `right` is empty.
@@ -116,7 +96,7 @@ impl SplitPane {
 			self.right_area.set(rect);
 			return (Rect::default(), rect);
 		}
-		let left_ratio = self.ratio(options);
+		let left_ratio = options.borrow().split_ratio(self.slot);
 		let right_ratio = 100_u16.saturating_sub(left_ratio);
 		let chunks = Layout::default()
 			.direction(Direction::Horizontal)
@@ -191,7 +171,9 @@ impl SplitPane {
 					(u32::from(rel) * 100) / u32::from(total.width),
 				)
 				.unwrap_or(50);
-				self.set_preview_ratio(options, pct);
+				options
+					.borrow_mut()
+					.preview_split_ratio(self.slot, pct);
 				EventState::Consumed
 			}
 			MouseEventKind::Moved => {
@@ -262,7 +244,7 @@ mod tests {
 	#[test]
 	fn split_pane_drag_updates_and_persists_ratio() {
 		let options = Rc::new(RefCell::new(Options::test_env()));
-		let mut pane = SplitPane::new(SplitSlot::Log);
+		let mut pane = SplitPane::new(SplitSlot::Refs);
 		let rect = Rect::new(0, 0, 100, 30);
 		let (_left, right) = pane.split(rect, &options, true, false);
 		assert_eq!(right.x, 60);
@@ -291,7 +273,8 @@ mod tests {
 				true,
 			)
 			.is_consumed());
-		assert_eq!(options.borrow().log_left_ratio(), 40);
+		assert_eq!(options.borrow().split_ratio(SplitSlot::Refs), 40);
+		assert_eq!(options.borrow().split_ratio(SplitSlot::Log), 60);
 
 		assert!(pane
 			.handle_mouse(
@@ -305,6 +288,7 @@ mod tests {
 				true,
 			)
 			.is_consumed());
-		assert_eq!(options.borrow().log_left_ratio(), 40);
+		assert_eq!(options.borrow().split_ratio(SplitSlot::Refs), 40);
+		assert_eq!(options.borrow().split_ratio(SplitSlot::Log), 60);
 	}
 }

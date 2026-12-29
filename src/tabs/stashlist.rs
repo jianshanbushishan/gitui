@@ -82,7 +82,7 @@ impl StashList {
 			can_stash: env.can_stash.clone(),
 			options: env.options.clone(),
 			theme: env.theme.clone(),
-			split: SplitPane::new(SplitSlot::Log),
+			split: SplitPane::new(SplitSlot::Stashes),
 		}
 	}
 

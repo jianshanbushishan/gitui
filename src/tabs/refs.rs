@@ -262,7 +262,7 @@ impl RefsTab {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			options: env.options.clone(),
-			split: SplitPane::new(SplitSlot::Log),
+			split: SplitPane::new(SplitSlot::Refs),
 			visible: false,
 			can_sync: env.can_sync.clone(),
 			sub_tab: RefsSubTab::Local,

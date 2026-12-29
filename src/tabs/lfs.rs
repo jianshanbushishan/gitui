@@ -295,7 +295,7 @@ impl LfsTab {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			options: env.options.clone(),
-			split: SplitPane::new(SplitSlot::Log),
+			split: SplitPane::new(SplitSlot::Lfs),
 			visible: false,
 			sub_tab: LfsSubTab::Files,
 			file_filter: LfsFileFilter::All,

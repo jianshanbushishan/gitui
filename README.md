@@ -148,10 +148,16 @@ All Options popup settings are unified in a single global `config.ron` in the
 user configuration directory (`%APPDATA%\gitui\config.ron` on Windows,
 `~/.config/gitui/config.ron` on Linux/macOS): **Show untracked**, **Diff Mode**,
 **Ignore whitespaces**, **Context lines**, **Inter hunk lines**, **External diff
-tool**, **AI Backend**, **Theme**, **Language**, **Mouse support**, and split
-pane ratios (**Status split %**, **Log split %**, **Detail split %**). Legacy
+tool**, **AI Backend**, **Theme**, **Language**, **Mouse support**, and
+**Left pane width**. Legacy
 `options.ron` files are automatically migrated into `config.ron` on first launch
 and backed up to `options.ron.bak`.
+
+Under **Left pane width**, use Left/Right to set each tab independently.
+History and Stashes show the split when details are open. **Detail popups**
+controls the shared width for commit inspection, commit comparison, file
+history, and revision files. Existing configurations keep their previous
+widths when you start adjusting individual tabs.
 
 Repository state in `.git/gitui` keeps only per-repo session data (last tab,
 commit message history, and commit draft + cursor).
@@ -160,11 +166,14 @@ In the global `config.ron` (all optional):
 
 ```ron
 (
-    // left-pane width of the Status tab split, in percent
-    status_left_ratio: Some(30),
-    // left-pane width of the Revlog/Stash list split, in percent
-    log_left_ratio: Some(30),
-    // left-pane width of commit-details file/message split, in percent
+    // Left pane widths in percent, in tab order
+    status_left_ratio: Some(50),  // Changes
+    log_left_ratio: Some(60),     // History
+    refs_left_ratio: Some(60),
+    files_left_ratio: Some(50),
+    stashes_left_ratio: Some(60),
+    lfs_left_ratio: Some(60),
+    // Detail popups
     detail_left_ratio: Some(50),
     // recursion depth of the folder tree preview (default 2, clamped to [1, 10])
     preview_tree_depth: Some(3),

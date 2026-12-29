@@ -98,6 +98,14 @@ impl RevisionFilesComponent {
 		env: &Environment,
 		select_file: Option<PathBuf>,
 	) -> Self {
+		Self::with_split(env, select_file, ui::SplitSlot::Detail)
+	}
+
+	pub fn with_split(
+		env: &Environment,
+		select_file: Option<PathBuf>,
+		slot: ui::SplitSlot,
+	) -> Self {
 		Self {
 			queue: env.queue.clone(),
 			tree: FileTree::default(),
@@ -120,9 +128,7 @@ impl RevisionFilesComponent {
 			visible: false,
 			options: env.options.clone(),
 			copy_path_popup: CopyPathPopup::new(env),
-			split: crate::ui::SplitPane::new(
-				crate::ui::SplitSlot::Detail,
-			),
+			split: ui::SplitPane::new(slot),
 			double_click: ui::DoubleClick::default(),
 		}
 	}

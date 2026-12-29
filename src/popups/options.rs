@@ -10,7 +10,7 @@ use crate::{
 	options::{AiCommitBackend, ExternalDiffTool, SharedOptions},
 	queue::{InternalEvent, Queue},
 	strings,
-	ui::{self, style::SharedTheme},
+	ui::{self, style::SharedTheme, SplitSlot},
 };
 use anyhow::Result;
 use asyncgit::sync::ShowUntrackedFilesConfig;
@@ -36,13 +36,11 @@ pub enum AppOption {
 	ThemePreset,
 	UiLanguage,
 	MouseSupport,
-	StatusLeftRatio,
-	LogLeftRatio,
-	DetailLeftRatio,
+	Split(SplitSlot),
 }
 
 impl AppOption {
-	const ORDER: [Self; 13] = [
+	const ORDER: [Self; 17] = [
 		Self::StatusShowUntracked,
 		Self::DiffMode,
 		Self::DiffIgnoreWhitespaces,
@@ -53,9 +51,13 @@ impl AppOption {
 		Self::ThemePreset,
 		Self::UiLanguage,
 		Self::MouseSupport,
-		Self::StatusLeftRatio,
-		Self::LogLeftRatio,
-		Self::DetailLeftRatio,
+		Self::Split(SplitSlot::Status),
+		Self::Split(SplitSlot::Log),
+		Self::Split(SplitSlot::Refs),
+		Self::Split(SplitSlot::Files),
+		Self::Split(SplitSlot::Stashes),
+		Self::Split(SplitSlot::Lfs),
+		Self::Split(SplitSlot::Detail),
 	];
 
 	fn description(self) -> &'static str {
@@ -100,17 +102,13 @@ impl AppOption {
 				"Enable mouse scroll & click focus (no terminal select).",
 				"启用鼠标点击与滚轮聚焦（开启后终端划词需按 Shift）。",
 			),
-			Self::StatusLeftRatio => tr(
-				"Left file-tree width (%) in Status tab; [<]/[>] adjusts.",
-				"变更页左侧文件树宽度占比；可用 [<]/[>] 调整。",
+			Self::Split(SplitSlot::Detail) => tr(
+				"Left pane width in detail popups. Use [<] or [>] there.",
+				"详情弹窗左栏宽度，也可在弹窗中按 [<] 或 [>] 调整。",
 			),
-			Self::LogLeftRatio => tr(
-				"Left list width (%) in Log & Stashes; [<]/[>] adjusts.",
-				"历史与储藏页左侧列表宽度占比；可用 [<]/[>] 调整。",
-			),
-			Self::DetailLeftRatio => tr(
-				"Left pane width (%) in Files & Inspect; [<]/[>] adjusts.",
-				"文件与检查视图左侧栏宽度占比；可用 [<]/[>] 调整。",
+			Self::Split(_) => tr(
+				"Left pane width. Use [<] or [>] in the tab to resize.",
+				"也可在对应页签按 [<] 或 [>] 调整左栏宽度。",
 			),
 		}
 	}
@@ -172,7 +170,7 @@ impl OptionsPopup {
 	}
 
 	fn get_text(&self, width: u16) -> Vec<Line<'_>> {
-		let mut txt: Vec<Line> = Vec::with_capacity(22);
+		let mut txt: Vec<Line> = Vec::with_capacity(32);
 
 		self.rows.borrow_mut().clear();
 		self.add_status(&mut txt, width);
@@ -283,33 +281,30 @@ impl OptionsPopup {
 			},
 			AppOption::MouseSupport,
 		);
-		let status_ratio =
-			format!("{}%", self.options.borrow().status_left_ratio());
-		self.add_entry(
-			txt,
-			width,
-			tr("Status split", "变更页分栏"),
-			&status_ratio,
-			AppOption::StatusLeftRatio,
-		);
-		let log_ratio =
-			format!("{}%", self.options.borrow().log_left_ratio());
-		self.add_entry(
-			txt,
-			width,
-			tr("Log split", "历史页分栏"),
-			&log_ratio,
-			AppOption::LogLeftRatio,
-		);
-		let detail_ratio =
-			format!("{}%", self.options.borrow().detail_left_ratio());
-		self.add_entry(
-			txt,
-			width,
-			tr("Detail split", "详情页分栏"),
-			&detail_ratio,
-			AppOption::DetailLeftRatio,
-		);
+		txt.push(Line::default());
+		self.add_header(txt, tr("Left pane width", "左栏宽度占比"));
+		for option in AppOption::ORDER {
+			let AppOption::Split(slot) = option else {
+				continue;
+			};
+			let label = match slot {
+				SplitSlot::Status => tr("Changes", "变更"),
+				SplitSlot::Log => tr("History", "历史"),
+				SplitSlot::Refs => tr("Refs", "分支"),
+				SplitSlot::Files => tr("Files", "文件"),
+				SplitSlot::Stashes => tr("Stashes", "储藏"),
+				SplitSlot::Lfs => "LFS",
+				SplitSlot::Detail => tr("Detail popups", "详情弹窗"),
+			};
+			let ratio = self.options.borrow().split_ratio(slot);
+			self.add_entry(
+				txt,
+				width,
+				label,
+				&format!("{ratio}%"),
+				option,
+			);
+		}
 
 		txt.push(Line::default());
 		let desc = self.selection.description();
@@ -481,21 +476,11 @@ impl OptionsPopup {
 			AppOption::MouseSupport => {
 				self.options.borrow_mut().toggle_mouse_support();
 			}
-			AppOption::StatusLeftRatio => {
+			AppOption::Split(slot) => {
 				let delta = if right { 5 } else { -5 };
 				self.options
 					.borrow_mut()
-					.adjust_status_left_ratio(delta);
-			}
-			AppOption::LogLeftRatio => {
-				let delta = if right { 5 } else { -5 };
-				self.options.borrow_mut().adjust_log_left_ratio(delta);
-			}
-			AppOption::DetailLeftRatio => {
-				let delta = if right { 5 } else { -5 };
-				self.options
-					.borrow_mut()
-					.adjust_detail_left_ratio(delta);
+					.adjust_split_ratio(slot, delta);
 			}
 		}
 
@@ -725,11 +710,49 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn split_rows_follow_tab_order_and_adjust_independently() {
+		let env = Environment::test_env();
+		let mut popup = OptionsPopup::new(&env);
+		popup.selection = AppOption::MouseSupport;
+		let rows = [
+			(SplitSlot::Status, "Changes", 50),
+			(SplitSlot::Log, "History", 60),
+			(SplitSlot::Refs, "Refs", 60),
+			(SplitSlot::Files, "Files", 50),
+			(SplitSlot::Stashes, "Stashes", 60),
+			(SplitSlot::Lfs, "LFS", 60),
+			(SplitSlot::Detail, "Detail popups", 50),
+		];
+		for (slot, label, width) in rows {
+			popup.move_selection(false);
+			assert_eq!(popup.selection, AppOption::Split(slot));
+			popup.switch_option(true);
+			let lines = popup.get_text(58);
+			let selected = lines
+				.iter()
+				.map(ToString::to_string)
+				.find(|line| line.starts_with("> "))
+				.expect("selected split row");
+			assert!(selected.starts_with(&format!("> {label} ")));
+			assert!(selected.contains(&format!("{}%", width + 5)));
+			for (other, _, initial) in rows {
+				assert_eq!(
+					env.options.borrow().split_ratio(other),
+					if slot == other { initial + 5 } else { initial }
+				);
+			}
+			popup.switch_option(false);
+		}
+		popup.move_selection(false);
+		assert_eq!(popup.selection, AppOption::StatusShowUntracked);
+	}
+
+	#[test]
 	fn mouse_hits_visible_option_labels_and_both_sides_of_values() {
 		let env = Environment::test_env();
 		let mut popup = OptionsPopup::new(&env);
 		popup.show().unwrap();
-		popup.selection = AppOption::DetailLeftRatio;
+		popup.selection = AppOption::Split(SplitSlot::Detail);
 		let mut terminal = ratatui::Terminal::new(
 			ratatui::backend::TestBackend::new(80, 10),
 		)
@@ -737,7 +760,7 @@ mod tests {
 		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
 		let area = popup.last_area.get();
 		let row = area.bottom() - 3;
-		let ratio = env.options.borrow().log_left_ratio();
+		let ratio = env.options.borrow().split_ratio(SplitSlot::Lfs);
 		let click = |x| {
 			crate::ui::mouse_event(
 				MouseEventKind::Down(MouseButton::Left),
@@ -746,12 +769,21 @@ mod tests {
 			)
 		};
 		popup.event(&click(area.x + 4)).unwrap();
-		assert_eq!(popup.selection, AppOption::LogLeftRatio);
-		assert_eq!(env.options.borrow().log_left_ratio(), ratio);
+		assert_eq!(popup.selection, AppOption::Split(SplitSlot::Lfs));
+		assert_eq!(
+			env.options.borrow().split_ratio(SplitSlot::Lfs),
+			ratio
+		);
 		popup.event(&click(area.right() - 5)).unwrap();
-		assert_eq!(env.options.borrow().log_left_ratio(), ratio + 5);
+		assert_eq!(
+			env.options.borrow().split_ratio(SplitSlot::Lfs),
+			ratio + 5
+		);
 		popup.event(&click(area.x + area.width / 2 + 1)).unwrap();
-		assert_eq!(env.options.borrow().log_left_ratio(), ratio);
+		assert_eq!(
+			env.options.borrow().split_ratio(SplitSlot::Lfs),
+			ratio
+		);
 	}
 
 	#[test]
