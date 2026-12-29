@@ -750,10 +750,22 @@ pub mod commands {
 			group_general(),
 		)
 	}
+	pub fn inline_search(
+		key_config: &SharedKeyConfig,
+	) -> CommandText {
+		cmd(
+			"Search",
+			"搜索",
+			&key_config.get_hint(key_config.keys.inline_filter),
+			"search the current list",
+			"搜索当前列表",
+			group_general(),
+		)
+	}
 	pub fn find_file(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
 			"Find",
-			"查找",
+			"搜索",
 			&key_config.get_hint(key_config.keys.file_find),
 			"find file in tree",
 			"在文件树中查找文件",
@@ -805,8 +817,8 @@ pub mod commands {
 	}
 	pub fn find_branch(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
-			"Find",
-			"查找",
+			"Fuzzy Find",
+			"模糊查找",
 			&key_config.get_hint(key_config.keys.branch_find),
 			"find branch in list",
 			"在列表中查找分支",
@@ -864,11 +876,21 @@ pub mod commands {
 			group_log(),
 		)
 	}
+	pub fn diff_switch_file() -> CommandText {
+		cmd(
+			"Switch file",
+			"切换文件",
+			" / ",
+			"switch to the previous or next file in the diff",
+			"在差异预览中切换到上一个或下一个文件",
+			group_diff(),
+		)
+	}
 	pub fn refs_switch_subtab() -> CommandText {
 		cmd(
 			"Sub-tab",
 			"切换子页",
-			"[/]",
+			" / ",
 			"switch between local, remote, tags, and remotes sub-tabs",
 			"在本地分支/远程分支/标签/远程仓库间切换",
 			group_branches(),
@@ -2295,6 +2317,24 @@ pub mod commands {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn bracket_shortcuts_use_a_single_highlighted_pair() {
+		use crate::i18n::set_current_language;
+		let previous = current_language();
+		set_current_language(UiLanguage::Zh);
+		let files = commands::diff_switch_file();
+		let tabs = commands::refs_switch_subtab();
+		set_current_language(previous);
+		assert_eq!(
+			files.split_label_key(),
+			("切换文件 ", Some("[ / ]"))
+		);
+		assert_eq!(
+			tabs.split_label_key(),
+			("切换子页 ", Some("[ / ]"))
+		);
+	}
 
 	#[test]
 	fn test_spaces_are_replaced_by_dashes_in_branch_name() {

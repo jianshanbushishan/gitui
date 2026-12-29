@@ -350,8 +350,8 @@ impl Status {
 			env,
 			"",
 			crate::i18n::tr(
-				"filter paths (e.g. style .rs)…",
-				"过滤变更路径（支持空格多关键词）…",
+				"search paths (e.g. style .rs)…",
+				"搜索变更路径（支持空格多关键词）…",
 			),
 			false,
 		)
@@ -551,12 +551,12 @@ impl Status {
 		let title = if self.filtering {
 			format!(
 				"● {} ({matched}/{total})",
-				crate::i18n::tr("Filter", "路径过滤")
+				crate::i18n::tr("Search", "搜索路径")
 			)
 		} else {
 			format!(
 				"{} ({matched}/{total}) [Esc]",
-				crate::i18n::tr("Filter", "已过滤")
+				crate::i18n::tr("Results", "搜索结果")
 			)
 		};
 		let block = Block::default()
@@ -572,26 +572,15 @@ impl Status {
 		if inner.width < 3 || inner.height == 0 {
 			return Ok(());
 		}
-		let cols = Layout::default()
-			.direction(Direction::Horizontal)
-			.constraints([Constraint::Length(2), Constraint::Min(1)])
-			.split(inner);
-		f.render_widget(
-			Paragraph::new(Span::styled(
-				"/ ",
-				self.theme.commandbar_key(),
-			)),
-			cols[0],
-		);
 		if self.filtering {
-			self.filter_input.draw(f, cols[1])?;
+			self.filter_input.draw(f, inner)?;
 		} else {
 			f.render_widget(
 				Paragraph::new(Span::styled(
 					self.filter_input.get_text(),
 					self.theme.text(true, false),
 				)),
-				cols[1],
+				inner,
 			);
 		}
 		Ok(())
@@ -1785,17 +1774,7 @@ impl Status {
 		);
 		out.push(
 			CommandInfo::new(
-				crate::components::CommandText::new(
-					format!(
-						"{} [{}]",
-						crate::i18n::tr("Filter", "过滤"),
-						self.key_config.get_hint(
-							self.key_config.keys.inline_filter
-						)
-					),
-					"filter changed file paths inline",
-					"-- Changes --",
-				),
+				strings::commands::inline_search(&self.key_config),
 				!focus_on_diff
 					&& (self.dirty_counts() != (0, 0)
 						|| !self.filter_input.get_text().is_empty()),
@@ -1866,13 +1845,20 @@ mod tests {
 			.unwrap();
 		assert_eq!(status.index_wd.file_count(), 2);
 
-		// Press '/' to activate inline filter bar
+		// Only the search key opens the inline filter.
 		status
 			.event(&Event::Key(KeyEvent::new(
 				KeyCode::Char('/'),
 				KeyModifiers::NONE,
 			)))
-			.unwrap();
+			.expect("handle slash");
+		assert!(!status.is_input_mode());
+		status
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Char('f'),
+				KeyModifiers::NONE,
+			)))
+			.expect("start search");
 		assert!(status.is_input_mode());
 
 		// Type CJK query
@@ -2821,11 +2807,7 @@ impl Component for Status {
 				);
 				out.push(
 					CommandInfo::new(
-						crate::components::CommandText::new(
-							"Files [[] / []]".to_owned(),
-							"switch previous/next file while in diff",
-							"-- Diff --",
-						),
+						strings::commands::diff_switch_file(),
 						match self.diff_target {
 							DiffTarget::WorkingDir => {
 								self.index_wd.file_count() > 1
@@ -3095,9 +3077,7 @@ impl Component for Status {
 				}
 				if self.focus == Focus::Diff
 					&& self.right_pane == RightPane::File
-					&& (key_match(k, self.key_config.keys.file_find)
-						|| (k.code == KeyCode::Char('/')
-							&& k.modifiers.is_empty()))
+					&& key_match(k, self.key_config.keys.file_find)
 				{
 					self.file_preview.start_search();
 					return Ok(EventState::Consumed);

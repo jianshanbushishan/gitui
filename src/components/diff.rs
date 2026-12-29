@@ -1092,7 +1092,7 @@ impl DrawableComponent for DiffComponent {
 			String::new()
 		} else {
 			format!(
-				" [/{} {}/{}]",
+				" [{} {}/{}]",
 				self.search_query,
 				self.search_cursor + 1,
 				self.search_matches.len()
@@ -1323,7 +1323,7 @@ impl Component for DiffComponent {
 			self.focused(),
 		));
 		out.push(CommandInfo::new(
-			strings::commands::find_file(&self.key_config),
+			strings::commands::search_content(&self.key_config),
 			self.lines_count() > 0,
 			self.focused(),
 		));
@@ -1516,11 +1516,7 @@ impl Component for DiffComponent {
 					&& self.start_goto_line()
 				{
 					Ok(EventState::Consumed)
-				} else if (key_match(
-					e,
-					self.key_config.keys.file_find,
-				) || (e.code == KeyCode::Char('/')
-					&& e.modifiers.is_empty()))
+				} else if key_match(e, self.key_config.keys.file_find)
 					&& self.lines_count() > 0
 				{
 					self.start_search();
@@ -1613,6 +1609,30 @@ mod tests {
 		assert_eq!(mode, DiffMode::SideBySide);
 		let unified: DiffMode = ron::from_str("Unified").unwrap();
 		assert_eq!(unified, DiffMode::Unified);
+	}
+
+	#[test]
+	fn diff_search_uses_f_without_a_slash_alias() -> Result<()> {
+		use crossterm::event::KeyEvent;
+		let env = Environment::test_env();
+		let mut diff = DiffComponent::new(&env, false);
+		diff.focus(true);
+		diff.update(
+			"src/lib.rs".into(),
+			false,
+			Arc::new(sample_file_diff()),
+			DiffType::WorkDir,
+		);
+		let key = |ch| {
+			Event::Key(KeyEvent::new(
+				KeyCode::Char(ch),
+				KeyModifiers::NONE,
+			))
+		};
+		assert!(!diff.event(&key('/'))?.is_consumed());
+		assert!(diff.event(&key('f'))?.is_consumed());
+		assert!(diff.search_open.get());
+		Ok(())
 	}
 
 	#[test]

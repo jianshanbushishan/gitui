@@ -67,7 +67,7 @@ Everything in this section is added or changed on top of upstream gitui (the for
 #### Native in-process diffs (Side-by-Side & Unified)
 
 - Diffs are rendered natively in-process with `syntect` (`two-face`) syntax highlighting and cached per-hunk LCS **word-level diff highlighting** — **native Side-by-Side is the default diff mode**, and `Alt+P` cycles between Side-by-Side and Unified (no external `delta` subprocess required).
-- Press `/` while the diff pane is focused to **search within the diff** with inline match highlighting (active match bold + reversed); press `Shift+L` (`GotoLine`) to jump directly to any 1-based line number (`-1` for last line); press `[` / `]` in the Status diff pane to step to the previous/next changed file without leaving the diff.
+- Press `f` while the diff pane is focused to **search within the diff** with inline match highlighting (active match bold + reversed); press `Shift+L` (`GotoLine`) to jump directly to any 1-based line number (`-1` for last line); press `[` / `]` in the Status diff pane to step to the previous/next changed file without leaving the diff.
 - Horizontal scrolling and CJK/double-width clipping work across both Side-by-Side and Unified modes using Unicode grapheme display width, with `0`/`$` horizontal line start/end jumps.
 - All gitui workflows work identically in Side-by-Side and Unified views: stage/unstage hunk & lines, reset hunk & lines, clean gutter-free copy, exact source-line jump into external editor, and per-file `(+added -deleted)` counters in the diff title.
 - Native diff tints and syntax themes automatically follow the active **Live Theme** (`Auto` / `Dark` / `Light` / `High Contrast` / `Custom`), with OS light/dark detection on Windows, macOS, and Linux.
@@ -79,7 +79,7 @@ Everything in this section is added or changed on top of upstream gitui (the for
 - **Merge/Rebase Conflict Resolver (`R`)**: when a working-tree file has conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`, including `diff3`/`zdiff3`), press `R` in Status (or via Command Palette) to open the interactive side-by-side resolver (`1`/`o` Accept Ours, `2`/`t` Accept Theirs, `3`/`b` Accept Both, `O`/`T` Accept All, `n`/`p` Next/Prev conflict, `u` Undo, `e` External Editor at conflict line, `s` Mark Resolved & Stage).
 - **Global Go-to-Line (`Shift+L`)**: jump to any 1-based line number (or `-1` for last line) across Diff, File Preview, and Blame views.
 - **Live Theme Switching**: switch between `Auto`, `Dark`, `Light`, `High Contrast`, and `Custom` live in Options or Command Palette (`Ctrl+P`) with instant UI + syntax + diff repainting and zero restart.
-- Press `f` or `/` while the preview pane is focused to **search within the file content** and jump between matches.
+- Press `f` while the preview pane is focused to **search within the file content** and jump between matches.
 
 #### Editor integration
 
@@ -92,13 +92,13 @@ Everything in this section is added or changed on top of upstream gitui (the for
 - The Staged and Unstaged panes show live `(+N -M)` line-stat totals, and the Unstaged pane also shows the current branch with ahead/behind counts, on their top borders. The stats are computed off the UI thread via a single bulk diff.
 - The commit popup opens as an expanded multiline editor (`64% × 40%`), shows the active branch, staged summary, live character counter, and `>50`-character first-line warning on its borders, renders **50/72-character column guides** (`┬`/`┆`), accepts `Shift+Enter`/`Alt+Enter` as newline, and **persists the message draft and cursor position** across sessions and restarts (per-repo).
 - Press `Ctrl+t` in the commit popup to open a **Conventional Commits quick-picker** (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`, selectable via `1–9` or `Enter`), preserving any existing `(scope)`, `!`, and body text.
-- The **Branch List** popup displays numeric **`↑ahead↓behind`** counts on local branches, and both **Branch List** and **Tag List** popups support `/` **real-time inline filtering** (`Esc` clears the filter and restores the full list).
+- Press `f` to search the changed paths in **Changes**, branches, tags and remotes in **Refs**, or files in **Git LFS**. The list updates as you type. Press `Enter` to navigate the results or `Esc` to clear the search.
+- Press `u` to pull in **Changes**. In the local and remote branch lists, `Alt+f` opens the fuzzy branch finder.
 - Pushing (branches and tags) and stash apply ask for confirmation first.
 
 #### Command Palette, layout & UI ergonomics
 
 - Press `Ctrl+P` to open a fuzzy-searchable **Command Palette** for tabs, popups, diff mode/zoom, split adjustments, mouse toggle, and common Git actions.
-- The **Help** popup supports `/` **filtering** and pressing `Enter` to execute supported commands directly.
 - Press `z` to **toggle full-pane zoom** on the right/preview pane across **Status**, **Logs**, **Stashes**, and **Files** views (including commit-inspect/compare/file-history popups).
 - Resize split panes with `<` / `>` (`5%` steps, clamped to `15%–75%`) or drag the divider with the mouse; when mouse support is enabled (or while hovering/dragging), a visible split drag handle (`┃`/`╋`) marks the seam, and adjusted ratios save globally to `config.ron`.
 - Non-blocking bottom-right **toast notifications** confirm actions like copy or warn on missing signoff metadata (auto-dismissing or click-to-dismiss), alongside dimmed backdrops behind modal popups, styled command-bar keycaps, and higher-contrast light/dark theme colors.

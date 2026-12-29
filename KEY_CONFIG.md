@@ -22,6 +22,11 @@ Create a `key_bindings.ron` file like this:
 
 The config file format based on the [Ron file format](https://github.com/ron-rs/ron).
 
+Search defaults to `f`. Use `inline_filter` for the Changes, Refs and Git LFS
+lists, `file_find` for file trees, previews and diffs, and `log_find` for history.
+In Changes, `pull` defaults to `u`. In Refs, `branch_find` opens the fuzzy branch
+finder with `Alt+f`. Keep these bindings distinct from `inline_filter` in each tab.
+
 `status_reset_all` defaults to `Ctrl+D` in Unstaged changes. After confirmation,
 it discards all unstaged changes and deletes untracked files, keeping staged changes.
 

@@ -11,7 +11,7 @@ use crate::{
 		TextInputComponent, VerticalScroll,
 	},
 	i18n::{current_language, tr, UiLanguage},
-	keys::{key_match, SharedKeyConfig},
+	keys::{key_match, key_match_punctuation, SharedKeyConfig},
 	options::SharedOptions,
 	queue::{Action, InternalEvent, Queue},
 	repo_operation::RepoOperation,
@@ -271,7 +271,7 @@ impl LfsTab {
 		let mut filter_input = TextInputComponent::new(
 			env,
 			"",
-			tr("filter LFS files..", "过滤 LFS 文件路径…"),
+			tr("search LFS files…", "搜索 LFS 文件路径…"),
 			false,
 		)
 		.with_input_type(InputType::Singleline);
@@ -326,7 +326,7 @@ impl LfsTab {
 
 	pub fn refresh_locale(&mut self) {
 		self.filter_input.set_default_msg(
-			tr("filter LFS files..", "过滤 LFS 文件路径…").to_owned(),
+			tr("search LFS files…", "搜索 LFS 文件路径…").to_owned(),
 		);
 		self.rule_input.set_default_msg(
 			tr(
@@ -1661,21 +1661,13 @@ impl Component for LfsTab {
 		}
 		if self.overview.as_ref().is_some_and(|o| !o.data.is_lfs_repo)
 		{
-			out.push(CommandInfo::new(
+			for command in [
 				strings::commands::lfs_init(),
-				true,
-				true,
-			));
-			out.push(CommandInfo::new(
 				strings::commands::lfs_add_rule(),
-				true,
-				true,
-			));
-			out.push(CommandInfo::new(
 				strings::commands::lfs_refresh(),
-				true,
-				true,
-			));
+			] {
+				out.push(CommandInfo::new(command, true, true));
+			}
 			return CommandBlocking::PassingOn;
 		}
 		out.push(CommandInfo::new(
@@ -1686,6 +1678,13 @@ impl Component for LfsTab {
 		match self.sub_tab {
 			LfsSubTab::Files => {
 				let has_file = self.current_len() != 0;
+				out.push(CommandInfo::new(
+					strings::commands::inline_search(
+						&self.key_config,
+					),
+					true,
+					true,
+				));
 				out.push(CommandInfo::new(
 					strings::commands::lfs_mark(),
 					has_file,
@@ -1906,9 +1905,10 @@ impl Component for LfsTab {
 
 			match self.sub_tab {
 				LfsSubTab::Files => {
-					if k.code == KeyCode::Char('/')
-						&& k.modifiers.is_empty()
-					{
+					if key_match_punctuation(
+						k,
+						self.key_config.keys.inline_filter,
+					) {
 						self.filtering = true;
 						self.filter_input.show()?;
 						return Ok(EventState::Consumed);
@@ -2091,7 +2091,10 @@ mod tests {
 		let key = |code| {
 			Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 		};
-		tab.event(&key(KeyCode::Char('/'))).unwrap();
+		tab.event(&key(KeyCode::Char('/'))).expect("handle slash");
+		assert!(!tab.is_input_mode());
+		tab.event(&key(KeyCode::Char('f'))).expect("start search");
+		assert!(tab.is_input_mode());
 		for ch in " ÉTé ".chars() {
 			tab.event(&key(KeyCode::Char(ch))).unwrap();
 		}

@@ -7,7 +7,7 @@ use crate::{
 		VerticalScroll,
 	},
 	i18n::{current_language, tr, UiLanguage},
-	keys::{key_match, SharedKeyConfig},
+	keys::{key_match, key_match_punctuation, SharedKeyConfig},
 	options::SharedOptions,
 	popups::InspectCommitOpen,
 	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
@@ -219,6 +219,7 @@ pub struct RefsTab {
 	async_remote_tags: AsyncSingleJob<AsyncRemoteTagsJob>,
 
 	// Remote state
+	all_remotes: Vec<(String, Option<String>)>,
 	remotes: Vec<(String, Option<String>)>,
 	remotes_sel: usize,
 
@@ -250,7 +251,7 @@ impl RefsTab {
 		let mut filter_input = TextInputComponent::new(
 			env,
 			"",
-			tr("filter refs..", "过滤分支 / 标签 / 远端…"),
+			tr("search refs…", "搜索分支 / 标签 / 远端…"),
 			false,
 		)
 		.with_input_type(InputType::Singleline);
@@ -280,6 +281,7 @@ impl RefsTab {
 			async_remote_tags: AsyncSingleJob::new(
 				env.sender_git.clone(),
 			),
+			all_remotes: Vec::new(),
 			remotes: Vec::new(),
 			remotes_sel: 0,
 			filtering: false,
@@ -303,8 +305,7 @@ impl RefsTab {
 
 	pub fn refresh_locale(&mut self) {
 		self.filter_input.set_default_msg(
-			tr("filter refs..", "过滤分支 / 标签 / 远端…")
-				.to_owned(),
+			tr("search refs…", "搜索分支 / 标签 / 远端…").to_owned(),
 		);
 	}
 
@@ -361,19 +362,13 @@ impl RefsTab {
 			.iter()
 			.map(|t| &t.name)
 			.ne(job.tags.iter().map(|t| &t.name))
-			|| self.remotes != job.remotes
+			|| self.all_remotes != job.remotes
 		{
 			self.missing_remote_tags = None;
 			self.remote_tags_requested = false;
 		}
 		self.all_tags = job.tags;
-		self.remotes = job.remotes;
-		if self.remotes.is_empty() {
-			self.remotes_sel = 0;
-		} else {
-			self.remotes_sel =
-				self.remotes_sel.min(self.remotes.len() - 1);
-		}
+		self.all_remotes = job.remotes;
 		self.apply_filter();
 		self.request_inspector_for_selection();
 		self.refresh_remote_tags_async();
@@ -590,6 +585,35 @@ impl RefsTab {
 			.and_then(|n| self.tags.iter().position(|tg| tg.name == n))
 			.unwrap_or_else(|| {
 				self.tags_sel.min(self.tags.len().saturating_sub(1))
+			});
+
+		self.filter_remotes(&query);
+	}
+
+	fn filter_remotes(&mut self, query: &str) {
+		let previous = self
+			.remotes
+			.get(self.remotes_sel)
+			.map(|(name, _)| name.clone());
+		self.remotes = self
+			.all_remotes
+			.iter()
+			.filter(|(name, url)| {
+				query.is_empty()
+					|| name.to_lowercase().contains(query)
+					|| url.as_ref().is_some_and(|url| {
+						url.to_lowercase().contains(query)
+					})
+			})
+			.cloned()
+			.collect();
+		self.remotes_sel = previous
+			.and_then(|n| {
+				self.remotes.iter().position(|(name, _)| *name == n)
+			})
+			.unwrap_or_else(|| {
+				self.remotes_sel
+					.min(self.remotes.len().saturating_sub(1))
 			});
 	}
 
@@ -1110,7 +1134,7 @@ impl RefsTab {
 			.split(area);
 		f.render_widget(
 			Paragraph::new(Span::styled(
-				tr("Filter: ", "过滤: "),
+				tr("Search: ", "搜索："),
 				self.theme.title(true),
 			)),
 			h[0],
@@ -1262,10 +1286,17 @@ impl RefsTab {
 			RefsSubTab::Remotes => {
 				if self.remotes.is_empty() {
 					return vec![Line::from(Span::styled(
-						tr(
-							"No remotes configured",
-							"尚未配置远程仓库",
-						),
+						if self.all_remotes.is_empty() {
+							tr(
+								"No remotes configured",
+								"尚未配置远程仓库",
+							)
+						} else {
+							tr(
+								"No matching remotes",
+								"没有匹配的远程仓库",
+							)
+						},
 						self.theme.text(false, false),
 					))];
 				}
@@ -1672,6 +1703,11 @@ impl Component for RefsTab {
 			true,
 			true,
 		));
+		out.push(CommandInfo::new(
+			strings::commands::inline_search(&self.key_config),
+			true,
+			true,
+		));
 		match self.sub_tab {
 			RefsSubTab::Local | RefsSubTab::Remote => {
 				let is_local =
@@ -1876,8 +1912,10 @@ impl Component for RefsTab {
 			if self.filtering {
 				return self.handle_filter_key(ev, k);
 			}
-			if k.code == KeyCode::Char('/') && k.modifiers.is_empty()
-			{
+			if key_match_punctuation(
+				k,
+				self.key_config.keys.inline_filter,
+			) {
 				self.filtering = true;
 				self.filter_input.show()?;
 				return Ok(EventState::Consumed);
@@ -2069,6 +2107,58 @@ mod tests {
 	}
 
 	#[test]
+	fn refs_search_and_fuzzy_keys_are_distinct() -> Result<()> {
+		let env = Environment::test_env();
+		let mut tab = RefsTab::new(&env);
+		tab.visible = true;
+		tab.sub_tab = RefsSubTab::Local;
+		let key = |ch, mods| {
+			Event::Key(KeyEvent::new(KeyCode::Char(ch), mods))
+		};
+		tab.event(&key('f', KeyModifiers::ALT))?;
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::OpenFuzzyFinder(
+				_,
+				FuzzyFinderTarget::Branches
+			))
+		));
+		tab.event(&key('f', KeyModifiers::NONE))?;
+		assert!(tab.is_input_mode());
+		Ok(())
+	}
+
+	#[test]
+	fn remote_search_preserves_selection() -> Result<()> {
+		let mut tab = RefsTab::new(&Environment::test_env());
+		tab.visible = true;
+		tab.sub_tab = RefsSubTab::Remotes;
+		tab.all_remotes = vec![
+			("origin".into(), None),
+			("upstream".into(), Some("example.org/fork".into())),
+		];
+		tab.apply_filter();
+		for ch in "f/f".chars() {
+			tab.event(&Event::Key(KeyEvent::new(
+				KeyCode::Char(ch),
+				KeyModifiers::NONE,
+			)))?;
+		}
+		assert_eq!(tab.current_list_len(), 1);
+		assert_eq!(tab.remotes[0].0, "upstream");
+		tab.event(&Event::Key(KeyEvent::new(
+			KeyCode::Esc,
+			KeyModifiers::NONE,
+		)))?;
+		assert_eq!(tab.current_list_len(), 2);
+		assert_eq!(tab.current_selection(), 1);
+		tab.filter_remotes("ori");
+		assert_eq!(tab.current_list_len(), 1);
+		assert_eq!(tab.remotes[0].0, "origin");
+		Ok(())
+	}
+
+	#[test]
 	fn refs_filter_matches_and_clears_on_esc() {
 		let env = Environment::test_env();
 		let mut tab = RefsTab::new(&env);
@@ -2099,7 +2189,13 @@ mod tests {
 			KeyCode::Char('/'),
 			KeyModifiers::NONE,
 		)))
-		.unwrap();
+		.expect("handle slash");
+		assert!(!tab.is_input_mode());
+		tab.event(&Event::Key(KeyEvent::new(
+			KeyCode::Char('f'),
+			KeyModifiers::NONE,
+		)))
+		.expect("start search");
 		assert!(tab.is_input_mode());
 		for ch in "rc1".chars() {
 			tab.event(&Event::Key(KeyEvent::new(

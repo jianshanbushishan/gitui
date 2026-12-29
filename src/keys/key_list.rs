@@ -240,11 +240,11 @@ impl Default for KeysList {
 			force_push: GituiKeyEvent::new(KeyCode::Char('P'),  KeyModifiers::SHIFT),
 			undo_commit: GituiKeyEvent::new(KeyCode::Char('U'),  KeyModifiers::SHIFT),
 			fetch: GituiKeyEvent::new(KeyCode::Char('F'),  KeyModifiers::SHIFT),
-			pull: GituiKeyEvent::new(KeyCode::Char('f'),  KeyModifiers::empty()),
+			pull: GituiKeyEvent::new(KeyCode::Char('u'),  KeyModifiers::empty()),
 			abort_merge: GituiKeyEvent::new(KeyCode::Char('A'),  KeyModifiers::SHIFT),
 			open_file_tree: GituiKeyEvent::new(KeyCode::Char('F'),  KeyModifiers::SHIFT),
 			file_find: GituiKeyEvent::new(KeyCode::Char('f'),  KeyModifiers::empty()),
-			branch_find: GituiKeyEvent::new(KeyCode::Char('f'),  KeyModifiers::empty()),
+			branch_find: GituiKeyEvent::new(KeyCode::Char('f'),  KeyModifiers::ALT),
 			diff_hunk_next: GituiKeyEvent::new(KeyCode::Char('n'),  KeyModifiers::empty()),
 			diff_hunk_prev: GituiKeyEvent::new(KeyCode::Char('p'),  KeyModifiers::empty()),
 			diff_line_start: GituiKeyEvent::new(KeyCode::Char('0'),  KeyModifiers::empty()),
@@ -265,7 +265,7 @@ impl Default for KeysList {
 			pane_zoom: GituiKeyEvent::new(KeyCode::Char('z'),  KeyModifiers::empty()),
 			split_narrower: GituiKeyEvent::new(KeyCode::Char('<'),  KeyModifiers::empty()),
 			split_wider: GituiKeyEvent::new(KeyCode::Char('>'),  KeyModifiers::empty()),
-			inline_filter: GituiKeyEvent::new(KeyCode::Char('/'),  KeyModifiers::empty()),
+			inline_filter: GituiKeyEvent::new(KeyCode::Char('f'),  KeyModifiers::empty()),
 		}
 	}
 }
