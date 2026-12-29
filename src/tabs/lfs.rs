@@ -1,3 +1,7 @@
+mod cache;
+mod files;
+
+use self::{cache::OverviewCache, files::IndexedOverview};
 use crate::{
 	app::Environment,
 	cmdbar::PrimaryCta,
@@ -29,10 +33,18 @@ use ratatui::{
 	layout::{Constraint, Direction, Layout, Position, Rect},
 	style::Modifier,
 	text::{Line, Span},
-	widgets::{Block, BorderType, Borders, Gauge, Paragraph, Tabs, Wrap},
+	widgets::{
+		Block, BorderType, Borders, Gauge, Paragraph, Tabs, Wrap,
+	},
 	Frame,
 };
-use std::cell::{Cell, RefCell};
+use std::{
+	cell::{Cell, RefCell},
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+};
 use unicode_width::UnicodeWidthStr;
 
 /// Format single-file LFS metadata shared between the Status right-pane preview
@@ -142,8 +154,9 @@ impl LfsFileFilter {
 #[derive(Clone)]
 struct LfsOverviewJob {
 	repo: RepoPath,
-	generation: u64,
-	result: Option<lfs::LfsOverview>,
+	cancelled: Arc<AtomicBool>,
+	cache: Option<Arc<OverviewCache>>,
+	result: Option<IndexedOverview>,
 	error: Option<String>,
 }
 
@@ -155,8 +168,28 @@ impl AsyncJob for LfsOverviewJob {
 		&mut self,
 		_: RunParams<Self::Notification, ()>,
 	) -> asyncgit::Result<Self::Notification> {
-		match lfs::overview(&self.repo) {
-			Ok(overview) => self.result = Some(overview),
+		let repo = &self.repo;
+		let mut watch = None;
+		let result = lfs::overview_cancellable(
+			repo,
+			&self.cancelled,
+			|media| {
+				match OverviewCache::watch(repo, media) {
+				Ok(cache) => watch = Some(cache),
+				Err(err) => log::warn!("LFS cache unavailable, will rescan on entry: {err}"),
+			}
+			},
+		);
+		match result {
+			Ok(overview) => {
+				if !self.cancelled.load(Ordering::Relaxed) {
+					if let Some(cache) = watch {
+						cache.finish(&overview);
+						self.cache = Some(Arc::new(cache));
+					}
+					self.result = Some(overview.into());
+				}
+			}
 			Err(err) => self.error = Some(err.to_string()),
 		}
 		Ok(AsyncAppNotification::LfsOverview)
@@ -166,7 +199,7 @@ impl AsyncJob for LfsOverviewJob {
 #[derive(Clone)]
 struct LfsPruneDryRunJob {
 	repo: RepoPath,
-	generation: u64,
+	cancelled: Arc<AtomicBool>,
 	preview: Option<lfs::LfsPrunePreview>,
 	error: Option<String>,
 }
@@ -179,7 +212,10 @@ impl AsyncJob for LfsPruneDryRunJob {
 		&mut self,
 		_: RunParams<Self::Notification, ()>,
 	) -> asyncgit::Result<Self::Notification> {
-		match lfs::prune_dry_run(&self.repo) {
+		match lfs::prune_dry_run_cancellable(
+			&self.repo,
+			&self.cancelled,
+		) {
 			Ok(p) => self.preview = Some(p),
 			Err(err) => self.error = Some(err.to_string()),
 		}
@@ -202,13 +238,14 @@ pub struct LfsTab {
 
 	sub_tab: LfsSubTab,
 	file_filter: LfsFileFilter,
-	overview: Option<lfs::LfsOverview>,
+	overview: Option<IndexedOverview>,
+	overview_cache: Option<Arc<OverviewCache>>,
 	last_error: Option<String>,
 	overview_job: AsyncSingleJob<LfsOverviewJob>,
-	overview_gen: u64,
+	overview_cancelled: Arc<AtomicBool>,
 
 	prune_job: AsyncSingleJob<LfsPruneDryRunJob>,
-	prune_gen: u64,
+	prune_cancelled: Arc<AtomicBool>,
 	prune_preview: Option<lfs::LfsPrunePreview>,
 	prune_error: Option<String>,
 
@@ -243,7 +280,10 @@ impl LfsTab {
 		let mut rule_input = TextInputComponent::new(
 			env,
 			"",
-			tr("e.g. *.fbx or assets/*.png", "例如 *.fbx 或 assets/*.png"),
+			tr(
+				"e.g. *.fbx or assets/*.png",
+				"例如 *.fbx 或 assets/*.png",
+			),
 			false,
 		)
 		.with_input_type(InputType::Singleline);
@@ -260,13 +300,12 @@ impl LfsTab {
 			sub_tab: LfsSubTab::Files,
 			file_filter: LfsFileFilter::All,
 			overview: None,
+			overview_cache: None,
 			last_error: None,
-			overview_job: AsyncSingleJob::new(
-				env.sender_app.clone(),
-			),
-			overview_gen: 0,
+			overview_job: AsyncSingleJob::new(env.sender_app.clone()),
+			overview_cancelled: Arc::default(),
 			prune_job: AsyncSingleJob::new(env.sender_app.clone()),
-			prune_gen: 0,
+			prune_cancelled: Arc::default(),
 			prune_preview: None,
 			prune_error: None,
 			selected_file: 0,
@@ -303,80 +342,78 @@ impl LfsTab {
 	}
 
 	pub fn has_lfs_repo(&self) -> bool {
-		self.overview.as_ref().is_some_and(|o| o.is_lfs_repo)
+		self.overview.as_ref().is_some_and(|o| o.data.is_lfs_repo)
+	}
+
+	fn set_overview(&mut self, overview: Option<IndexedOverview>) {
+		if let Some(ov) = &overview {
+			self.marked_paths.retain(|p| ov.find_path(p).is_some());
+			self.selected_rule = self
+				.selected_rule
+				.min(ov.data.rules.len().saturating_sub(1));
+		}
+		self.overview = overview;
+		self.update_filter();
 	}
 
 	/// Returns `(pending_pointer_count, needs_repair)` for the top-bar badge.
-	pub fn badge_info(&self) -> (usize, bool) {
+	pub const fn badge_info(&self) -> (usize, bool) {
 		let Some(ov) = &self.overview else {
 			return (0, false);
 		};
-		if !ov.is_lfs_repo {
+		if !ov.data.is_lfs_repo {
 			return (0, false);
 		}
-		let pending = ov
-			.files
-			.iter()
-			.filter(|f| f.status == lfs::LfsWorktreeStatus::Pointer)
-			.count();
-		let needs_repair = ov.env.version.is_none()
-			|| !ov.env.filters_ready
-			|| !ov.env.pre_push_hook;
-		(pending, needs_repair)
+		let needs_repair = ov.data.env.version.is_none()
+			|| !ov.data.env.filters_ready
+			|| !ov.data.env.pre_push_hook;
+		(ov.pending_count, needs_repair)
 	}
 
-	pub fn primary_cta(
-		&self,
-		_kc: &SharedKeyConfig,
-	) -> Option<PrimaryCta> {
-		let ov = self.overview.as_ref()?;
-		if !ov.is_lfs_repo {
+	pub fn primary_cta(&self) -> Option<PrimaryCta> {
+		if !self.has_lfs_repo() {
 			return None;
 		}
-		let (_pending, needs_repair) = self.badge_info();
+		let (pending, needs_repair) = self.badge_info();
 		if needs_repair {
-			return Some(PrimaryCta {
-				label: format!(
-					"⚠ {} [⇧I]",
+			return Some(PrimaryCta::new(
+				strings::commands::lfs_init(),
+				format!(
+					"⚠ {}",
 					tr("Repair LFS Setup", "修复 LFS 配置")
 				),
-				is_danger: true,
-			});
+				true,
+			));
 		}
 		if matches!(self.sub_tab, LfsSubTab::Files) {
 			if !self.marked_paths.is_empty() {
 				let n = self.marked_paths.len();
-				return Some(PrimaryCta {
-					label: match current_language() {
+				return Some(PrimaryCta::new(
+					strings::commands::lfs_download_selected(),
+					match current_language() {
 						UiLanguage::En => {
-							format!("↓ Download {n} selected [d]")
+							format!("↓ Download {n} selected")
 						}
 						UiLanguage::Zh => {
-							format!("↓ 下载已选 {n} 个 [d]")
+							format!("↓ 下载已选 {n} 个")
 						}
 					},
-					is_danger: false,
-				});
+					false,
+				));
 			}
-			let pending = ov
-				.files
-				.iter()
-				.filter(|f| {
-					f.status == lfs::LfsWorktreeStatus::Pointer
-				})
-				.count();
 			if pending > 0 {
-				return Some(PrimaryCta {
-					label: match current_language() {
+				return Some(PrimaryCta::new(
+					strings::commands::lfs_download_all(),
+					match current_language() {
 						UiLanguage::En => {
-							format!("↓ Download {pending} pending [⇧D]")
+							format!("↓ Download {pending} pending")
 						}
 						UiLanguage::Zh => {
-							format!("↓ 下载待拉取 {pending} 个 [⇧D]")
+							format!("↓ 下载待拉取 {pending} 个")
 						}
 					},
-					is_danger: false,
-				});
+					false,
+				));
 			}
 		}
 		None
@@ -386,33 +423,50 @@ impl LfsTab {
 		if let Some(p) = path {
 			self.sub_tab = LfsSubTab::Files;
 			self.file_filter = LfsFileFilter::All;
+			self.update_filter();
 			self.pending_select_path = Some(p);
-			self.apply_pending_select();
+			if self.visible {
+				self.apply_pending_select();
+			}
 		}
 	}
 
 	fn apply_pending_select(&mut self) {
-		let Some(target) = self.pending_select_path.clone() else {
+		let (Some(target), Some(ov)) =
+			(&self.pending_select_path, &self.overview)
+		else {
 			return;
 		};
-		let files = self.filtered_files();
-		if let Some(pos) = files.iter().position(|f| f.path == target)
+		if let Some(pos) = ov
+			.find_path(target)
+			.and_then(|index| ov.rows.binary_search(&index).ok())
 		{
 			self.selected_file = pos;
 			self.pending_select_path = None;
-		} else if self.overview.is_some()
-			&& !self.overview_job.is_pending()
-		{
+		} else if !self.overview_job.is_pending() {
 			self.pending_select_path = None;
 		}
 	}
 
-	pub fn trigger_background_refresh(&mut self) {
-		self.overview_gen = self.overview_gen.wrapping_add(1);
+	pub fn refresh_if_visible(&mut self) {
+		// A forced refresh supersedes even a previously valid snapshot.
+		self.cancel_prune_preview();
+		self.overview_cache = None;
+		self.prune_preview = None;
+		self.prune_error = None;
+		if !self.visible {
+			// An operation finished elsewhere. Invalidate the old badge
+			// and defer both scans until the tab is opened again.
+			self.set_overview(None);
+			return;
+		}
+		self.overview_cancelled.store(true, Ordering::Relaxed);
+		self.overview_cancelled = Arc::default();
 		self.last_error = None;
 		self.overview_job.spawn_io(LfsOverviewJob {
 			repo: self.repo.borrow().clone(),
-			generation: self.overview_gen,
+			cancelled: self.overview_cancelled.clone(),
+			cache: None,
 			result: None,
 			error: None,
 		});
@@ -421,12 +475,21 @@ impl LfsTab {
 		}
 	}
 
+	fn cancel_prune_preview(&self) {
+		self.prune_cancelled.store(true, Ordering::Relaxed);
+		self.prune_job.cancel();
+	}
+
 	fn request_prune_dry_run(&mut self) {
-		self.prune_gen = self.prune_gen.wrapping_add(1);
+		if !self.visible {
+			return;
+		}
+		self.cancel_prune_preview();
+		self.prune_cancelled = Arc::default();
 		self.prune_error = None;
 		self.prune_job.spawn_io(LfsPruneDryRunJob {
 			repo: self.repo.borrow().clone(),
-			generation: self.prune_gen,
+			cancelled: self.prune_cancelled.clone(),
 			preview: None,
 			error: None,
 		});
@@ -439,20 +502,18 @@ impl LfsTab {
 				AsyncAppNotification::LfsOverview,
 			) => {
 				if let Some(job) = self.overview_job.take_last() {
-					if job.generation == self.overview_gen {
-						let discovered_lfs = job
-							.result
-							.as_ref()
-							.is_some_and(|o| o.is_lfs_repo);
-						self.overview = job.result;
+					if !job.cancelled.load(Ordering::Relaxed) {
+						self.overview_cache = job.cache;
+						self.set_overview(job.result);
+						let discovered_lfs = self.has_lfs_repo();
 						self.last_error = job.error;
-						self.clamp_selections();
 						self.apply_pending_select();
 						if discovered_lfs
 							&& matches!(
 								self.sub_tab,
 								LfsSubTab::EnvCache
-							) && self.prune_preview.is_none()
+							)
+							&& self.prune_preview.is_none()
 							&& !self.prune_job.is_pending()
 						{
 							self.request_prune_dry_run();
@@ -465,7 +526,7 @@ impl LfsTab {
 				AsyncAppNotification::LfsPruneDryRun,
 			) => {
 				if let Some(job) = self.prune_job.take_last() {
-					if job.generation == self.prune_gen {
+					if !job.cancelled.load(Ordering::Relaxed) {
 						self.prune_preview = job.preview;
 						self.prune_error = job.error;
 					}
@@ -476,57 +537,30 @@ impl LfsTab {
 		false
 	}
 
-	fn filtered_files(&self) -> Vec<&lfs::LfsTrackedFile> {
-		let Some(ov) = &self.overview else {
-			return Vec::new();
-		};
-		let q = self.filter_input.get_text().trim().to_lowercase();
-		ov.files
-			.iter()
-			.filter(|f| {
-				let status_ok = match self.file_filter {
-					LfsFileFilter::All => true,
-					LfsFileFilter::Pointer => {
-						f.status == lfs::LfsWorktreeStatus::Pointer
-					}
-					LfsFileFilter::Cached => {
-						f.status
-							== lfs::LfsWorktreeStatus::CachedPointer
-					}
-					LfsFileFilter::Ready => {
-						f.status == lfs::LfsWorktreeStatus::Ready
-					}
-				};
-				status_ok
-					&& (q.is_empty()
-						|| f.path.to_lowercase().contains(&q))
-			})
-			.collect()
+	fn selected_file(&self) -> Option<&lfs::LfsTrackedFile> {
+		self.overview.as_ref()?.file(self.selected_file)
 	}
 
 	fn rules(&self) -> &[lfs::LfsTrackRule] {
 		self.overview
 			.as_ref()
-			.map_or(&[], |ov| ov.rules.as_slice())
+			.map_or(&[], |ov| ov.data.rules.as_slice())
 	}
 
-	fn clamp_selections(&mut self) {
-		let flen = self.filtered_files().len();
-		self.selected_file =
-			self.selected_file.min(flen.saturating_sub(1));
-		let rlen = self.rules().len();
-		self.selected_rule =
-			self.selected_rule.min(rlen.saturating_sub(1));
-		if let Some(ov) = &self.overview {
-			self.marked_paths.retain(|p| {
-				ov.files.iter().any(|f| &f.path == p)
-			});
+	fn update_filter(&mut self) {
+		if let Some(ov) = &mut self.overview {
+			ov.filter(self.file_filter, self.filter_input.get_text());
+			self.selected_file = self
+				.selected_file
+				.min(ov.rows.len().saturating_sub(1));
 		}
 	}
 
 	fn current_len(&self) -> usize {
 		match self.sub_tab {
-			LfsSubTab::Files => self.filtered_files().len(),
+			LfsSubTab::Files => {
+				self.overview.as_ref().map_or(0, |ov| ov.rows.len())
+			}
 			LfsSubTab::Rules => self.rules().len(),
 			LfsSubTab::EnvCache => 0,
 		}
@@ -585,23 +619,22 @@ impl LfsTab {
 	}
 
 	fn toggle_mark_current(&mut self) {
-		let Some(file) =
-			self.filtered_files().get(self.selected_file).copied()
+		let Some(file) = self
+			.overview
+			.as_ref()
+			.and_then(|ov| ov.file(self.selected_file))
 		else {
 			return;
 		};
-		let path = file.path.clone();
-		if !self.marked_paths.shift_remove(&path) {
-			self.marked_paths.insert(path);
+		if !self.marked_paths.shift_remove(&file.path) {
+			self.marked_paths.insert(file.path.clone());
 		}
 	}
 
 	fn trigger_download_selected(&self) {
 		let paths: Vec<String> = if !self.marked_paths.is_empty() {
 			self.marked_paths.iter().cloned().collect()
-		} else if let Some(file) =
-			self.filtered_files().get(self.selected_file)
-		{
+		} else if let Some(file) = self.selected_file() {
 			vec![file.path.clone()]
 		} else {
 			return;
@@ -654,7 +687,7 @@ impl LfsTab {
 			if key_match(k, self.key_config.keys.exit_popup) {
 				if !self.filter_input.get_text().is_empty() {
 					self.filter_input.clear();
-					self.clamp_selections();
+					self.update_filter();
 				}
 				self.filtering = false;
 				self.filter_input.hide();
@@ -666,7 +699,7 @@ impl LfsTab {
 				return Ok(EventState::Consumed);
 			}
 			if self.filter_input.event(ev)?.is_consumed() {
-				self.clamp_selections();
+				self.update_filter();
 			}
 			return Ok(EventState::Consumed);
 		}
@@ -679,10 +712,7 @@ impl LfsTab {
 			.borders(Borders::ALL)
 			.border_type(BorderType::Rounded)
 			.border_style(self.theme.block(false))
-			.title(Span::styled(
-				" Git LFS ",
-				self.theme.title(true),
-			));
+			.title(Span::styled(" Git LFS ", self.theme.title(true)));
 		let inner = block.inner(area);
 		f.render_widget(block, area);
 		if inner.is_empty() {
@@ -709,25 +739,14 @@ impl LfsTab {
 			return;
 		};
 
-		let version = ov.env.version.as_deref().map_or_else(
+		let version = ov.data.env.version.as_deref().map_or_else(
 			|| tr("git-lfs unavailable", "未检测到 git-lfs").into(),
 			|s| s.split_whitespace().next().unwrap_or(s).to_owned(),
 		);
-		let pending_count = ov
-			.files
-			.iter()
-			.filter(|fl| fl.status == lfs::LfsWorktreeStatus::Pointer)
-			.count();
-		let pending_bytes: u64 = ov
-			.files
-			.iter()
-			.filter(|fl| fl.status == lfs::LfsWorktreeStatus::Pointer)
-			.map(|fl| fl.size)
-			.sum();
-		let sep = Span::styled(
-			"  ·  ",
-			self.theme.commandbar_splitter(),
-		);
+		let pending_count = ov.pending_count;
+		let pending_bytes = ov.pending_bytes;
+		let sep =
+			Span::styled("  ·  ", self.theme.commandbar_splitter());
 		let ok_style =
 			self.theme.diff_line(asyncgit::DiffLineType::Add, false);
 		let bad_style = self.theme.text_danger();
@@ -736,12 +755,12 @@ impl LfsTab {
 			Span::styled(version, self.theme.branch(false, true)),
 			sep.clone(),
 			Span::styled(
-				if ov.env.filters_ready {
+				if ov.data.env.filters_ready {
 					tr("✓ Filters ready", "✓ 过滤器就绪")
 				} else {
 					tr("✕ Filters missing", "✕ 过滤器未配置")
 				},
-				if ov.env.filters_ready {
+				if ov.data.env.filters_ready {
 					ok_style
 				} else {
 					bad_style
@@ -749,12 +768,12 @@ impl LfsTab {
 			),
 			sep.clone(),
 			Span::styled(
-				if ov.env.pre_push_hook {
+				if ov.data.env.pre_push_hook {
 					tr("✓ pre-push hook", "✓ pre-push 钩子")
 				} else {
 					tr("⚠ hook missing [⇧I]", "⚠ 钩子缺失 [⇧I]")
 				},
-				if ov.env.pre_push_hook {
+				if ov.data.env.pre_push_hook {
 					ok_style
 				} else {
 					bad_style
@@ -765,7 +784,7 @@ impl LfsTab {
 				format!(
 					"{} {}",
 					tr("Cache:", "缓存:"),
-					ByteSize::b(ov.cache.total_bytes)
+					ByteSize::b(ov.data.cache.total_bytes)
 				),
 				self.theme.text(true, false),
 			),
@@ -799,10 +818,7 @@ impl LfsTab {
 			.borders(Borders::ALL)
 			.border_type(BorderType::Rounded)
 			.border_style(self.theme.block(true))
-			.title(Span::styled(
-				" Git LFS ",
-				self.theme.title(true),
-			));
+			.title(Span::styled(" Git LFS ", self.theme.title(true)));
 		let inner = block.inner(area);
 		f.render_widget(block, area);
 		if inner.is_empty() {
@@ -837,13 +853,17 @@ impl LfsTab {
 			lines.push(Line::from(Span::styled(
 				format!(
 					"Client: {} · Filters: {} · Hook: {}",
-					ov.env.version.as_deref().unwrap_or("unavailable"),
-					if ov.env.filters_ready {
+					ov.data
+						.env
+						.version
+						.as_deref()
+						.unwrap_or("unavailable"),
+					if ov.data.env.filters_ready {
 						"ready"
 					} else {
 						"unconfigured"
 					},
-					if ov.env.pre_push_hook {
+					if ov.data.env.pre_push_hook {
 						"present"
 					} else {
 						"missing"
@@ -873,20 +893,12 @@ impl LfsTab {
 
 	fn draw_subtabs(&self, f: &mut Frame, area: Rect) {
 		self.subtab_area.set(area);
-		let file_count = self
-			.overview
-			.as_ref()
-			.map_or(0, |o| o.files.len());
+		let file_count =
+			self.overview.as_ref().map_or(0, |o| o.data.files.len());
 		let rule_count = self.rules().len();
 		let labels = [
-			format!(
-				"{} ({file_count})",
-				tr("Files", "LFS 文件")
-			),
-			format!(
-				"{} ({rule_count})",
-				tr("Rules", "追踪规则")
-			),
+			format!("{} ({file_count})", tr("Files", "LFS 文件")),
+			format!("{} ({rule_count})", tr("Rules", "追踪规则")),
 			tr("Env & Cache", "环境与缓存").to_owned(),
 		];
 		let divider = strings::tab_divider(&self.key_config);
@@ -927,28 +939,30 @@ impl LfsTab {
 		area: Rect,
 		outer: Rect,
 	) {
-		let files = self.filtered_files();
+		let len = self.current_len();
 		let h = usize::from(area.height).max(1);
 		let w = usize::from(area.width);
 		self.current_height.set(h);
-		self.scroll.update(self.selected_file, files.len(), h);
+		self.scroll.update(self.selected_file, len, h);
 
-		let lines: Vec<Line<'_>> = if files.is_empty() {
+		let lines: Vec<Line<'_>> = if len == 0 {
 			vec![Line::from(Span::styled(
 				tr("No matching LFS files", "无匹配的 LFS 文件"),
 				self.theme.text(false, false),
 			))]
 		} else {
-			files
-				.iter()
-				.enumerate()
-				.skip(self.scroll.get_top())
+			(self.scroll.get_top()..len)
 				.take(h)
+				.filter_map(|i| {
+					self.overview.as_ref()?.file(i).map(|fl| (i, fl))
+				})
 				.map(|(i, fl)| {
 					let selected = i == self.selected_file;
 					let marked = self.marked_paths.contains(&fl.path);
 					let check = if marked { "☑ " } else { "☐ " };
-					let (icon, icon_style, status_label) = match fl.status {
+					let (icon, icon_style, status_label) = match fl
+						.status
+					{
 						lfs::LfsWorktreeStatus::Pointer => (
 							"↓ ",
 							self.theme.text_danger(),
@@ -980,9 +994,8 @@ impl LfsTab {
 					};
 					let size_s = ByteSize::b(fl.size).to_string();
 					let right = format!(" {size_s} {status_label}");
-					let path_max = w
-						.saturating_sub(4 + right.width())
-						.max(6);
+					let path_max =
+						w.saturating_sub(4 + right.width()).max(6);
 					let path_disp =
 						ui::truncate_display(&fl.path, path_max);
 					let pad = w.saturating_sub(
@@ -1059,9 +1072,8 @@ impl LfsTab {
 						w.saturating_sub(right.width() + 2).max(4);
 					let pat =
 						ui::truncate_display(&rule.pattern, pat_max);
-					let pad = w.saturating_sub(
-						pat.width() + right.width(),
-					);
+					let pad =
+						w.saturating_sub(pat.width() + right.width());
 					Line::from(vec![
 						Span::styled(
 							pat,
@@ -1095,7 +1107,11 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					ov.env.version.as_deref().unwrap_or("unavailable"),
+					ov.data
+						.env
+						.version
+						.as_deref()
+						.unwrap_or("unavailable"),
 					self.theme.text(true, false),
 				),
 			]),
@@ -1105,14 +1121,16 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					if ov.env.filters_ready {
+					if ov.data.env.filters_ready {
 						"ready"
 					} else {
 						"unconfigured"
 					},
-					if ov.env.filters_ready {
-						self.theme
-							.diff_line(asyncgit::DiffLineType::Add, false)
+					if ov.data.env.filters_ready {
+						self.theme.diff_line(
+							asyncgit::DiffLineType::Add,
+							false,
+						)
 					} else {
 						self.theme.text_danger()
 					},
@@ -1124,14 +1142,16 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					if ov.env.pre_push_hook {
+					if ov.data.env.pre_push_hook {
 						"present"
 					} else {
 						"missing"
 					},
-					if ov.env.pre_push_hook {
-						self.theme
-							.diff_line(asyncgit::DiffLineType::Add, false)
+					if ov.data.env.pre_push_hook {
+						self.theme.diff_line(
+							asyncgit::DiffLineType::Add,
+							false,
+						)
 					} else {
 						self.theme.text_danger()
 					},
@@ -1144,7 +1164,11 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					ov.cache.endpoint.as_deref().unwrap_or("(default)"),
+					ov.data
+						.cache
+						.endpoint
+						.as_deref()
+						.unwrap_or("(default)"),
 					self.theme.text(true, false),
 				),
 			]),
@@ -1154,7 +1178,8 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					ov.cache
+					ov.data
+						.cache
 						.local_media_dir
 						.as_deref()
 						.unwrap_or("(unknown)"),
@@ -1167,7 +1192,8 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					ov.cache
+					ov.data
+						.cache
 						.fetch_include
 						.as_deref()
 						.unwrap_or("(all)"),
@@ -1180,7 +1206,8 @@ impl LfsTab {
 					self.theme.text(false, false),
 				),
 				Span::styled(
-					ov.cache
+					ov.data
+						.cache
 						.fetch_exclude
 						.as_deref()
 						.unwrap_or("(none)"),
@@ -1212,8 +1239,7 @@ impl LfsTab {
 
 		match self.sub_tab {
 			LfsSubTab::Files => {
-				let files = self.filtered_files();
-				let Some(fl) = files.get(self.selected_file) else {
+				let Some(fl) = self.selected_file() else {
 					f.render_widget(
 						Paragraph::new(tr(
 							"Select an LFS file to inspect details.",
@@ -1234,9 +1260,7 @@ impl LfsTab {
 						tr("Content ✓", "实体内容 ✓")
 					}
 					lfs::LfsWorktreeStatus::CachedPointer
-					| lfs::LfsWorktreeStatus::Pointer => {
-						tr("Pointer", "指针占位")
-					}
+					| lfs::LfsWorktreeStatus::Pointer => tr("Pointer", "指针占位"),
 					lfs::LfsWorktreeStatus::Missing => {
 						tr("Missing", "缺失")
 					}
@@ -1347,8 +1371,7 @@ impl LfsTab {
 				);
 			}
 			LfsSubTab::Rules => {
-				let Some(rule) =
-					self.rules().get(self.selected_rule)
+				let Some(rule) = self.rules().get(self.selected_rule)
 				else {
 					return;
 				};
@@ -1391,15 +1414,7 @@ impl LfsTab {
 					)),
 				];
 				if let Some(ov) = &self.overview {
-					for fl in ov
-						.files
-						.iter()
-						.filter(|f| {
-							f.matched_rule.as_deref()
-								== Some(rule.pattern.as_str())
-						})
-						.take(10)
-					{
+					for fl in ov.rule_samples(&rule.pattern) {
 						lines.push(Line::from(Span::styled(
 							format!(
 								"{}  ({})",
@@ -1419,9 +1434,12 @@ impl LfsTab {
 				let Some(ov) = &self.overview else {
 					return;
 				};
-				let total = ov.cache.total_bytes.max(1);
-				let ref_bytes =
-					ov.cache.referenced_bytes.min(ov.cache.total_bytes);
+				let total = ov.data.cache.total_bytes.max(1);
+				let ref_bytes = ov
+					.data
+					.cache
+					.referenced_bytes
+					.min(ov.data.cache.total_bytes);
 				let pct = u16::try_from(
 					(u128::from(ref_bytes) * 100) / u128::from(total),
 				)
@@ -1440,8 +1458,8 @@ impl LfsTab {
 					Paragraph::new(format!(
 						"{} {} ({} objects)",
 						tr("Local Cache:", "本地缓存:"),
-						ByteSize::b(ov.cache.total_bytes),
-						ov.cache.total_objects
+						ByteSize::b(ov.data.cache.total_bytes),
+						ov.data.cache.total_objects
 					))
 					.style(self.theme.title(false)),
 					chunks[0],
@@ -1458,7 +1476,8 @@ impl LfsTab {
 						"HEAD: {}  ·  Other/Old: {}",
 						ByteSize::b(ref_bytes),
 						ByteSize::b(
-							ov.cache
+							ov.data
+								.cache
 								.total_bytes
 								.saturating_sub(ref_bytes)
 						)
@@ -1518,17 +1537,15 @@ impl DrawableComponent for LfsTab {
 		if area.height < 6 {
 			return Ok(());
 		}
-		if self.overview.as_ref().is_some_and(|o| !o.is_lfs_repo) {
+		if self.overview.as_ref().is_some_and(|o| !o.data.is_lfs_repo)
+		{
 			self.draw_onboarding(f, area);
 			return Ok(());
 		}
 
 		let main_chunks = Layout::default()
 			.direction(Direction::Vertical)
-			.constraints([
-				Constraint::Length(3),
-				Constraint::Min(3),
-			])
+			.constraints([Constraint::Length(3), Constraint::Min(3)])
 			.split(area);
 		self.draw_health_strip(f, main_chunks[0]);
 
@@ -1623,8 +1640,12 @@ impl DrawableComponent for LfsTab {
 		}
 
 		self.draw_inspector(f, right_rect);
-		self.split
-			.draw_handle(f.buffer_mut(), &self.options, &self.theme, true);
+		self.split.draw_handle(
+			f.buffer_mut(),
+			&self.options,
+			&self.theme,
+			true,
+		);
 		Ok(())
 	}
 }
@@ -1638,7 +1659,8 @@ impl Component for LfsTab {
 		if !self.visible && !force_all {
 			return visibility_blocking(self);
 		}
-		if self.overview.as_ref().is_some_and(|o| !o.is_lfs_repo) {
+		if self.overview.as_ref().is_some_and(|o| !o.data.is_lfs_repo)
+		{
 			out.push(CommandInfo::new(
 				strings::commands::lfs_init(),
 				true,
@@ -1663,7 +1685,7 @@ impl Component for LfsTab {
 		));
 		match self.sub_tab {
 			LfsSubTab::Files => {
-				let has_file = !self.filtered_files().is_empty();
+				let has_file = self.current_len() != 0;
 				out.push(CommandInfo::new(
 					strings::commands::lfs_mark(),
 					has_file,
@@ -1740,7 +1762,11 @@ impl Component for LfsTab {
 		if let Event::Mouse(mouse) = ev {
 			if self
 				.split
-				.handle_mouse(*mouse, &self.options, !self.split.is_zoomed())
+				.handle_mouse(
+					*mouse,
+					&self.options,
+					!self.split.is_zoomed(),
+				)
 				.is_consumed()
 			{
 				return Ok(EventState::Consumed);
@@ -1754,7 +1780,8 @@ impl Component for LfsTab {
 							.borrow()
 							.iter()
 							.find(|(s, e, _)| {
-								mouse.column >= *s && mouse.column < *e
+								mouse.column >= *s
+									&& mouse.column < *e
 							})
 							.map(|(_, _, st)| *st);
 						if let Some(st) = hit {
@@ -1800,7 +1827,7 @@ impl Component for LfsTab {
 			{
 				self.filter_input.clear();
 				self.file_filter = LfsFileFilter::All;
-				self.clamp_selections();
+				self.update_filter();
 				return Ok(EventState::Consumed);
 			}
 			if k.code == KeyCode::Char(']') && k.modifiers.is_empty()
@@ -1820,7 +1847,7 @@ impl Component for LfsTab {
 			if k.code == KeyCode::Char('R')
 				&& is_shift_or_plain(k.modifiers)
 			{
-				self.trigger_background_refresh();
+				self.refresh_if_visible();
 				return Ok(EventState::Consumed);
 			}
 			if k.code == KeyCode::Char('I')
@@ -1833,7 +1860,11 @@ impl Component for LfsTab {
 			}
 
 			// Onboarding state: only allow adding first rule beyond [⇧I]/[R].
-			if self.overview.as_ref().is_some_and(|o| !o.is_lfs_repo) {
+			if self
+				.overview
+				.as_ref()
+				.is_some_and(|o| !o.data.is_lfs_repo)
+			{
 				if k.code == KeyCode::Char('a')
 					&& k.modifiers.is_empty()
 				{
@@ -1890,7 +1921,7 @@ impl Component for LfsTab {
 						&& k.modifiers.is_empty()
 					{
 						self.file_filter = self.file_filter.next();
-						self.clamp_selections();
+						self.update_filter();
 						return Ok(EventState::Consumed);
 					} else if k.code == KeyCode::Char('d')
 						&& k.modifiers.is_empty()
@@ -1900,9 +1931,11 @@ impl Component for LfsTab {
 					} else if k.code == KeyCode::Char('D')
 						&& is_shift_or_plain(k.modifiers)
 					{
-						self.queue.push(InternalEvent::RepoOperation(
-							RepoOperation::DownloadLfs(Vec::new()),
-						));
+						self.queue.push(
+							InternalEvent::RepoOperation(
+								RepoOperation::DownloadLfs(Vec::new()),
+							),
+						);
 						return Ok(EventState::Consumed);
 					} else if k.code == KeyCode::Char('r')
 						&& k.modifiers.is_empty()
@@ -1939,9 +1972,11 @@ impl Component for LfsTab {
 					if k.code == KeyCode::Char('P')
 						&& is_shift_or_plain(k.modifiers)
 					{
-						self.queue.push(InternalEvent::ConfirmAction(
-							Action::LfsPrune,
-						));
+						self.queue.push(
+							InternalEvent::ConfirmAction(
+								Action::LfsPrune,
+							),
+						);
 						return Ok(EventState::Consumed);
 					}
 				}
@@ -1960,7 +1995,13 @@ impl Component for LfsTab {
 	}
 
 	fn hide(&mut self) {
+		if !self.visible {
+			return;
+		}
 		self.visible = false;
+		self.overview_cancelled.store(true, Ordering::Relaxed);
+		self.overview_job.cancel();
+		self.cancel_prune_preview();
 		self.filtering = false;
 		self.adding_rule = false;
 		self.filter_input.hide();
@@ -1968,8 +2009,23 @@ impl Component for LfsTab {
 	}
 
 	fn show(&mut self) -> Result<()> {
-		self.visible = true;
-		self.trigger_background_refresh();
+		if !self.visible {
+			self.visible = true;
+			if self
+				.overview_cache
+				.as_ref()
+				.is_some_and(|cache| cache.valid(&self.repo.borrow()))
+			{
+				self.apply_pending_select();
+				if matches!(self.sub_tab, LfsSubTab::EnvCache)
+					&& self.prune_preview.is_none()
+				{
+					self.request_prune_dry_run();
+				}
+			} else {
+				self.refresh_if_visible();
+			}
+		}
 		Ok(())
 	}
 }
@@ -1980,7 +2036,7 @@ mod tests {
 	use crossterm::event::KeyModifiers;
 	use ratatui::{backend::TestBackend, Terminal};
 
-	fn sample_overview() -> lfs::LfsOverview {
+	pub(super) fn sample_overview() -> lfs::LfsOverview {
 		lfs::LfsOverview {
 			is_lfs_repo: true,
 			env: lfs::LfsEnvironment {
@@ -2022,26 +2078,258 @@ mod tests {
 	}
 
 	#[test]
+	fn filters_and_marks_survive_overview_replacement() {
+		let mut tab = LfsTab::new(&Environment::test_env());
+		tab.visible = true;
+		let mut overview = sample_overview();
+		overview.files[1].path = "音效/Été.wav".into();
+		tab.set_overview(Some(overview.into()));
+		tab.toggle_mark_current();
+		tab.move_selection(ScrollType::End);
+		tab.toggle_mark_current();
+
+		let key = |code| {
+			Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+		};
+		tab.event(&key(KeyCode::Char('/'))).unwrap();
+		for ch in " ÉTé ".chars() {
+			tab.event(&key(KeyCode::Char(ch))).unwrap();
+		}
+		assert_eq!(tab.current_len(), 1);
+		assert_eq!(tab.selected_file().unwrap().path, "音效/Été.wav");
+		tab.event(&key(KeyCode::Char('x'))).unwrap();
+		assert_eq!(tab.current_len(), 0);
+		tab.event(&key(KeyCode::Backspace)).unwrap();
+		assert_eq!(tab.current_len(), 1);
+		tab.event(&key(KeyCode::Enter)).unwrap();
+		tab.event(&key(KeyCode::Char('u'))).unwrap();
+		assert_eq!(tab.current_len(), 0);
+		assert_eq!(tab.marked_paths.len(), 2);
+
+		let mut replacement = sample_overview();
+		replacement.files[0].path = "ÉTÉ.fbx".into();
+		replacement.files[1].path = "音效/Été.wav".into();
+		tab.set_overview(Some(replacement.into()));
+		assert_eq!(tab.current_len(), 1);
+		assert_eq!(tab.selected_file().unwrap().path, "ÉTÉ.fbx");
+		assert_eq!(tab.marked_paths.len(), 1);
+		assert!(tab.marked_paths.contains("音效/Été.wav"));
+		tab.select_path(Some("音效/Été.wav".into()));
+		assert_eq!(tab.selected_file, 1);
+		assert_eq!(tab.selected_file().unwrap().path, "音效/Été.wav");
+		tab.event(&key(KeyCode::Esc)).unwrap();
+		assert_eq!(tab.current_len(), 2);
+	}
+
+	#[test]
+	fn deep_filtered_viewport_maps_mouse_and_download_to_source_file()
+	{
+		use crossterm::event::MouseEvent;
+		let env = Environment::test_env();
+		let mut tab = LfsTab::new(&env);
+		let mut overview = sample_overview();
+		let template = overview.files.remove(0);
+		overview.files = (0..68_000)
+			.map(|i| lfs::LfsTrackedFile {
+				path: format!("assets/{i:05}.fbx"),
+				..template.clone()
+			})
+			.collect();
+		tab.visible = true;
+		tab.filter_input.set_text("9.FBX".into());
+		tab.set_overview(Some(overview.into()));
+		assert_eq!(tab.current_len(), 6800);
+		tab.select_path(Some("assets/67999.fbx".into()));
+		assert_eq!(tab.selected_file, 6799);
+		let mut terminal =
+			Terminal::new(TestBackend::new(120, 24)).unwrap();
+		terminal.draw(|f| tab.draw(f, f.area()).unwrap()).unwrap();
+		let area = tab.list_area.get();
+		assert!(tab.scroll.get_top() > 6700);
+		let click = Event::Mouse(MouseEvent {
+			kind: MouseEventKind::Down(MouseButton::Left),
+			column: area.x + 1,
+			row: area.bottom() - 2,
+			modifiers: KeyModifiers::NONE,
+		});
+		assert!(tab.event(&click).unwrap().is_consumed());
+		assert_eq!(
+			tab.selected_file().unwrap().path,
+			"assets/67989.fbx"
+		);
+		tab.toggle_mark_current();
+		tab.move_selection(ScrollType::Home);
+		tab.trigger_download_selected();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::RepoOperation(RepoOperation::DownloadLfs(paths)))
+				if paths == vec!["assets/67989.fbx"]
+		));
+	}
+
+	#[test]
+	fn cached_overview_reuses_results_and_respects_manual_refresh() {
+		let (dir, _repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let mut tab = LfsTab::new(&env);
+		let watch =
+			OverviewCache::watch(&tab.repo.borrow(), None).unwrap();
+		let overview = sample_overview();
+		watch.finish(&overview);
+		tab.overview_cache = Some(Arc::new(watch));
+		tab.set_overview(Some(overview.into()));
+		let initial = tab.overview_cancelled.clone();
+		tab.select_path(Some("assets/audio/rain.wav".into()));
+		tab.show().unwrap();
+		assert_eq!(tab.selected_file, 1);
+		tab.sub_tab = LfsSubTab::EnvCache;
+		tab.prune_preview = Some(lfs::LfsPrunePreview::default());
+		tab.hide();
+		tab.show().unwrap();
+		assert!(Arc::ptr_eq(&initial, &tab.overview_cancelled));
+		assert!(!tab.any_work_pending());
+		assert!(tab.prune_preview.is_some());
+
+		tab.sub_tab = LfsSubTab::Files;
+		tab.event(&Event::Key(KeyEvent::new(
+			KeyCode::Char('R'),
+			KeyModifiers::SHIFT,
+		)))
+		.unwrap();
+		assert!(!Arc::ptr_eq(&initial, &tab.overview_cancelled));
+		assert!(tab.overview_cache.is_none());
+		assert!(tab.prune_preview.is_none());
+		tab.hide();
+	}
+
+	#[test]
+	fn changed_rules_expire_the_cache_without_hidden_work() {
+		let (dir, _repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut tab = LfsTab::new(&env);
+		let attrs = dir.path().join(".gitattributes");
+		std::fs::write(&attrs, "*.fbx filter=lfs\n").unwrap();
+		tab.show().unwrap();
+		let note = receiver
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.unwrap();
+		tab.update_async(AsyncNotification::App(note));
+		tab.hide();
+		let initial = tab.overview_cancelled.clone();
+		let cache = tab.overview_cache.as_ref().unwrap();
+		assert!(cache.valid(&tab.repo.borrow()));
+		std::fs::write(&attrs, "*.wav filter=lfs\n").unwrap();
+		let deadline = std::time::Instant::now()
+			+ std::time::Duration::from_secs(5);
+		while cache.valid(&tab.repo.borrow())
+			&& std::time::Instant::now() < deadline
+		{
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		}
+		assert!(!cache.valid(&tab.repo.borrow()));
+		assert!(!tab.any_work_pending());
+		tab.show().unwrap();
+		assert!(!Arc::ptr_eq(&initial, &tab.overview_cancelled));
+		let note = receiver
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.unwrap();
+		tab.update_async(AsyncNotification::App(note));
+		assert_eq!(tab.rules()[0].pattern, "*.wav");
+	}
+
+	#[test]
+	fn hidden_lfs_refresh_invalidates_badge_without_starting_jobs() {
+		let mut tab = LfsTab::new(&Environment::test_env());
+		tab.sub_tab = LfsSubTab::EnvCache;
+		tab.set_overview(Some(sample_overview().into()));
+		tab.prune_preview = Some(lfs::LfsPrunePreview::default());
+		let initial = tab.overview_cancelled.clone();
+		assert_eq!(tab.badge_info(), (1, false));
+
+		tab.refresh_if_visible();
+
+		assert!(Arc::ptr_eq(&initial, &tab.overview_cancelled));
+		assert!(tab.prune_cancelled.load(Ordering::Relaxed));
+		assert!(!tab.any_work_pending());
+		assert!(tab.prune_preview.is_none());
+		assert_eq!(tab.badge_info(), (0, false));
+	}
+
+	#[test]
+	fn leaving_lfs_cancels_the_current_prune_preview() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().join("missing-repo").into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut tab = LfsTab::new(&env);
+		tab.visible = true;
+		tab.request_prune_dry_run();
+		let first = tab.prune_cancelled.clone();
+		let note = receiver
+			.recv_timeout(std::time::Duration::from_secs(5))
+			.unwrap();
+		assert_eq!(note, AsyncAppNotification::LfsPruneDryRun);
+		assert!(!first.load(Ordering::Relaxed));
+		tab.hide();
+		assert!(first.load(Ordering::Relaxed));
+		tab.update_async(AsyncNotification::App(note));
+		assert!(tab.prune_error.is_none());
+	}
+
+	#[test]
+	fn leaving_lfs_discards_late_results_and_reopening_scans_again() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().join("missing-repo").into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut tab = LfsTab::new(&env);
+		let timeout = std::time::Duration::from_secs(5);
+
+		tab.show().unwrap();
+		let first = tab.overview_cancelled.clone();
+		let stale = receiver.recv_timeout(timeout).unwrap();
+		assert_eq!(stale, AsyncAppNotification::LfsOverview);
+		tab.hide();
+		assert!(first.load(Ordering::Relaxed));
+		tab.update_async(AsyncNotification::App(stale));
+		assert!(tab.last_error.is_none());
+
+		tab.show().unwrap();
+		assert!(!tab.overview_cancelled.load(Ordering::Relaxed));
+		let fresh = receiver.recv_timeout(timeout).unwrap();
+		assert_eq!(fresh, AsyncAppNotification::LfsOverview);
+		tab.update_async(AsyncNotification::App(fresh));
+		assert!(tab.last_error.is_some());
+	}
+
+	#[test]
 	fn lfs_tab_renders_onboarding_for_non_lfs_repo() {
 		let env = Environment::test_env();
 		let mut tab = LfsTab::new(&env);
 		tab.visible = true;
-		tab.overview = Some(lfs::LfsOverview {
-			is_lfs_repo: false,
-			env: lfs::LfsEnvironment {
-				version: Some("git-lfs/3.8.1".into()),
-				filters_ready: true,
-				pre_push_hook: false,
-			},
-			files: Vec::new(),
-			rules: Vec::new(),
-			cache: lfs::LfsCacheSummary::default(),
-		});
+		tab.set_overview(Some(
+			lfs::LfsOverview {
+				is_lfs_repo: false,
+				env: lfs::LfsEnvironment {
+					version: Some("git-lfs/3.8.1".into()),
+					filters_ready: true,
+					pre_push_hook: false,
+				},
+				files: Vec::new(),
+				rules: Vec::new(),
+				cache: lfs::LfsCacheSummary::default(),
+			}
+			.into(),
+		));
 		let mut terminal =
 			Terminal::new(TestBackend::new(90, 16)).unwrap();
-		terminal
-			.draw(|f| tab.draw(f, f.area()).unwrap())
-			.unwrap();
+		terminal.draw(|f| tab.draw(f, f.area()).unwrap()).unwrap();
 		let rendered = terminal.backend().to_string();
 		assert!(rendered.contains("does not use Git LFS"));
 		assert!(rendered.contains("[⇧I]"));
@@ -2052,7 +2340,7 @@ mod tests {
 		let env = Environment::test_env();
 		let mut tab = LfsTab::new(&env);
 		tab.visible = true;
-		tab.overview = Some(sample_overview());
+		tab.set_overview(Some(sample_overview().into()));
 		assert_eq!(tab.badge_info(), (1, false));
 
 		// Space marks first file, 'd' downloads marked path.
@@ -2094,7 +2382,7 @@ mod tests {
 		let env = Environment::test_env();
 		let mut tab = LfsTab::new(&env);
 		tab.visible = true;
-		tab.overview = Some(sample_overview());
+		tab.set_overview(Some(sample_overview().into()));
 		for key in [
 			KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
 			KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),

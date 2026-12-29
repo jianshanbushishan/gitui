@@ -152,13 +152,17 @@ impl AsyncPushTags {
 				}
 			};
 			let _ = sender.try_send(AsyncGitNotification::PushTags);
-			let res = push_tags_with_hook(
-				&repo,
-				params.remote.as_str(),
-				params.basic_credential.clone(),
-				Some(progress_sender.clone()),
-				Some(&notify_hook),
-			);
+			let res =
+				crate::sync::status::ensure_clean_for_sync(&repo)
+					.and_then(|()| {
+						push_tags_with_hook(
+							&repo,
+							params.remote.as_str(),
+							params.basic_credential.clone(),
+							Some(progress_sender.clone()),
+							Some(&notify_hook),
+						)
+					});
 			// Ensure the receiver finishes when the hook or transfer fails.
 			let _ = progress_sender.send(PushTagsProgress::Done);
 

@@ -1,3 +1,4 @@
+use super::remote_login::RemoteLogin;
 use crate::{
 	app::Environment,
 	components::{
@@ -41,6 +42,7 @@ pub struct FetchPopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	input_cred: CredComponent,
+	login: RemoteLogin,
 	started_at: Option<std::time::Instant>,
 }
 
@@ -54,6 +56,7 @@ impl FetchPopup {
 			async_fetch: AsyncSingleJob::new(env.sender_git.clone()),
 			progress: None,
 			input_cred: CredComponent::new(env),
+			login: RemoteLogin::new(env),
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			repo: env.repo.clone(),
@@ -63,22 +66,28 @@ impl FetchPopup {
 
 	///
 	pub fn fetch(&mut self) -> Result<()> {
+		if self.any_work_pending() || self.input_cred.is_visible() {
+			return Ok(());
+		}
+		let needs_login =
+			need_username_password(&self.repo.borrow())?;
 		self.show()?;
-		if need_username_password(&self.repo.borrow())? {
-			let cred = extract_username_password(&self.repo.borrow())
-				.unwrap_or_else(|_| {
-					BasicAuthCredential::new(None, None)
-				});
-			if cred.is_complete() {
-				self.fetch_all(Some(cred));
-			} else {
-				self.input_cred.set_cred(cred);
-				self.input_cred.show()?;
-			}
+		self.progress = None;
+		if needs_login {
+			self.login.start(
+				self.repo.borrow().clone(),
+				extract_username_password,
+			);
 		} else {
 			self.fetch_all(None);
 		}
+		Ok(())
+	}
 
+	pub fn update_login(&mut self) -> Result<()> {
+		if let Some(cred) = self.login.finish(&mut self.input_cred)? {
+			self.fetch_all(Some(cred));
+		}
 		Ok(())
 	}
 
@@ -94,12 +103,15 @@ impl FetchPopup {
 
 	///
 	pub const fn any_work_pending(&self) -> bool {
-		self.pending
+		self.pending || self.login.pending()
 	}
 
 	///
 	pub fn update_git(&mut self, ev: AsyncGitNotification) {
-		if self.is_visible() && ev == AsyncGitNotification::Fetch {
+		if self.pending
+			&& self.is_visible()
+			&& ev == AsyncGitNotification::Fetch
+		{
 			self.update();
 		}
 	}
@@ -116,9 +128,9 @@ impl FetchPopup {
 				.take_last()
 				.and_then(|job| job.result());
 			if let Some(Err(error)) = fetch_result {
-				self.queue.push(InternalEvent::ShowErrorMsg(format!(
-					"fetch failed:\n{error}"
-				)));
+				self.queue.push(InternalEvent::ShowErrorMsg(
+					format!("fetch failed:\n{error}"),
+				));
 			} else {
 				self.queue.push(InternalEvent::Update(
 					NeedsUpdate::BRANCHES,
@@ -172,7 +184,9 @@ impl DrawableComponent for FetchPopup {
 				f.area(),
 			);
 
-			let label = if let Some(started) = self.started_at {
+			let label = if self.login.pending() {
+				RemoteLogin::label().to_owned()
+			} else if let Some(started) = self.started_at {
 				let secs = started.elapsed().as_secs();
 				format!("{stage} {}% ({secs}s)", progress.percent)
 			} else {
@@ -242,18 +256,22 @@ impl Component for FetchPopup {
 					} else if !self.input_cred.is_visible() {
 						self.hide();
 					}
-				} else if key_match(e, self.key_config.keys.exit_popup)
-				{
+				} else if key_match(
+					e,
+					self.key_config.keys.exit_popup,
+				) {
 					if self.pending {
 						self.async_fetch.cancel();
 						self.pending = false;
-						self.queue.push(InternalEvent::ShowWarningToast(
-							crate::i18n::tr(
-								"Fetch cancelled",
-								"已取消抓取",
-							)
-							.to_owned(),
-						));
+						self.queue.push(
+							InternalEvent::ShowWarningToast(
+								crate::i18n::tr(
+									"Fetch cancelled",
+									"已取消抓取",
+								)
+								.to_owned(),
+							),
+						);
 					}
 					self.hide();
 				}
@@ -272,6 +290,7 @@ impl Component for FetchPopup {
 	}
 
 	fn hide(&mut self) {
+		self.login.cancel();
 		self.visible = false;
 		self.started_at = None;
 	}

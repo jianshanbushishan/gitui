@@ -1,3 +1,4 @@
+use super::log_mouse::LogMouse;
 use crate::{
 	app::Environment,
 	components::{
@@ -12,17 +13,44 @@ use crate::{
 	queue::{Action, InternalEvent, Queue, StackablePopupOpen},
 	strings,
 	ui::{SplitPane, SplitSlot},
+	AsyncAppNotification,
 };
 use anyhow::Result;
 use asyncgit::{
+	asyncjob::{AsyncJob, AsyncSingleJob, RunParams},
 	sync::{self, CommitId, RepoPath, RepoPathRef},
 	AsyncGitNotification, CommitFilesParams,
 };
-use crossterm::event::{Event, MouseButton, MouseEventKind};
-use ratatui::layout::Position;
+use crossterm::event::Event;
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone)]
+struct LoadStashes {
+	repo: RepoPath,
+	generation: u64,
+	result: Result<Vec<CommitId>, String>,
+}
+
+impl AsyncJob for LoadStashes {
+	type Notification = AsyncAppNotification;
+	type Progress = ();
+
+	fn run(
+		&mut self,
+		_: RunParams<Self::Notification, ()>,
+	) -> asyncgit::Result<Self::Notification> {
+		self.result = sync::get_stashes(&self.repo)
+			.map_err(|err| err.to_string());
+		Ok(AsyncAppNotification::StashesLoaded)
+	}
+}
 
 pub struct StashList {
+	loader: AsyncSingleJob<LoadStashes>,
+	generation: u64,
+	loaded: bool,
 	repo: RepoPathRef,
+	can_stash: Rc<Cell<bool>>,
 	list: CommitList,
 	commit_details: CommitDetailsComponent,
 	visible: bool,
@@ -40,54 +68,83 @@ impl StashList {
 			env,
 			&strings::stashlist_title(&env.key_config),
 		);
-		list.set_empty_hint(format!(
-			"{} [{}]",
-			tr(
-				"No stashes · save working changes with",
-				"暂无储藏 · 按以下键保存当前变更："
-			),
-			env.key_config.get_hint(env.key_config.keys.stashing_save),
-		));
+		list.set_empty_hint(tr("No stashes", "暂无储藏"));
 		Self {
+			loader: AsyncSingleJob::new(env.sender_app.clone()),
+			generation: 0,
+			loaded: false,
 			visible: false,
 			list,
 			commit_details: CommitDetailsComponent::new(env),
 			queue: env.queue.clone(),
 			key_config: env.key_config.clone(),
 			repo: env.repo.clone(),
+			can_stash: env.can_stash.clone(),
 			options: env.options.clone(),
 			theme: env.theme.clone(),
 			split: SplitPane::new(SplitSlot::Log),
 		}
 	}
 
-	pub fn stash_count(&self) -> usize {
-		self.list.len()
-	}
-
 	pub fn refresh_locale(&mut self) {
 		self.list
 			.set_title(strings::stashlist_title(&self.key_config));
-		self.list.set_empty_hint(format!(
-			"{} [{}]",
-			tr(
-				"No stashes · save working changes with",
-				"暂无储藏 · 按以下键保存当前变更："
-			),
-			self.key_config
-				.get_hint(self.key_config.keys.stashing_save),
-		));
+		self.list.set_empty_hint(tr("No stashes", "暂无储藏"));
 	}
 
 	///
-	pub fn update(&mut self) -> Result<()> {
-		if self.is_visible() {
-			let stashes = sync::get_stashes(&self.repo.borrow())?;
-			self.list.set_commits(stashes.into_iter().collect());
-
-			self.update_commit_details()?;
+	pub fn update(&self) {
+		if self.visible {
+			self.loader.spawn(LoadStashes {
+				repo: self.repo.borrow().clone(),
+				generation: self.generation,
+				result: Ok(Vec::new()),
+			});
 		}
+	}
 
+	pub fn finish_details(&mut self) {
+		self.commit_details.finish_loading();
+	}
+
+	pub fn finish_loading_rows(&mut self) {
+		self.list.finish_loading_rows();
+	}
+
+	pub fn loading(&self) -> bool {
+		self.visible
+			&& ((!self.loaded && self.loader.is_pending())
+				|| self.list.loading_rows())
+	}
+
+	pub fn finish_loading(&mut self) -> Result<()> {
+		let Some(job) = self.loader.take_last() else {
+			return Ok(());
+		};
+		if !self.visible
+			|| self.generation != job.generation
+			|| *self.repo.borrow() != job.repo
+		{
+			return Ok(());
+		}
+		self.loaded = true;
+		match job.result {
+			Ok(ids) => {
+				self.list
+					.set_empty_hint(tr("No stashes", "暂无储藏"));
+				self.list.set_commits(ids.into_iter().collect());
+				self.update_commit_details()?;
+			}
+			Err(error) => {
+				self.list.set_commits(indexmap::IndexSet::new());
+				self.list.set_empty_hint(tr(
+					"Cannot read stashes",
+					"无法读取储藏",
+				));
+				self.update_commit_details()?;
+				log::warn!("Could not refresh stashes: {error}");
+			}
+		}
 		Ok(())
 	}
 
@@ -149,65 +206,24 @@ impl StashList {
 	}
 
 	fn inspect(&self) {
+		self.inspect_file(None);
+	}
+
+	fn inspect_file(&self, file: Option<String>) {
 		if let Some(e) = self.list.selected_entry() {
 			self.queue.push(InternalEvent::OpenPopup(
 				StackablePopupOpen::InspectCommit(
-					InspectCommitOpen::new(e.id),
+					InspectCommitOpen {
+						file,
+						..InspectCommitOpen::new(e.id)
+					},
 				),
 			));
 		}
 	}
 
-	/// Called when a pending stash action has been confirmed
-	pub fn action_confirmed(
-		&mut self,
-		repo: &RepoPath,
-		action: &Action,
-	) -> Result<()> {
-		match action {
-			Action::StashDrop(ids) => self.drop(repo, ids)?,
-			Action::StashPop(id) => self.pop(repo, *id)?,
-			Action::StashApply(id) => self.apply(repo, *id)?,
-			_ => (),
-		}
-
-		Ok(())
-	}
-
-	fn drop(
-		&mut self,
-		repo: &RepoPath,
-		ids: &[CommitId],
-	) -> Result<()> {
-		for id in ids {
-			sync::stash_drop(repo, *id)?;
-		}
-
+	pub fn clear_marked(&mut self) {
 		self.list.clear_marked();
-		self.update()?;
-
-		Ok(())
-	}
-
-	fn pop(&mut self, repo: &RepoPath, id: CommitId) -> Result<()> {
-		sync::stash_pop(repo, id)?;
-
-		self.list.clear_marked();
-		self.update()?;
-
-		self.queue.push(InternalEvent::TabSwitchStatus);
-
-		Ok(())
-	}
-
-	fn apply(&mut self, repo: &RepoPath, id: CommitId) -> Result<()> {
-		sync::stash_apply(repo, id, false)?;
-
-		self.update()?;
-
-		self.queue.push(InternalEvent::TabSwitchStatus);
-
-		Ok(())
 	}
 }
 
@@ -260,7 +276,7 @@ impl Component for StashList {
 				self.list.selected_entry().is_some();
 			out.push(CommandInfo::new(
 				strings::commands::stashing_save(&self.key_config),
-				true,
+				self.can_stash.get(),
 				true,
 			));
 			out.push(CommandInfo::new(
@@ -285,7 +301,7 @@ impl Component for StashList {
 				strings::commands::stashlist_details_toggle(
 					&self.key_config,
 				),
-				selection_valid,
+				selection_valid || self.commit_details.is_visible(),
 				true,
 			));
 			out.push(CommandInfo::new(
@@ -307,55 +323,22 @@ impl Component for StashList {
 	) -> Result<EventState> {
 		if self.is_visible() {
 			if let Event::Mouse(mouse) = ev {
-				let pos = Position::new(mouse.column, mouse.row);
-				let list_area = self.split.left_area();
-				let details_area = self.split.right_area();
-				let split_visible = self.commit_details.is_visible()
-					&& !self.split.is_zoomed();
-				if self
-					.split
-					.handle_mouse(*mouse, &self.options, split_visible)
-					.is_consumed()
-				{
-					return Ok(EventState::Consumed);
-				}
-				match mouse.kind {
-					MouseEventKind::Down(MouseButton::Left) => {
-						if self.commit_details.is_visible()
-							&& details_area.contains(pos)
-							&& self.commit_details.handle_mouse(*mouse)
-						{
-							return Ok(EventState::Consumed);
-						}
-						if list_area.contains(pos) {
-							if self.commit_details.is_visible() {
-								self.commit_details.focus_details();
-							}
-							if self.list.select_at_row(mouse.row) {
-								self.update_commit_details()?;
-							}
-							return Ok(EventState::Consumed);
-						}
+				match LogMouse::route(
+					*mouse,
+					&mut self.split,
+					&self.options,
+					&mut self.list,
+					&mut self.commit_details,
+				)? {
+					LogMouse::Done(state) => return Ok(state),
+					LogMouse::SelectionChanged => {
+						self.update_commit_details()?;
 					}
-					MouseEventKind::ScrollDown
-					| MouseEventKind::ScrollUp => {
-						if self.commit_details.is_visible()
-							&& details_area.contains(pos)
-							&& self.commit_details.handle_mouse(*mouse)
-						{
-							return Ok(EventState::Consumed);
-						}
-						let down = matches!(
-							mouse.kind,
-							MouseEventKind::ScrollDown
-						);
-						if self.list.scroll_mouse(down)? {
-							self.update_commit_details()?;
-						}
-						return Ok(EventState::Consumed);
+					LogMouse::Inspect(file) => {
+						self.inspect_file(file);
 					}
-					_ => {}
 				}
+				return Ok(EventState::Consumed);
 			}
 
 			if self.list.event(ev)?.is_consumed() {
@@ -372,7 +355,10 @@ impl Component for StashList {
 					}
 					return Ok(EventState::Consumed);
 				}
-				if key_match(k, self.key_config.keys.enter) {
+				if key_match(k, self.key_config.keys.enter)
+					&& (self.selected_commit().is_some()
+						|| self.commit_details.is_visible())
+				{
 					self.commit_details.toggle_visible()?;
 					if !self.commit_details.is_visible() {
 						self.split.set_zoomed(false);
@@ -382,7 +368,8 @@ impl Component for StashList {
 				} else if key_match(
 					k,
 					self.key_config.keys.stashing_save,
-				) {
+				) && self.can_stash.get()
+				{
 					self.queue.push(InternalEvent::PopupStashing(
 						StashingOptions {
 							stash_untracked: true,
@@ -426,11 +413,54 @@ impl Component for StashList {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		self.generation = self.generation.wrapping_add(1);
+		self.loader.cancel();
 	}
 
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
-		self.update()?;
+		if !self.loaded {
+			self.list.set_empty_hint(tr(
+				"Loading stashes…",
+				"正在读取储藏…",
+			));
+		}
+		self.update();
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn empty_stash_list_only_offers_save_when_changes_exist() {
+		let env = Environment::test_env();
+		let mut tab = StashList::new(&env);
+		tab.visible = true;
+		for dirty in [false, true, false] {
+			env.can_stash.set(dirty);
+			let mut commands = Vec::new();
+			tab.commands(&mut commands, false);
+			assert_eq!(
+				commands
+					.iter()
+					.filter(|cmd| cmd.show_in_quickbar())
+					.count(),
+				usize::from(dirty)
+			);
+			tab.event(&Event::Key(
+				(&env.key_config.keys.stashing_save).into(),
+			))
+			.unwrap();
+			assert_eq!(
+				matches!(
+					env.queue.pop(),
+					Some(InternalEvent::PopupStashing(_))
+				),
+				dirty
+			);
+		}
 	}
 }

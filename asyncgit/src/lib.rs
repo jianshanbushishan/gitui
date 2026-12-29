@@ -69,7 +69,7 @@ mod treefiles;
 
 pub use crate::{
 	blame::{AsyncBlame, BlameParams},
-	branch_compare::AsyncBranchCompareJob,
+	branch_compare::{AsyncBranchCompareJob, BranchPush, BranchSync},
 	branches::AsyncBranchesJob,
 	commit_files::{AsyncCommitFiles, CommitFilesParams},
 	diff::{AsyncDiff, DiffParams, DiffType},
@@ -84,7 +84,7 @@ pub use crate::{
 	reflog::{AsyncReflog, FetchStatus as ReflogFetchStatus},
 	remote_progress::{RemoteProgress, RemoteProgressState},
 	revlog::{AsyncLog, FetchStatus},
-	status::{AsyncStatusPair, StatusPair, StatusParams},
+	status::{AsyncStatusPair, RepoContext, StatusPair, StatusParams},
 	sync::{
 		diff::{DiffLine, DiffLineType, FileDiff},
 		remotes::push::PushType,

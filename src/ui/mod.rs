@@ -1,4 +1,5 @@
 mod image;
+mod mouse;
 mod reflow;
 mod scrollbar;
 mod scrolllist;
@@ -13,6 +14,9 @@ pub use image::{
 	init_terminal_image_support, is_image, ImagePreview,
 };
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+#[cfg(test)]
+pub use mouse::mouse_event;
+pub use mouse::DoubleClick;
 pub use scrollbar::{draw_scrollbar, Orientation};
 pub use scrolllist::{draw_list, draw_list_block};
 pub use split_pane::{SplitPane, SplitSlot};
@@ -20,7 +24,7 @@ pub use stateful_paragraph::{
 	ParagraphState, ScrollPos, StatefulParagraph,
 };
 pub use syntax_text::{
-	format_dir_listing, highlight_lines_sync, AsyncSyntaxJob,
+	format_dir_listing, resolve_syntax_theme, AsyncSyntaxJob, DiffParser,
 	SyntaxText,
 };
 pub use toast::Toast;

@@ -7,7 +7,6 @@ use crate::{
 	app::Environment,
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, Queue},
-	string_utils::trim_length_left,
 	strings,
 	ui::{self, style::SharedTheme},
 	AsyncAppNotification, AsyncNotification,
@@ -27,10 +26,53 @@ use std::{
 	cell::Cell,
 	sync::{
 		atomic::{AtomicU64, Ordering},
-		Arc, Mutex,
+		Arc, Mutex, OnceLock,
 	},
 };
 use unicode_segmentation::UnicodeSegmentation;
+use unicode_truncate::UnicodeTruncateStr;
+
+#[derive(Clone)]
+enum Contents {
+	File(Arc<[String]>),
+	Diff(Arc<crate::components::DiffModel>),
+}
+impl Default for Contents {
+	fn default() -> Self {
+		Self::File(Arc::default())
+	}
+}
+impl Contents {
+	fn len(&self) -> usize {
+		match self {
+			Self::File(lines) => lines.len(),
+			Self::Diff(m) => m.unified.len(),
+		}
+	}
+	fn line(&self, i: usize) -> &str {
+		match self {
+			Self::File(lines) => &lines[i],
+			Self::Diff(m) => &m.unified[i].plain,
+		}
+	}
+	fn label(&self, i: usize, w: usize) -> String {
+		if let Self::Diff(model) = self {
+			let row = &model.unified[i];
+			let pos = row.position;
+			let side = match row.line_type {
+				asyncgit::DiffLineType::Add => "R",
+				asyncgit::DiffLineType::Delete => "L",
+				_ => " ",
+			};
+			let number = pos
+				.new_lineno
+				.or(pos.old_lineno)
+				.map_or_else(|| "@".to_owned(), |n| n.to_string());
+			return format!("{side}{number:>w$} ");
+		}
+		format!("{:>w$} ", i + 1)
+	}
+}
 
 type FilteredEntries = Vec<usize>;
 type SearchResult =
@@ -51,9 +93,9 @@ pub struct ContentSearchPopup {
 	filtered_needle: Option<String>,
 	theme: SharedTheme,
 	/// all lines of the file being searched
-	contents: Arc<[String]>,
-	/// Lowercased contents, computed once when the popup opens.
-	contents_lower: Arc<[String]>,
+	contents: Contents,
+	/// Filled by the search worker only for lines it visits.
+	contents_lower: Arc<OnceLock<Vec<OnceLock<String>>>>,
 	selection: usize,
 	/// Matching line indices into `contents`
 	filtered: FilteredEntries,
@@ -87,7 +129,7 @@ impl ContentSearchPopup {
 			filtered_needle: None,
 			find_text,
 			theme: env.theme.clone(),
-			contents: Arc::default(),
+			contents: Contents::default(),
 			contents_lower: Arc::default(),
 			filtered: Vec::new(),
 			key_config: env.key_config.clone(),
@@ -166,7 +208,7 @@ impl ContentSearchPopup {
 		// Keep previous matches visible while background search runs to avoid flicker.
 		self.searching = true;
 		let needle = query.to_lowercase();
-		let contents = Arc::clone(&self.contents);
+		let contents = self.contents.clone();
 		let contents_lower = Arc::clone(&self.contents_lower);
 		let search_generation = Arc::clone(&self.search_generation);
 		let search_result = Arc::clone(&self.search_result);
@@ -179,9 +221,13 @@ impl ContentSearchPopup {
 			} else {
 				needle.graphemes(true).collect()
 			};
+			let lower = contents_lower.get_or_init(|| {
+				(0..contents.len()).map(|_| OnceLock::new()).collect()
+			});
 			let check_index = |index: usize| -> bool {
-				let line = &contents[index];
-				let line_lower = &contents_lower[index];
+				let line = contents.line(index);
+				let line_lower =
+					lower[index].get_or_init(|| line.to_lowercase());
 				if !line_lower.contains(&needle) {
 					return false;
 				}
@@ -245,10 +291,13 @@ impl ContentSearchPopup {
 					list_area.height.saturating_sub(1),
 				);
 				if rows_area.contains(pos) {
+					if self.searching {
+						return EventState::Consumed;
+					}
 					let list_height = self.list_height.get().max(1);
-					let scroll_skip = self
-						.selection
-						.saturating_sub(list_height.saturating_sub(1));
+					let scroll_skip = self.selection.saturating_sub(
+						list_height.saturating_sub(1),
+					);
 					let target = scroll_skip
 						+ usize::from(mouse.row - rows_area.y);
 					if target < self.filtered.len() {
@@ -256,7 +305,8 @@ impl ContentSearchPopup {
 							if let Some(&line_idx) =
 								self.filtered.get(self.selection)
 							{
-								if let Some(q) = &self.query {
+								if let Some(q) = &self.filtered_query
+								{
 									self.queue.push(
 										InternalEvent::ContentSearchSelected(
 											q.clone(),
@@ -309,6 +359,15 @@ impl ContentSearchPopup {
 	}
 
 	pub fn open(&mut self, lines: Vec<String>) -> Result<()> {
+		self.open_contents(Contents::File(lines.into()))
+	}
+	pub fn open_diff(
+		&mut self,
+		model: Arc<crate::components::DiffModel>,
+	) -> Result<()> {
+		self.open_contents(Contents::Diff(model))
+	}
+	fn open_contents(&mut self, lines: Contents) -> Result<()> {
 		self.show()?;
 		self.find_text.show()?;
 		self.find_text.set_text(String::new());
@@ -318,18 +377,48 @@ impl ContentSearchPopup {
 		self.filtered.clear();
 		self.searching = false;
 		self.selection = 0;
-		if self.contents.as_ref() != lines.as_slice() {
-			self.contents = lines.into();
-			self.contents_lower = self
-				.contents
-				.iter()
-				.map(|line| line.to_lowercase())
-				.collect::<Vec<_>>()
-				.into();
-		}
+		self.contents = lines;
+		self.contents_lower = Arc::default();
 		self.update_query();
 
 		Ok(())
+	}
+
+	fn match_preview(
+		&self,
+		idx: usize,
+		needle: &str,
+		width: usize,
+	) -> (&str, Option<Vec<usize>>) {
+		let text = self.contents.line(idx);
+		let lower = self
+			.contents_lower
+			.get()
+			.and_then(|v| v[idx].get())
+			.map_or("", String::as_str);
+		let hit = if text.is_ascii() {
+			lower.find(needle).unwrap_or(0)
+		} else {
+			crate::components::case_insensitive_ranges(text, needle)
+				.first()
+				.map_or(0, |r| r.start)
+		};
+		let start = if text.is_ascii() {
+			hit.saturating_sub(width / 4)
+		} else {
+			text[..hit]
+				.grapheme_indices(true)
+				.rev()
+				.nth(width / 8)
+				.map_or(0, |(i, _)| i)
+		};
+		let preview = text[start..].unicode_truncate(width).0;
+		let indices = substring_match_indices(
+			preview,
+			&preview.to_lowercase(),
+			needle,
+		);
+		(preview, indices)
 	}
 
 	#[inline]
@@ -346,18 +435,26 @@ impl ContentSearchPopup {
 
 			let height = usize::from(area.height);
 			let width = usize::from(area.width);
-			let line_num_w = self.contents.len().max(1).ilog10() as usize + 1;
-			let gutter_w = 2 + line_num_w + 1;
+			let (line_num_w, side_w) = match &self.contents {
+				Contents::File(_) => (
+					self.contents.len().max(1).ilog10() as usize + 1,
+					0,
+				),
+				Contents::Diff(m) => (m.line_num_width, 1),
+			};
+			let gutter_w = 2 + line_num_w + 1 + side_w;
 			let text_width = width.saturating_sub(gutter_w);
 
 			let list_height =
 				height.saturating_sub(HEIGHT_BLOCK_MARGIN).max(1);
 			self.list_height.set(list_height);
 
-			let scroll_skip =
-				self.selection.saturating_sub(list_height.saturating_sub(1));
+			let scroll_skip = self
+				.selection
+				.saturating_sub(list_height.saturating_sub(1));
 
-			let needle = self.filtered_needle.as_deref().unwrap_or("");
+			let needle =
+				self.filtered_needle.as_deref().unwrap_or("");
 			let items = self
 				.filtered
 				.iter()
@@ -367,25 +464,14 @@ impl ContentSearchPopup {
 				.map(|(row_idx, &idx)| {
 					let selected =
 						self.selection == scroll_skip + row_idx;
-					let line = &self.contents[idx];
-					let full_text = trim_length_left(line, text_width);
-					let trim_length = if full_text.len() == line.len()
-					{
-						0
-					} else {
-						line.graphemes(true).count()
-							- full_text.graphemes(true).count()
-					};
-					let indices = substring_match_indices(
-						line,
-						&self.contents_lower[idx],
-						needle,
-					);
+					let (full_text, indices) =
+						self.match_preview(idx, needle, text_width);
 					let row_style = self.theme.text(true, selected);
-					let lineno_style = self.theme.text(false, selected);
+					let lineno_style =
+						self.theme.text(false, selected);
 					let match_style =
 						self.theme.search_match(selected);
-					let lineno = format!("{:>line_num_w$} ", idx + 1);
+					let lineno = self.contents.label(idx, line_num_w);
 					let mut spans = Vec::with_capacity(8);
 					spans.push(Span::styled(
 						if selected { "> " } else { "  " },
@@ -395,7 +481,7 @@ impl ContentSearchPopup {
 					push_highlighted_graphemes(
 						&mut spans,
 						full_text,
-						trim_length,
+						0,
 						indices.as_deref().unwrap_or(&[]),
 						row_style,
 						match_style,
@@ -451,7 +537,8 @@ impl DrawableComponent for ContentSearchPopup {
 	fn draw(&self, f: &mut Frame, area: Rect) -> Result<()> {
 		if self.is_visible() {
 			let has_query = !self.find_text.get_text().is_empty();
-			let any_hits = !self.filtered.is_empty() || self.searching;
+			let any_hits =
+				!self.filtered.is_empty() || self.searching;
 
 			let area = ui::responsive_popup_rect(
 				75,
@@ -486,7 +573,9 @@ impl DrawableComponent for ContentSearchPopup {
 			f.render_widget(
 				Block::default()
 					.borders(Borders::all())
-					.border_type(ratatui::widgets::BorderType::Rounded)
+					.border_type(
+						ratatui::widgets::BorderType::Rounded,
+					)
 					.border_style(self.theme.block(true))
 					.title(Span::styled(
 						strings::popup_title_content_search(),
@@ -597,10 +686,8 @@ impl Component for ContentSearchPopup {
 					self.move_selection(ScrollType::Up);
 					return Ok(EventState::Consumed);
 				} else if non_text
-					&& key_match(
-						key,
-						self.key_config.keys.page_down,
-					) {
+					&& key_match(key, self.key_config.keys.page_down)
+				{
 					self.move_selection(ScrollType::PageDown);
 					return Ok(EventState::Consumed);
 				} else if non_text
@@ -619,11 +706,13 @@ impl Component for ContentSearchPopup {
 					self.move_selection(ScrollType::End);
 					return Ok(EventState::Consumed);
 				} else if key_match(key, self.key_config.keys.enter) {
-					// confirm: jump to the selected line in the preview
+					if self.searching {
+						return Ok(EventState::Consumed);
+					}
 					if let Some(&line_idx) =
 						self.filtered.get(self.selection)
 					{
-						if let Some(q) = &self.query {
+						if let Some(q) = &self.filtered_query {
 							self.queue.push(
 								InternalEvent::ContentSearchSelected(
 									q.clone(),
@@ -659,7 +748,7 @@ impl Component for ContentSearchPopup {
 	fn hide(&mut self) {
 		self.visible = false;
 		self.search_generation.fetch_add(1, Ordering::Relaxed);
-		self.contents = Arc::default();
+		self.contents = Contents::default();
 		self.contents_lower = Arc::default();
 		self.filtered.clear();
 		self.filtered.shrink_to_fit();
@@ -839,5 +928,44 @@ mod tests {
 
 		popup.hide();
 		assert!(!popup.is_input_mode());
+	}
+
+	#[test]
+	fn only_confirm_completed_latest_query() -> Result<()> {
+		let mut env = Environment::test_env();
+		let (sender, rx) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = ContentSearchPopup::new(&env);
+		popup.open(vec!["foo".to_owned(), "bar".to_owned()])?;
+		assert!(popup.contents_lower.get().is_none());
+		let finish = |p: &mut ContentSearchPopup| -> Result<()> {
+			while p.searching {
+				let event = rx.recv_timeout(
+					std::time::Duration::from_secs(10),
+				)?;
+				p.update(AsyncNotification::App(event));
+			}
+			Ok(())
+		};
+		popup.set_query(Some("Foo".to_owned()));
+		finish(&mut popup)?;
+		assert_eq!(popup.filtered, [0]);
+		popup.set_query(Some("foo bar".to_owned()));
+		let enter = Event::Key(crossterm::event::KeyEvent::new(
+			crossterm::event::KeyCode::Enter,
+			crossterm::event::KeyModifiers::empty(),
+		));
+		popup.event(&enter)?;
+		assert!(popup.is_visible());
+		assert!(popup.queue.pop().is_none());
+		popup.set_query(Some("bar".to_owned()));
+		finish(&mut popup)?;
+		assert_eq!(popup.filtered, [1]);
+		popup.event(&enter)?;
+		assert!(matches!(
+			popup.queue.pop(),
+			Some(InternalEvent::ContentSearchSelected(_, 1, _))
+		));
+		Ok(())
 	}
 }

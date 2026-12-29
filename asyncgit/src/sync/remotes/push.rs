@@ -8,9 +8,9 @@ use crate::{
 			PushDefaultStrategyConfig,
 		},
 		cred::BasicAuthCredential,
-		get_branch_upstream_merge,
 		remotes::{proxy_auto, Callbacks},
 		repository::repo,
+		utils::bytes2string,
 		CommitId, RepoPath,
 	},
 };
@@ -125,6 +125,50 @@ pub enum PushType {
 	Tag,
 }
 
+/// Resolve exactly the destination the branch refspec below will update.
+pub fn branch_destination(
+	repo: &Repository,
+	branch: &str,
+) -> Result<String> {
+	if push_default_strategy_config_repo(repo)?
+		== PushDefaultStrategyConfig::Upstream
+	{
+		if let Ok(merge) = repo
+			.branch_upstream_merge(&format!("refs/heads/{branch}"))
+		{
+			return bytes2string(&merge);
+		}
+	}
+	Ok(format!("refs/heads/{branch}"))
+}
+
+/// Share the fetch refspec mapping between menu availability and the lease.
+pub fn tracking_reference(
+	remote: &Remote<'_>,
+	destination: &str,
+) -> Result<String> {
+	let mut tracking_ref = None;
+	for refspec in remote.refspecs() {
+		if refspec.direction() != Direction::Fetch
+			|| !refspec.src_matches(destination)
+		{
+			continue;
+		}
+		let mapped =
+			refspec.transform(destination)?.as_str()?.to_owned();
+		if tracking_ref.as_ref().is_some_and(|old| old != &mapped) {
+			return Err(Error::Generic("ambiguous remote-tracking refs; check fetch refspecs".into()));
+		}
+		tracking_ref = Some(mapped);
+	}
+	tracking_ref.ok_or_else(|| {
+		Error::Generic(
+			"no matching fetch refspec for the destination branch"
+				.into(),
+		)
+	})
+}
+
 /// Push on the same connection that advertised the destination ref. The
 /// server checks the advertised old OID when applying the update, so a
 /// concurrent remote change after the advertisement rejects the push.
@@ -151,23 +195,8 @@ fn push_with_checked_lease(
 		}
 	}
 
-	let mut tracking_ref = None;
-	for refspec in remote.refspecs() {
-		if refspec.direction() != Direction::Fetch
-			|| !refspec.src_matches(destination)
-		{
-			continue;
-		}
-		let mapped =
-			refspec.transform(destination)?.as_str()?.to_owned();
-		if tracking_ref.as_ref().is_some_and(|old| old != &mapped) {
-			return Err(refuse("ambiguous remote-tracking refs; check fetch refspecs"));
-		}
-		tracking_ref = Some(mapped);
-	}
-	let tracking_ref = tracking_ref.ok_or_else(|| {
-		refuse("no matching fetch refspec for the destination branch")
-	})?;
+	let tracking_ref = tracking_reference(remote, destination)
+		.map_err(|reason| refuse(&reason.to_string()))?;
 	let expected = repo
 		.find_reference(&tracking_ref)
 		.ok()
@@ -257,9 +286,6 @@ pub fn push_raw_with_hook(
 	let repo = repo(repo_path)?;
 	let mut remote_handle = repo.find_remote(remote)?;
 
-	let push_default_strategy =
-		push_default_strategy_config_repo(&repo)?;
-
 	let url = remote_handle
 		.pushurl()?
 		.unwrap_or(remote_handle.url()?)
@@ -303,15 +329,10 @@ pub fn push_raw_with_hook(
 	let mut push_ref =
 		format!("{branch_modifier}refs/{git_ref_type}/{branch}");
 
-	if !delete
-		&& ref_type == PushType::Branch
-		&& push_default_strategy
-			== PushDefaultStrategyConfig::Upstream
-	{
-		if let Ok(Some(branch_upstream_merge)) =
-			get_branch_upstream_merge(repo_path, branch)
-		{
-			let _ = write!(push_ref, ":{branch_upstream_merge}");
+	if !delete && ref_type == PushType::Branch {
+		let target = branch_destination(&repo, branch)?;
+		if target != format!("refs/heads/{branch}") {
+			let _ = write!(push_ref, ":{target}");
 		}
 	}
 

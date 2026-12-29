@@ -1,3 +1,4 @@
+use super::choice::{mode_line, ChoiceEvent, ChoiceLayout};
 use crate::components::{
 	visibility_blocking, CommandBlocking, CommandInfo, Component,
 	DrawableComponent, EventState,
@@ -20,11 +21,18 @@ use ratatui::{
 	widgets::{Block, Borders},
 	Frame,
 };
+use std::cell::Cell;
+
+const MODES: [CheckoutOptions; 2] = [
+	CheckoutOptions::KeepLocalChanges,
+	CheckoutOptions::DiscardAllLocalChanges,
+];
 
 pub struct CheckoutOptionPopup {
 	queue: Queue,
 	branch: Option<BranchInfo>,
 	option: CheckoutOptions,
+	layout: Cell<Option<ChoiceLayout>>,
 	visible: bool,
 	key_config: SharedKeyConfig,
 	theme: SharedTheme,
@@ -37,13 +45,14 @@ impl CheckoutOptionPopup {
 			queue: env.queue.clone(),
 			branch: None,
 			option: CheckoutOptions::KeepLocalChanges,
+			layout: Cell::new(None),
 			visible: false,
 			key_config: env.key_config.clone(),
 			theme: env.theme.clone(),
 		}
 	}
 
-	fn get_text(&self, _width: u16) -> Vec<Line<'_>> {
+	fn get_text(&self) -> Vec<Line<'_>> {
 		let mut txt: Vec<Line> = Vec::with_capacity(10);
 
 		txt.push(Line::from(vec![
@@ -60,22 +69,21 @@ impl CheckoutOptionPopup {
 			),
 		]));
 
-		let (kind_name, kind_desc) = self.option.to_string_pair();
-
-		txt.push(Line::from(vec![
-			Span::styled(
-				crate::i18n::tr("How: ", "方式："),
-				self.theme.text(true, false),
-			),
-			Span::styled(kind_name, self.theme.text(true, true)),
-			Span::styled(kind_desc, self.theme.text(true, false)),
-		]));
+		txt.extend(MODES.map(|mode| {
+			mode_line(
+				&self.theme,
+				mode == self.option,
+				mode.to_string_pair(),
+			)
+		}));
 
 		txt
 	}
 
 	///
 	pub fn open(&mut self, branch: BranchInfo) -> Result<()> {
+		self.option = CheckoutOptions::KeepLocalChanges;
+		self.layout.set(None);
 		self.show()?;
 
 		self.branch = Some(branch);
@@ -114,12 +122,10 @@ impl DrawableComponent for CheckoutOptionPopup {
 			let area = ui::responsive_popup_rect(
 				55,
 				20,
-				ui::Size::new(36, 4),
-				ui::Size::new(60, 4),
+				ui::Size::new(44, 6),
+				ui::Size::new(60, 6),
 				area,
 			);
-
-			let width = area.width;
 
 			ui::clear_popup_area(f, area);
 			let block = Block::default()
@@ -133,12 +139,31 @@ impl DrawableComponent for CheckoutOptionPopup {
 					self.theme.title(true),
 				))
 				.border_style(self.theme.block(true));
-			ui::render_block_text(
-				f.buffer_mut(),
+			let discard = self.option
+				== CheckoutOptions::DiscardAllLocalChanges;
+			let confirm = if discard {
+				Span::styled(
+					crate::i18n::tr(
+						"[ Discard & switch ]",
+						"[ 丢弃修改并切换 ]",
+					),
+					self.theme.text_danger(),
+				)
+			} else {
+				Span::styled(
+					crate::i18n::tr("[ Switch ]", "[ 切换 ]"),
+					self.theme.primary_cta(),
+				)
+			};
+			self.layout.set(Some(ChoiceLayout::draw(
+				f,
 				area,
 				block,
-				&self.get_text(width),
-			);
+				&self.get_text(),
+				1,
+				usize::from(discard),
+				Some((&self.theme, confirm)),
+			)));
 		}
 
 		Ok(())
@@ -178,8 +203,9 @@ impl Component for CheckoutOptionPopup {
 						crate::i18n::tr("Switch Mode", "切换选项"),
 						&format!(
 							"{}{}",
-							self.key_config
-								.get_hint(self.key_config.keys.move_up),
+							self.key_config.get_hint(
+								self.key_config.keys.move_up
+							),
 							self.key_config.get_hint(
 								self.key_config.keys.move_down
 							),
@@ -208,6 +234,27 @@ impl Component for CheckoutOptionPopup {
 		event: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.is_visible() {
+			if matches!(event, Event::Resize(..)) {
+				self.layout.set(None);
+			}
+			if let Event::Mouse(mouse) = event {
+				let selected = usize::from(
+					self.option
+						== CheckoutOptions::DiscardAllLocalChanges,
+				);
+				match self
+					.layout
+					.get()
+					.and_then(|layout| layout.hit(*mouse, selected))
+				{
+					Some(ChoiceEvent::Select(index)) => {
+						self.option = MODES[index];
+					}
+					Some(ChoiceEvent::Confirm) => self.handle_event(),
+					Some(ChoiceEvent::Cancel) => self.hide(),
+					None => {}
+				}
+			}
 			if let Event::Key(key) = &event {
 				if key_match(key, self.key_config.keys.exit_popup) {
 					self.hide();
@@ -246,5 +293,49 @@ impl Component for CheckoutOptionPopup {
 		self.visible = true;
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::ui::mouse_event as mouse;
+	use crossterm::event::{MouseButton, MouseEventKind};
+	use ratatui::{backend::TestBackend, Terminal};
+
+	#[test]
+	fn selecting_discard_does_not_checkout() {
+		let env = Environment::test_env();
+		let mut popup = CheckoutOptionPopup::new(&env);
+		let (dir, _repo) = git2_testing::repo_init();
+		let path =
+			asyncgit::sync::RepoPath::from(dir.path().to_path_buf());
+		let branch = asyncgit::sync::get_branches_info(&path, true)
+			.unwrap()
+			.pop()
+			.unwrap();
+		popup.open(branch.clone()).unwrap();
+		let mut terminal =
+			Terminal::new(TestBackend::new(44, 6)).unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let click = MouseEventKind::Down(MouseButton::Left);
+		popup.event(&mouse(click, 4, 3)).unwrap();
+		assert!(
+			popup.option == CheckoutOptions::DiscardAllLocalChanges
+		);
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		popup.event(&mouse(click, 4, 4)).unwrap();
+		assert!(!popup.is_visible());
+		assert!(env.queue.pop().is_none());
+		popup.open(branch).unwrap();
+		assert!(popup.option == CheckoutOptions::KeepLocalChanges);
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		popup.event(&mouse(click, 14, 4)).unwrap();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::RepoOperation(
+				RepoOperation::CheckoutBranch { discard: false, .. }
+			))
+		));
 	}
 }

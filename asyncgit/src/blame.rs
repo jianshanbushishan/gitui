@@ -66,13 +66,18 @@ impl AsyncBlame {
 
 	///
 	pub fn last(&self) -> Result<Option<(BlameParams, FileBlame)>> {
-		let state = self.state.lock()?;
+		Ok(self
+			.last_arc()?
+			.map(|(params, file)| (params, (*file).clone())))
+	}
 
-		Ok(state.last.as_ref().map(|last_result| {
-			(
-				last_result.params.clone(),
-				(*last_result.result).clone(),
-			)
+	/// Share the completed blame without copying every hunk and source line.
+	pub fn last_arc(
+		&self,
+	) -> Result<Option<(BlameParams, Arc<FileBlame>)>> {
+		let state = self.state.lock()?;
+		Ok(state.last.as_ref().map(|last| {
+			(last.params.clone(), Arc::clone(&last.result))
 		}))
 	}
 
@@ -84,7 +89,7 @@ impl AsyncBlame {
 				state.current_result = None;
 			} else {
 				self.clear_current()?;
-				self.request(param)?;
+				self.request_arc(param)?;
 			}
 		}
 		Ok(())
@@ -96,11 +101,19 @@ impl AsyncBlame {
 	}
 
 	///
-	#[allow(clippy::too_many_lines)]
 	pub fn request(
 		&self,
 		params: BlameParams,
 	) -> Result<Option<FileBlame>> {
+		Ok(self.request_arc(params)?.map(|file| (*file).clone()))
+	}
+
+	/// Request blame, sharing the existing allocation on a cache hit.
+	#[allow(clippy::too_many_lines)]
+	pub fn request_arc(
+		&self,
+		params: BlameParams,
+	) -> Result<Option<Arc<FileBlame>>> {
 		log::trace!("request");
 
 		let hash = hash(&params);
@@ -109,11 +122,7 @@ impl AsyncBlame {
 		{
 			let mut state = self.state.lock()?;
 			if state.current_hash == hash {
-				if let Some(blame) = state
-					.current_result
-					.as_ref()
-					.map(|blame| (**blame).clone())
-				{
+				if let Some(blame) = state.current_result.clone() {
 					state.desired = None;
 					return Ok(Some(blame));
 				}

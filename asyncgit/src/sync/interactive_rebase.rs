@@ -30,7 +30,9 @@ pub const MAX_INTERACTIVE_REBASE_COMMITS: usize = 100;
 /// Ensures the repository is in `Clean` state and has no tracked staged
 /// or unstaged modifications. Untracked files are allowed (safe checkout
 /// refuses to overwrite colliding untracked files).
-fn ensure_clean_worktree_and_index(repo: &Repository) -> Result<()> {
+pub(super) fn ensure_clean_worktree_and_index(
+	repo: &Repository,
+) -> Result<()> {
 	if repo.state() != RepositoryState::Clean {
 		return Err(Error::Generic(format!(
 			"repository has an unfinished operation in progress ({:?})",
@@ -43,9 +45,10 @@ fn ensure_clean_worktree_and_index(repo: &Repository) -> Result<()> {
 	}
 
 	let mut opts = StatusOptions::new();
+	// A staged rename is already dirty as a deletion and an addition.
+	// Skip similarity matching when all we need is a clean/dirty check.
 	opts.show(StatusShow::IndexAndWorkdir)
-		.include_untracked(false)
-		.renames_head_to_index(true);
+		.include_untracked(false);
 
 	let statuses = repo.statuses(Some(&mut opts))?;
 	if !statuses.is_empty() {
@@ -220,6 +223,51 @@ pub fn validate_interactive_rebase_plan(
 	Ok(())
 }
 
+/// Return the nonempty first-parent range, newest first, without reading messages.
+pub(super) fn linear_range(
+	repo: &Repository,
+	oldest_inclusive: CommitId,
+	max_commits: usize,
+) -> Result<Vec<Commit<'_>>> {
+	let head_commit = repo.head()?.peel_to_commit()?;
+
+	let limit = max_commits.max(1);
+	let mut commits = Vec::new();
+	let mut cur = head_commit;
+
+	loop {
+		let cur_id = CommitId::new(cur.id());
+		if cur.parent_count() > 1 {
+			return Err(Error::Generic(format!(
+				"interactive rebase does not support merge commits in range ({})",
+				cur_id.get_short_string()
+			)));
+		}
+
+		if cur_id == oldest_inclusive {
+			commits.push(cur);
+			return Ok(commits);
+		}
+
+		if commits.len() + 1 >= limit {
+			return Err(Error::Generic(format!(
+				"interactive rebase range exceeds {limit} commits"
+			)));
+		}
+
+		if cur.parent_count() == 0 {
+			return Err(Error::Generic(
+				"selected commit is not an ancestor of HEAD on the first-parent line"
+					.to_string(),
+			));
+		}
+
+		let parent = cur.parent(0)?;
+		commits.push(cur);
+		cur = parent;
+	}
+}
+
 /// Loads the linear commit range `oldest_inclusive..=HEAD` for interactive rebase.
 ///
 /// Rejects dirty working trees/indexes, merge commits inside the range,
@@ -235,24 +283,16 @@ pub fn prepare_interactive_rebase(
 	let repo = repo(repo_path)?;
 	ensure_clean_worktree_and_index(&repo)?;
 
-	let head_commit = repo.head()?.peel_to_commit()?;
-	let head_id = CommitId::new(head_commit.id());
+	let range = linear_range(&repo, oldest_inclusive, max_commits)?;
+	let head_id = CommitId::new(range[0].id());
+	let base = range
+		.last()
+		.and_then(|commit| commit.parent_ids().next())
+		.map(CommitId::new);
 	let mailmap = repo.mailmap()?;
-
-	let limit = max_commits.max(1);
-	let mut commits = Vec::new();
-	let mut cur = head_commit;
-	let base;
-
-	loop {
+	let mut commits = Vec::with_capacity(range.len());
+	for cur in range {
 		let cur_id = CommitId::new(cur.id());
-		if cur.parent_count() > 1 {
-			return Err(Error::Generic(format!(
-				"interactive rebase does not support merge commits in range ({})",
-				cur_id.get_short_string()
-			)));
-		}
-
 		let author = get_author_of_commit(&cur, &mailmap)
 			.name()
 			.ok()
@@ -267,30 +307,6 @@ pub fn prepare_interactive_rebase(
 			summary,
 			full_message,
 		});
-
-		if cur_id == oldest_inclusive {
-			base = if cur.parent_count() == 1 {
-				Some(CommitId::new(cur.parent_id(0)?))
-			} else {
-				None
-			};
-			break;
-		}
-
-		if commits.len() >= limit {
-			return Err(Error::Generic(format!(
-				"interactive rebase range exceeds {limit} commits"
-			)));
-		}
-
-		if cur.parent_count() == 0 {
-			return Err(Error::Generic(
-				"selected commit is not an ancestor of HEAD on the first-parent line"
-					.to_string(),
-			));
-		}
-
-		cur = cur.parent(0)?;
 	}
 
 	commits.reverse();
@@ -830,6 +846,35 @@ mod tests {
 				.unwrap(),
 			"new root\n\nfolded second"
 		);
+	}
+
+	#[test]
+	fn rebase_allows_untracked_files_but_rejects_staged_renames() {
+		let (_td, repo) = repo_init_empty().unwrap();
+		let root = repo.workdir().unwrap();
+		let repo_path = root.to_path_buf().into();
+		let c1 = write_commit_file(&repo, "a.txt", "1\n", "c1");
+		repo_write_file(&repo, "untracked.txt", "local\n").unwrap();
+		let prepared =
+			prepare_interactive_rebase(&repo_path, c1, 50).unwrap();
+
+		std::fs::rename(root.join("a.txt"), root.join("b.txt"))
+			.unwrap();
+		let mut index = repo.index().unwrap();
+		index.remove_path(std::path::Path::new("a.txt")).unwrap();
+		index.add_path(std::path::Path::new("b.txt")).unwrap();
+		index.write().unwrap();
+		assert!(matches!(
+			prepare_interactive_rebase(&repo_path, c1, 50),
+			Err(Error::UncommittedChanges)
+		));
+		assert!(matches!(
+			execute_interactive_rebase(
+				&repo_path,
+				&plan_from_prepared(&prepared)
+			),
+			Err(Error::UncommittedChanges)
+		));
 	}
 
 	#[test]

@@ -1,3 +1,4 @@
+use super::choice::{mode_line, ChoiceEvent, ChoiceLayout};
 use crate::components::{
 	visibility_blocking, CommandBlocking, CommandInfo, Component,
 	DrawableComponent, EventState,
@@ -23,6 +24,10 @@ use ratatui::{
 	widgets::{Block, Borders},
 	Frame,
 };
+use std::cell::Cell;
+
+const MODES: [ResetType; 3] =
+	[ResetType::Soft, ResetType::Mixed, ResetType::Hard];
 
 fn type_to_string(kind: ResetType) -> (&'static str, &'static str) {
 	match kind {
@@ -54,6 +59,7 @@ pub struct ResetPopup {
 	queue: Queue,
 	commit: Option<CommitId>,
 	kind: ResetType,
+	layout: Cell<Option<ChoiceLayout>>,
 	git_branch_name: cached::BranchName,
 	visible: bool,
 	key_config: SharedKeyConfig,
@@ -67,6 +73,7 @@ impl ResetPopup {
 			queue: env.queue.clone(),
 			commit: None,
 			kind: ResetType::Soft,
+			layout: Cell::new(None),
 			git_branch_name: cached::BranchName::new(
 				env.repo.clone(),
 			),
@@ -76,7 +83,14 @@ impl ResetPopup {
 		}
 	}
 
-	fn get_text(&self, _width: u16) -> Vec<Line<'_>> {
+	fn selected(&self) -> usize {
+		MODES
+			.iter()
+			.position(|kind| *kind == self.kind)
+			.unwrap_or_default()
+	}
+
+	fn get_text(&self) -> Vec<Line<'_>> {
 		let mut txt: Vec<Line> = Vec::with_capacity(10);
 
 		txt.push(Line::from(vec![
@@ -103,33 +117,33 @@ impl ResetPopup {
 			),
 		]));
 
-		let (kind_name, kind_desc) = type_to_string(self.kind);
-
-		txt.push(Line::from(vec![
-			Span::styled(
-				tr("How: ", "模式："),
-				self.theme.text(true, false),
-			),
-			Span::styled(kind_name, self.theme.text(true, true)),
-			Span::styled(kind_desc, self.theme.text(true, false)),
-		]));
+		txt.extend(MODES.map(|kind| {
+			mode_line(
+				&self.theme,
+				kind == self.kind,
+				type_to_string(kind),
+			)
+		}));
 
 		txt
 	}
 
 	///
 	pub fn open(&mut self, id: CommitId) -> Result<()> {
+		self.kind = ResetType::Soft;
+		self.layout.set(None);
 		self.show()?;
 
 		self.commit = Some(id);
-
-		Ok(())
+		self.update()
 	}
 
 	///
 	#[allow(clippy::unnecessary_wraps)]
 	pub fn update(&mut self) -> Result<()> {
-		self.git_branch_name.lookup().ok();
+		if self.visible {
+			self.git_branch_name.lookup().ok();
+		}
 
 		Ok(())
 	}
@@ -170,12 +184,10 @@ impl DrawableComponent for ResetPopup {
 			let area = ui::responsive_popup_rect(
 				55,
 				25,
-				ui::Size::new(36, 5),
-				ui::Size::new(60, 5),
+				ui::Size::new(52, 8),
+				ui::Size::new(60, 8),
 				area,
 			);
-
-			let width = area.width;
 
 			ui::clear_popup_area(f, area);
 			let block = Block::default()
@@ -183,12 +195,26 @@ impl DrawableComponent for ResetPopup {
 				.border_type(ratatui::widgets::BorderType::Rounded)
 				.title(Span::styled("Reset", self.theme.title(true)))
 				.border_style(self.theme.block(true));
-			ui::render_block_text(
-				f.buffer_mut(),
+			let confirm = if self.kind == ResetType::Hard {
+				Span::styled(
+					tr("[ Hard reset ]", "[ 丢弃修改并重置 ]"),
+					self.theme.text_danger(),
+				)
+			} else {
+				Span::styled(
+					tr("[ Reset ]", "[ 重置 ]"),
+					self.theme.primary_cta(),
+				)
+			};
+			self.layout.set(Some(ChoiceLayout::draw(
+				f,
 				area,
 				block,
-				&self.get_text(width),
-			);
+				&self.get_text(),
+				2,
+				self.selected(),
+				Some((&self.theme, confirm)),
+			)));
 		}
 
 		Ok(())
@@ -238,6 +264,21 @@ impl Component for ResetPopup {
 		event: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.is_visible() {
+			if matches!(event, Event::Resize(..)) {
+				self.layout.set(None);
+			}
+			if let Event::Mouse(mouse) = event {
+				match self.layout.get().and_then(|layout| {
+					layout.hit(*mouse, self.selected())
+				}) {
+					Some(ChoiceEvent::Select(index)) => {
+						self.kind = MODES[index];
+					}
+					Some(ChoiceEvent::Confirm) => self.reset(),
+					Some(ChoiceEvent::Cancel) => self.hide(),
+					None => {}
+				}
+			}
 			if let Event::Key(key) = &event {
 				if key_match(key, self.key_config.keys.exit_popup) {
 					self.hide();
@@ -276,5 +317,48 @@ impl Component for ResetPopup {
 		self.visible = true;
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::ui::mouse_event as mouse;
+	use crossterm::event::{MouseButton, MouseEventKind};
+	use ratatui::{backend::TestBackend, Terminal};
+
+	#[test]
+	fn hard_reset_requires_a_visible_confirmation() {
+		let env = Environment::test_env();
+		let mut popup = ResetPopup::new(&env);
+		let id =
+			CommitId::from_str_unchecked(&"a".repeat(40)).unwrap();
+		popup.open(id).unwrap();
+		let mut terminal =
+			Terminal::new(TestBackend::new(52, 8)).unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let click = MouseEventKind::Down(MouseButton::Left);
+		popup.event(&mouse(click, 0, 5)).unwrap();
+		popup.event(&mouse(MouseEventKind::ScrollUp, 3, 3)).unwrap();
+		assert_eq!(popup.kind, ResetType::Soft);
+		popup
+			.event(&mouse(MouseEventKind::ScrollDown, 3, 3))
+			.unwrap();
+		assert_eq!(popup.kind, ResetType::Mixed);
+		popup.event(&mouse(click, 3, 5)).unwrap();
+		assert_eq!(popup.kind, ResetType::Hard);
+		// A batched click on the old button must not authorize the new mode.
+		popup.event(&mouse(click, 14, 6)).unwrap();
+		assert!(env.queue.pop().is_none());
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		popup.event(&mouse(click, 14, 6)).unwrap();
+		assert!(!popup.is_visible());
+		assert!(
+			matches!(env.queue.pop(), Some(InternalEvent::RepoOperation(RepoOperation::ResetRepo { id: target, kind: ResetType::Hard })) if target == id)
+		);
+		popup.open(id).unwrap();
+		assert_eq!(popup.kind, ResetType::Soft);
+		popup.event(&mouse(click, 14, 6)).unwrap();
+		assert!(env.queue.pop().is_none());
 	}
 }

@@ -13,18 +13,15 @@ use crate::{
 	ui::style::SharedTheme,
 };
 use anyhow::Result;
-use asyncgit::sync::{
-	self, CommitDetails, CommitId, CommitMessage, RepoPathRef, Tag,
-};
+use asyncgit::sync::{CommitDetails, CommitMessage, CommitTags, Tag};
 use crossterm::event::Event;
 use ratatui::{
-	layout::{Constraint, Direction, Layout, Rect},
+	layout::{Constraint, Direction, Layout, Position, Rect},
 	style::{Modifier, Style},
 	text::{Line, Span, Text},
 	Frame,
 };
 use std::{borrow::Cow, cell::Cell};
-use sync::CommitTags;
 
 use super::style::Detail;
 
@@ -34,11 +31,9 @@ pub enum DetailsFocus {
 	Message,
 }
 
-type WrappedMessageCache =
-	Option<(usize, Vec<String>, Vec<String>)>;
+type WrappedMessageCache = Option<(usize, Vec<String>, Vec<String>)>;
 
 pub struct DetailsComponent {
-	repo: RepoPathRef,
 	data: Option<CommitDetails>,
 	tags: Vec<Tag>,
 	theme: SharedTheme,
@@ -51,6 +46,7 @@ pub struct DetailsComponent {
 	wrapped_cache: std::cell::RefCell<WrappedMessageCache>,
 	scroll: VerticalScroll,
 	info_scroll: VerticalScroll,
+	info_area: Cell<Rect>,
 	scroll_to_bottom_next_draw: Cell<bool>,
 	key_config: SharedKeyConfig,
 	queue: Queue,
@@ -63,7 +59,6 @@ impl DetailsComponent {
 	///
 	pub fn new(env: &Environment, focused: bool) -> Self {
 		Self {
-			repo: env.repo.clone(),
 			data: None,
 			tags: Vec::new(),
 			theme: env.theme.clone(),
@@ -74,6 +69,7 @@ impl DetailsComponent {
 			wrapped_cache: std::cell::RefCell::new(None),
 			scroll: VerticalScroll::new(),
 			info_scroll: VerticalScroll::new(),
+			info_area: Cell::default(),
 			key_config: env.key_config.clone(),
 			queue: env.queue.clone(),
 		}
@@ -125,22 +121,31 @@ impl DetailsComponent {
 		}
 	}
 
-	/// Scroll commit details (message or info) via mouse wheel.
-	pub fn scroll_mouse(&self, down: bool) {
+	pub const fn is_info_at(&self, pos: Position) -> bool {
+		self.info_area.get().contains(pos)
+	}
+
+	/// Mouse focus preserves the viewport. Keyboard navigation can
+	/// still enter the message from below at its last line.
+	pub fn click(&mut self, focus: DetailsFocus) {
+		self.focus = focus;
+		self.details_focused = true;
+		self.scroll_to_bottom_next_draw.set(false);
+	}
+
+	pub fn scroll_mouse(&self, pos: Position, down: bool) {
+		let scroll = if self.is_info_at(pos) {
+			&self.info_scroll
+		} else {
+			&self.scroll
+		};
 		let dir = if down {
 			ScrollType::Down
 		} else {
 			ScrollType::Up
 		};
 		for _ in 0..3 {
-			match self.focus {
-				DetailsFocus::Info => {
-					self.info_scroll.move_top(dir);
-				}
-				DetailsFocus::Message => {
-					self.scroll.move_top(dir);
-				}
-			}
+			scroll.move_top(dir);
 		}
 	}
 
@@ -165,24 +170,20 @@ impl DetailsComponent {
 		self.details_focused && self.focus == DetailsFocus::Message
 	}
 
-	pub fn set_commit(
-		&mut self,
-		id: Option<CommitId>,
-		tags: Option<CommitTags>,
-	) {
-		self.tags.clear();
+	#[cfg(test)]
+	pub(super) fn loaded_hash(&self) -> Option<&str> {
+		self.data.as_ref().map(|data| data.hash.as_str())
+	}
 
-		self.data = id.and_then(|id| {
-			sync::get_commit_details(&self.repo.borrow(), id).ok()
-		});
+	pub fn set_tags(&mut self, tags: Option<&CommitTags>) {
+		self.tags = tags.cloned().unwrap_or_default();
+	}
+
+	pub fn set_data(&mut self, data: Option<CommitDetails>) {
+		self.data = data;
 		*self.wrapped_cache.borrow_mut() = None;
-
 		self.scroll.reset();
 		self.info_scroll.reset();
-
-		if let Some(tags) = tags {
-			self.tags.extend(tags);
-		}
 	}
 
 	fn wrap_commit_details(
@@ -422,6 +423,8 @@ impl DrawableComponent for DetailsComponent {
 			])
 			.split(rect);
 
+		self.info_area.set(chunks[0]);
+
 		// We have to take the border into account which is one
 		// character on each side.
 		let border_width: u16 = 2;
@@ -528,7 +531,8 @@ impl Component for DetailsComponent {
 		out: &mut Vec<CommandInfo>,
 		force_all: bool,
 	) -> CommandBlocking {
-		let number_of_lines = if self.has_message_lines() { 1 } else { 0 };
+		let number_of_lines =
+			if self.has_message_lines() { 1 } else { 0 };
 
 		let active = self.details_focused || force_all;
 

@@ -15,16 +15,15 @@ use crate::{
 	popup_stack::PopupStack,
 	popups::{
 		draw_lfs_progress, AppOption, BlameFilePopup,
-		CheckoutOptionPopup, CommitActionsPopup,
-		CommitPopup, CompareCommitsPopup, ConfirmPopup,
-		ConflictResolverPopup, ContentSearchPopup, CreateBranchPopup,
-		CreateRemotePopup, ExternalEditorPopup, FetchPopup,
-		FileRevlogPopup, FuzzyFindPopup, GotoLinePopup,
-		InspectCommitPopup, InteractiveRebasePopup, LogSearchPopup,
-		MsgPopup, OptionsPopup,
-		PullPopup, PushPopup, PushTagsPopup, RenameBranchPopup,
-		RenameRemotePopup, ResetPopup, RevisionFilesPopup,
-		StashMsgPopup, StashingOptions, SubmodulesListPopup,
+		CheckoutOptionPopup, CommitActionsPopup, CommitPopup,
+		CompareCommitsPopup, ConfirmPopup, ConflictResolverPopup,
+		ContentSearchPopup, CreateBranchPopup, CreateRemotePopup,
+		ExternalEditorPopup, FetchPopup, FileRevlogPopup,
+		FuzzyFindPopup, GotoLinePopup, InspectCommitPopup,
+		InteractiveRebasePopup, LogSearchPopup, MsgPopup,
+		OptionsPopup, PullPopup, PushPopup, PushTagsPopup,
+		RenameBranchPopup, RenameRemotePopup, ResetPopup,
+		RevisionFilesPopup, StashMsgPopup, StashingOptions,
 		TagCommitPopup, UpdateRemoteUrlPopup,
 	},
 	queue::{
@@ -32,7 +31,7 @@ use crate::{
 		StackablePopupOpen,
 	},
 	repo_operation::{
-		literal_selection, OperationOutcome, PendingOperation,
+		literal_selection, OperationOutcome, PatchEdit, PendingOperation,
 		RepoOperation,
 	},
 	strings::{self, order},
@@ -48,8 +47,8 @@ use anyhow::{bail, Result};
 use asyncgit::{
 	sync::{
 		self,
-		utils::{repo_work_dir, undo_last_commit},
-		RepoPath, RepoPathRef, RepoState,
+		utils::repo_work_dir,
+		RepoPathRef, RepoState,
 	},
 	AsyncGitNotification, PushType,
 };
@@ -71,17 +70,11 @@ use std::{
 	time::Instant,
 };
 
-#[derive(Clone)]
-pub enum QuitState {
-	None,
-	Close,
-	OpenSubmodule(RepoPath),
-}
-
 /// the main app type
+#[allow(clippy::struct_excessive_bools)]
 pub struct App {
 	repo: RepoPathRef,
-	do_quit: QuitState,
+	do_quit: bool,
 	msg_popup: MsgPopup,
 	confirm_popup: ConfirmPopup,
 	conflict_resolver_popup: ConflictResolverPopup,
@@ -109,9 +102,9 @@ pub struct App {
 	rename_branch_popup: RenameBranchPopup,
 	commit_actions_popup: CommitActionsPopup,
 	options_popup: OptionsPopup,
-	submodule_popup: SubmodulesListPopup,
 	reset_popup: ResetPopup,
 	checkout_option_popup: CheckoutOptionPopup,
+	file_copy: Option<crate::popups::CopyFileContent>,
 	repo_operation: Option<PendingOperation>,
 	repo_operation_sender: Sender<AsyncAppNotification>,
 	cmdbar: RefCell<CommandBar>,
@@ -145,6 +138,9 @@ pub struct App {
 }
 
 pub struct Environment {
+	/// Shared status snapshot for remote commands across tabs and popups.
+	pub can_sync: Rc<Cell<bool>>,
+	pub can_stash: Rc<Cell<bool>>,
 	pub queue: Queue,
 	pub theme: SharedTheme,
 	pub key_config: SharedKeyConfig,
@@ -160,15 +156,35 @@ impl Environment {
 	pub fn test_env() -> Self {
 		use crossbeam_channel::unbounded;
 		Self {
+			can_sync: Rc::default(),
+			can_stash: Rc::default(),
 			queue: Queue::new(),
 			theme: Default::default(),
 			key_config: Default::default(),
-			repo: RefCell::new(RepoPath::Path(Default::default())),
+			repo: RefCell::new(sync::RepoPath::Path(
+				Default::default(),
+			)),
 			options: Rc::new(RefCell::new(Options::test_env())),
 			sender_git: unbounded().0,
 			sender_app: unbounded().0,
 		}
 	}
+}
+
+/// Only the top visible layer receives pointer events. Even an ignored
+/// event must not fall through to a tab underneath a popup.
+fn dispatch_input(
+	event: &Event,
+	layers: &mut [&mut dyn Component],
+) -> Result<bool> {
+	if matches!(event, Event::Mouse(_)) {
+		let Some(view) = layers.iter_mut().find(|c| c.is_visible())
+		else {
+			return Ok(false);
+		};
+		return Ok(view.event(event)?.is_consumed());
+	}
+	Ok(event_pump(event, layers)?.is_consumed())
 }
 
 // public interface
@@ -196,6 +212,8 @@ impl App {
 		};
 
 		let env = Environment {
+			can_sync: Rc::default(),
+			can_stash: Rc::default(),
 			queue: Queue::new(),
 			theme: SharedTheme::new(initial_theme),
 			key_config: Rc::new(key_config),
@@ -267,11 +285,10 @@ impl App {
 			rename_branch_popup: RenameBranchPopup::new(&env),
 			commit_actions_popup: CommitActionsPopup::new(&env),
 			options_popup: OptionsPopup::new(&env),
-			submodule_popup: SubmodulesListPopup::new(&env),
 			log_search_popup: LogSearchPopup::new(&env),
 			fuzzy_find_popup: FuzzyFindPopup::new(&env),
 			content_search_popup: ContentSearchPopup::new(&env),
-			do_quit: QuitState::None,
+			do_quit: false,
 			cmdbar: RefCell::new(CommandBar::new(
 				env.theme.clone(),
 				env.key_config.clone(),
@@ -289,6 +306,7 @@ impl App {
 			files_tab: FilesTab::new(&env, select_file),
 			lfs_tab: LfsTab::new(&env),
 			checkout_option_popup: CheckoutOptionPopup::new(&env),
+			file_copy: None,
 			repo_operation: None,
 			repo_operation_sender: env.sender_app.clone(),
 			goto_line_popup: GotoLinePopup::new(&env),
@@ -308,9 +326,6 @@ impl App {
 		};
 
 		app.set_tab(tab)?;
-		if app.repo_uses_lfs {
-			app.lfs_tab.trigger_background_refresh();
-		}
 		if let Some(warning) =
 			app.options.borrow_mut().take_startup_warning()
 		{
@@ -436,6 +451,7 @@ impl App {
 					if let Event::Key(k) = &ev {
 						if key_match(k, self.key_config.keys.exit_popup) {
 							self.cancel_repo_operation();
+							self.update_commands();
 							return Ok(true);
 						}
 					}
@@ -474,7 +490,7 @@ impl App {
 			}
 
 			// Handle mouse click on top tab bar when no popup is open.
-			if !self.any_popup_visible() {
+			if !self.any_popup_visible() && !self.has_tab_popup() {
 				if let Event::Mouse(mouse) = &ev {
 					if matches!(
 						mouse.kind,
@@ -507,9 +523,7 @@ impl App {
 
 			let mut flags = NeedsUpdate::empty();
 
-			if event_pump(&ev, self.components_mut().as_mut_slice())?
-				.is_consumed()
-			{
+			if dispatch_input(&ev, &mut self.components_mut())? {
 				consumed_event = true;
 				flags.insert(NeedsUpdate::COMMANDS);
 			} else if let Event::Key(k) = &ev {
@@ -517,6 +531,7 @@ impl App {
 					k,
 					self.key_config.keys.stashing_save,
 				) && self.tab == 0
+					&& self.status_tab.can_stash()
 					&& !self.any_popup_visible()
 				{
 					self.stashmsg_popup.options(StashingOptions {
@@ -668,20 +683,33 @@ impl App {
 		)
 	}
 
-	//TODO: do we need this?
+	/// `set_tab` has already started the selected tab's initial jobs.
+	pub fn prepare_first_frame(&mut self) {
+		if !self.status_tab.is_visible() {
+			self.status_tab.refresh_repo_context();
+		}
+		self.update_commands();
+		self.set_spinner_active(self.any_work_pending());
+	}
+
 	/// forward ticking to components that require it
 	pub fn update(&mut self) -> Result<()> {
 		log::trace!("update");
 
 		self.commit_popup.update();
 		self.status_tab.update()?;
+		if self.refs_tab.is_visible()
+			|| self.stashlist_tab.is_visible()
+		{
+			self.status_tab.refresh_status()?;
+		}
 		if !self.status_tab.is_visible() {
 			self.status_tab.refresh_repo_context();
 		}
 		self.revlog.update()?;
 		self.refs_tab.update();
 		self.files_tab.update()?;
-		self.stashlist_tab.update()?;
+		self.stashlist_tab.update();
 		self.reset_popup.update()?;
 
 		self.update_commands();
@@ -689,12 +717,54 @@ impl App {
 		Ok(())
 	}
 
-	///
+	fn finish_background_read(
+		&mut self,
+		note: AsyncAppNotification,
+	) -> Result<()> {
+		match note {
+			AsyncAppNotification::CopyFileContent => {
+				if self
+					.file_copy
+					.as_ref()
+					.is_some_and(|job| job.finish(&self.queue))
+				{
+					self.file_copy = None;
+				}
+			}
+			AsyncAppNotification::RevisionResolved => {
+				self.log_search_popup.finish_revision();
+			}
+			AsyncAppNotification::CommitDetails => {
+				self.revlog.finish_details();
+				self.stashlist_tab.finish_details();
+				self.inspect_commit_popup.finish_details();
+				self.compare_commits_popup.finish_details();
+			}
+			AsyncAppNotification::CommitRows => {
+				self.revlog.finish_loading_rows();
+				self.stashlist_tab.finish_loading_rows();
+				self.file_revlog_popup.finish_loading_rows();
+			}
+			AsyncAppNotification::StashesLoaded => {
+				self.stashlist_tab.finish_loading()?;
+			}
+			_ => (),
+		}
+		Ok(())
+	}
+
+	/// Whether this notification requires another frame.
 	pub fn update_async(
 		&mut self,
 		ev: AsyncNotification,
-	) -> Result<()> {
+	) -> Result<bool> {
 		log::trace!("update_async: {ev:?}");
+		if ev
+			== AsyncNotification::App(AsyncAppNotification::DiffReady)
+		{
+			self.update_commands();
+			return Ok(true);
+		}
 		if ev
 			== AsyncNotification::App(
 				AsyncAppNotification::LfsDownloadProgress,
@@ -702,13 +772,29 @@ impl App {
 			if let Some(operation) = &self.repo_operation {
 				operation.acknowledge_lfs_progress();
 			}
-			return Ok(());
+			return Ok(true);
 		}
-		self.status_tab.update_async(ev)?;
-		if !self.repo_uses_lfs && self.status_tab.has_lfs_paths() {
-			self.repo_uses_lfs = true;
-			self.lfs_tab.trigger_background_refresh();
+		if ev
+			== AsyncNotification::App(
+				AsyncAppNotification::RemoteLogin,
+			) {
+			for result in [
+				self.fetch_popup.update_login(),
+				self.pull_popup.update_login(),
+				self.push_popup.update_login(),
+				self.push_tags_popup.update_login(),
+			] {
+				if let Err(error) = result {
+					self.queue.push(InternalEvent::ShowErrorMsg(
+						error.to_string(),
+					));
+				}
+			}
 		}
+		if !self.status_tab.update_async(ev)? {
+			return Ok(false);
+		}
+		self.repo_uses_lfs |= self.status_tab.has_lfs_paths();
 		if let AsyncNotification::App(
 			AsyncAppNotification::RepoOperation(id),
 		) = ev
@@ -718,21 +804,39 @@ impl App {
 		if self.lfs_tab.update_async(ev) {
 			self.repo_uses_lfs = true;
 		}
+		if let AsyncNotification::App(note) = ev {
+			self.finish_background_read(note)?;
+		}
 		self.refs_tab.update_async(ev);
 		self.commit_popup.update_async(ev);
+		self.interactive_rebase_popup.update_async(ev);
 		self.inspect_commit_popup.update_async(ev);
 
 		if let AsyncNotification::Git(ev) = ev {
 			self.status_tab.update_git(ev)?;
+			if self.commit_actions_popup.is_visible()
+				&& matches!(
+					ev,
+					AsyncGitNotification::StatusPairChanged
+						| AsyncGitNotification::StatusPairUnchanged
+						| AsyncGitNotification::StatusPairFailed
+				) {
+				self.commit_actions_popup
+					.update_status(self.status_tab.tracked_clean());
+			}
 			self.revlog.update_git(ev)?;
 			self.stashlist_tab.update_git(ev)?;
 			self.file_revlog_popup.update_git(ev)?;
 			self.inspect_commit_popup.update_git(ev)?;
 			self.compare_commits_popup.update_git(ev)?;
+			let syncing = self.remote_sync_pending();
 			self.push_popup.update_git(ev)?;
 			self.push_tags_popup.update_git(ev)?;
 			self.pull_popup.update_git(ev);
 			self.fetch_popup.update_git(ev);
+			if syncing && !self.remote_sync_pending() {
+				self.status_tab.refresh_sync();
+			}
 		}
 
 		self.files_tab.update_async(ev);
@@ -745,39 +849,47 @@ impl App {
 		// can we simply process the queue here and everyone just uses the queue to schedule a cmd update?
 		self.process_queue(NeedsUpdate::COMMANDS)?;
 
-		Ok(())
+		Ok(true)
 	}
 
 	///
 	pub fn is_quit(&self) -> bool {
-		!matches!(self.do_quit, QuitState::None)
-			|| self.input.is_aborted()
-	}
-
-	///
-	pub fn quit_state(&self) -> QuitState {
-		self.do_quit.clone()
+		self.do_quit || self.input.is_aborted()
 	}
 
 	///
 	pub fn any_work_pending(&self) -> bool {
-		self.status_tab.anything_pending()
+		// Background scans for hidden tabs (notably the LFS badge) must
+		// not make a fully loaded Changes tab look busy.
+		(self.status_tab.is_visible()
+			&& self.status_tab.foreground_pending())
 			|| self.repo_operation.is_some()
+			|| self.file_copy.is_some()
 			|| self.commit_popup.any_work_pending()
-			|| self.revlog.any_work_pending()
-			|| self.refs_tab.any_work_pending()
-			|| self.lfs_tab.any_work_pending()
-			|| self.files_tab.anything_pending()
+			|| self.interactive_rebase_popup.any_work_pending()
+			|| self.stashlist_tab.loading()
+			|| (self.revlog.is_visible()
+				&& self.revlog.any_work_pending())
+			|| (self.refs_tab.is_visible()
+				&& self.refs_tab.any_work_pending())
+			|| (self.lfs_tab.is_visible()
+				&& self.lfs_tab.any_work_pending())
+			|| (self.files_tab.is_visible()
+				&& self.files_tab.anything_pending())
 			|| self.blame_file_popup.any_work_pending()
 			|| self.file_revlog_popup.any_work_pending()
 			|| self.inspect_commit_popup.any_work_pending()
 			|| self.compare_commits_popup.any_work_pending()
 			|| self.input.is_state_changing()
-			|| self.push_popup.any_work_pending()
+			|| self.remote_sync_pending()
 			|| self.push_tags_popup.any_work_pending()
+			|| self.revision_files_popup.any_work_pending()
+	}
+
+	const fn remote_sync_pending(&self) -> bool {
+		self.push_popup.any_work_pending()
 			|| self.pull_popup.any_work_pending()
 			|| self.fetch_popup.any_work_pending()
-			|| self.revision_files_popup.any_work_pending()
 	}
 
 	/// a push is currently running (drives ticker-based popup redraws)
@@ -883,7 +995,6 @@ impl App {
 		modal: [
 			options_popup,
 			commit_actions_popup,
-			submodule_popup,
 			rename_branch_popup,
 			update_remote_url_popup,
 			rename_remote_popup,
@@ -915,6 +1026,15 @@ impl App {
 			lfs_tab,
 		]
 	);
+
+	fn has_tab_popup(&self) -> bool {
+		match self.tab {
+			0 => self.status_tab.has_popup(),
+			1 => self.revlog.has_popup(),
+			3 => self.files_tab.has_popup(),
+			_ => false,
+		}
+	}
 
 	fn apply_locale_refresh(&mut self) {
 		let lang = self.options.borrow().ui_language();
@@ -963,7 +1083,7 @@ impl App {
 		if let Event::Key(e) = ev {
 			if key_match(e, self.key_config.keys.quit) {
 				self.commit_popup.persist_draft();
-				self.do_quit = QuitState::Close;
+				self.do_quit = true;
 				return true;
 			}
 		}
@@ -974,7 +1094,7 @@ impl App {
 		if let Event::Key(e) = ev {
 			if key_match(e, self.key_config.keys.exit) {
 				self.commit_popup.persist_draft();
-				self.do_quit = QuitState::Close;
+				self.do_quit = true;
 				return true;
 			}
 		}
@@ -1050,6 +1170,11 @@ impl App {
 			}
 		}
 
+		if self.refs_tab.is_visible()
+			|| self.stashlist_tab.is_visible()
+		{
+			self.status_tab.refresh_status()?;
+		}
 		self.tab = tab;
 		self.options.borrow_mut().set_current_tab(tab);
 
@@ -1074,167 +1199,166 @@ impl App {
 		Ok(())
 	}
 
+	fn inline_input_active(&self) -> bool {
+		self.status_tab.is_input_mode()
+			|| self.refs_tab.is_input_mode()
+			|| self.lfs_tab.is_input_mode()
+	}
+
 	#[allow(clippy::too_many_lines)]
 	fn compute_primary_cta(&self) -> Option<PrimaryCta> {
-		if self.any_popup_visible() {
+		use strings::commands;
+		let kc = &self.key_config;
+		if self.any_popup_visible() || self.inline_input_active() {
 			return None;
 		}
 		if self.tab == 1 {
-			let marked = self.revlog.marked_count();
-			if marked == 1 {
-				return Some(PrimaryCta {
-					label: format!(
-						"▶ {} [⇧C]",
-						tr("Compare HEAD", "对比 HEAD")
-					),
-					is_danger: false,
-				});
-			}
-			if marked == 2 {
-				return Some(PrimaryCta {
-					label: format!(
-						"▶ {} [⇧C]",
-						tr("Compare 2 commits", "对比 2 个提交")
-					),
-					is_danger: false,
-				});
-			}
-			return None;
+			let (command, label) = match self.revlog.marked_count() {
+				1 => (
+					commands::compare_with_head(kc),
+					tr("Compare HEAD", "对比 HEAD"),
+				),
+				2 => (
+					commands::compare_commits(kc),
+					tr("Compare 2 commits", "对比 2 个提交"),
+				),
+				_ => return None,
+			};
+			return Some(PrimaryCta::new(
+				command,
+				format!("▶ {label}"),
+				false,
+			));
 		}
 		if self.tab == 2 {
 			let unpushed = self.refs_tab.unpushed_tags_count();
-			if self.refs_tab.is_tags_subtab() && unpushed > 0 {
-				return Some(PrimaryCta {
-					label: match current_language() {
-						UiLanguage::En => {
-							format!("↑ Push {unpushed} tags [p]")
-						}
-						UiLanguage::Zh => {
-							format!("↑ 推送 {unpushed} 个标签 [p]")
-						}
-					},
-					is_danger: false,
+			return (self.refs_tab.is_tags_subtab() && unpushed > 0)
+				.then(|| {
+					PrimaryCta::new(
+						commands::push_tags(kc),
+						match current_language() {
+							UiLanguage::En => {
+								format!("↑ Push {unpushed} tags")
+							}
+							UiLanguage::Zh => {
+								format!("↑ 推送 {unpushed} 个标签")
+							}
+						},
+						false,
+					)
 				});
-			}
-			return None;
 		}
 		if self.tab == 5 {
-			return self.lfs_tab.primary_cta(&self.key_config);
+			return self.lfs_tab.primary_cta();
 		}
 		if self.tab != 0 {
 			return None;
 		}
-		let repo_state = self.status_tab.repo_state();
 		if self.status_tab.has_conflicted_files() {
-			return Some(PrimaryCta {
-				label: format!(
-					"▶ {} [R]",
-					tr("Resolve Conflicts", "解决冲突"),
-				),
-				is_danger: true,
-			});
+			return Some(PrimaryCta::new(
+				commands::resolve_conflicts(),
+				format!("▶ {}", tr("Resolve Conflicts", "解决冲突")),
+				true,
+			));
 		}
-		if *repo_state != RepoState::Clean {
-			let label = match repo_state {
-				RepoState::Rebase => format!(
-					"▶ {} [{}]",
+		let state = self.status_tab.repo_state();
+		if *state != RepoState::Clean {
+			let (command, label) = match state {
+				RepoState::Rebase => (
+					commands::continue_rebase(kc),
 					tr("Continue Rebase", "继续变基"),
-					self.key_config
-						.get_hint(self.key_config.keys.rebase_branch),
 				),
-				_ => format!(
-					"▶ {} [{}]",
+				RepoState::Merge => (
+					commands::commit_open(kc),
 					tr("Complete Merge", "完成合并提交"),
-					self.key_config
-						.get_hint(self.key_config.keys.open_commit),
 				),
+				RepoState::Revert => (
+					commands::commit_open(kc),
+					tr("Complete Revert", "完成回滚提交"),
+				),
+				RepoState::Clean | RepoState::Other => return None,
 			};
-			return Some(PrimaryCta {
-				label,
-				is_danger: true,
-			});
+			return Some(PrimaryCta::new(
+				command,
+				format!("▶ {label}"),
+				true,
+			));
 		}
-
-		let (staged, _unstaged) = self.status_tab.dirty_counts();
+		let (staged, _) = self.status_tab.dirty_counts();
 		if staged > 0 {
-			let commit_key = self
-				.key_config
-				.get_hint(self.key_config.keys.open_commit);
-			let label = match current_language() {
-				UiLanguage::En => {
-					format!("▶ Commit {staged} staged [{commit_key}]")
-				}
+			return Some(PrimaryCta::new(
+				commands::commit_open(kc),
+				match current_language() {
+					UiLanguage::En => {
+						format!("▶ Commit {staged} staged")
+					}
+					UiLanguage::Zh => {
+						format!("▶ 提交 {staged} 个已暂存")
+					}
+				},
+				false,
+			));
+		}
+		if self.status_tab.can_pull() {
+			let (_, behind) =
+				self.status_tab.branch_ahead_behind()?;
+			return Some(PrimaryCta::new(
+				commands::status_pull(kc),
+				match current_language() {
+					UiLanguage::En => format!("↓ Pull {behind}"),
+					UiLanguage::Zh => {
+						format!("↓ 拉取 {behind} 个提交")
+					}
+				},
+				false,
+			));
+		}
+		let asyncgit::BranchPush::FastForward(ahead) =
+			self.status_tab.push_kind()?
+		else {
+			return None;
+		};
+		Some(PrimaryCta::new(
+			commands::status_push(kc),
+			match current_language() {
+				UiLanguage::En => format!("↑ Push {ahead}"),
 				UiLanguage::Zh => {
-					format!("▶ 提交 {staged} 个已暂存 [{commit_key}]")
+					format!("↑ 推送 {ahead} 个提交")
 				}
-			};
-			return Some(PrimaryCta {
-				label,
-				is_danger: false,
-			});
-		}
-
-		if let Some((ahead, behind)) =
-			self.status_tab.branch_ahead_behind()
-		{
-			if behind > 0 {
-				let pull_key =
-					self.key_config.get_hint(self.key_config.keys.pull);
-				let label = match current_language() {
-					UiLanguage::En => {
-						format!("↓ Pull {behind} [{pull_key}]")
-					}
-					UiLanguage::Zh => {
-						format!("↓ 拉取 {behind} 个提交 [{pull_key}]")
-					}
-				};
-				return Some(PrimaryCta {
-					label,
-					is_danger: false,
-				});
-			}
-			if ahead > 0 {
-				let push_key =
-					self.key_config.get_hint(self.key_config.keys.push);
-				let label = match current_language() {
-					UiLanguage::En => {
-						format!("↑ Push {ahead} [{push_key}]")
-					}
-					UiLanguage::Zh => {
-						format!("↑ 推送 {ahead} 个提交 [{push_key}]")
-					}
-				};
-				return Some(PrimaryCta {
-					label,
-					is_danger: false,
-				});
-			}
-		}
-
-		None
+			},
+			false,
+		))
 	}
 
 	fn update_commands(&self) {
-		let cta = self.compute_primary_cta();
-		let loading_hint = self.repo_operation.as_ref().map_or_else(
-			|| {
-				self.status_tab.anything_pending().then(|| {
+		let mut cmdbar = self.cmdbar.borrow_mut();
+		if let Some(op) = &self.repo_operation {
+			let hint = if op.is_cancelled() {
+				tr("finishing safely", "正在安全结束").to_owned()
+			} else {
+				format!(
+					"[{}] {}",
+					self.key_config
+						.get_hint(self.key_config.keys.exit_popup),
+					tr("Cancel", "取消")
+				)
+			};
+			cmdbar.set_loading_hint(Some(format!(
+				"{}… · {hint}",
+				op.label
+			)));
+			cmdbar.set_cmds(Vec::new(), None);
+			return;
+		}
+		cmdbar.set_loading_hint(
+			(self.tab == 0 && self.status_tab.loading_status()).then(
+				|| {
 					tr("Loading repository…", "正在加载仓库…")
 						.to_owned()
-				})
-			},
-			|op| {
-				Some(format!(
-					"{}… · [Esc] {}",
-					op.label,
-					tr("Cancel", "取消")
-				))
-			},
+				},
+			),
 		);
-		let mut cmdbar = self.cmdbar.borrow_mut();
-		cmdbar.set_primary_cta(cta);
-		cmdbar.set_loading_hint(loading_hint);
-		cmdbar.set_cmds(self.commands());
+		cmdbar.set_cmds(self.commands(), self.compute_primary_cta());
 	}
 
 	fn process_queue(&mut self, flags: NeedsUpdate) -> Result<()> {
@@ -1262,6 +1386,7 @@ impl App {
 			self.refs_tab.update_branches();
 		}
 		if flags.contains(NeedsUpdate::REMOTES) {
+			self.status_tab.refresh_sync();
 			self.refs_tab.update_remotes();
 		}
 
@@ -1315,7 +1440,38 @@ impl App {
 		ev: InternalEvent,
 	) -> Result<NeedsUpdate> {
 		let mut flags = NeedsUpdate::empty();
+		// A confirmation can outlive the clean snapshot that opened it.
+		if !self.status_tab.can_sync()
+			&& matches!(
+				ev,
+				InternalEvent::Push(_, _, _, false)
+					| InternalEvent::Pull(_)
+					| InternalEvent::PullCurrentBranch
+					| InternalEvent::FetchRemotes
+					| InternalEvent::ConfirmedAction(
+						Action::PushTags
+							| Action::PullMerge { .. }
+							| Action::ForcePush(..)
+					)
+			) {
+			self.toast.show_warning(tr(
+				"Commit or stash local changes before syncing.",
+				"请先提交或储藏本地修改，再同步远程仓库。",
+			));
+			return Ok(NeedsUpdate::COMMANDS);
+		}
 		match ev {
+			InternalEvent::CopyFileContent(request) => {
+				if self.file_copy.is_some() {
+					self.toast.show_warning(tr(
+						"File copy already in progress",
+						"正在复制文件内容，请稍候",
+					));
+				} else {
+					request.start();
+					self.file_copy = Some(request);
+				}
+			}
 			InternalEvent::StatusLastFileMoved => {
 				self.status_tab.last_file_moved()?;
 			}
@@ -1360,7 +1516,11 @@ impl App {
 				self.commit_popup.show()?;
 			}
 			InternalEvent::RewordCommit(id) => {
-				self.commit_popup.open(Some(id))?;
+				try_or_popup!(
+					self,
+					tr("Reword commit", "修改提交说明"),
+					self.commit_popup.open(Some(id))
+				);
 			}
 			InternalEvent::OpenInteractiveRebase(id) => {
 				if let Err(err) = self.interactive_rebase_popup.open(id)
@@ -1375,8 +1535,7 @@ impl App {
 						),
 					));
 				}
-				flags
-					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
+				flags.insert(NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::PopupStashing(opts) => {
 				self.stashmsg_popup.options(opts);
@@ -1402,7 +1561,13 @@ impl App {
 				self.create_branch_popup.open_at(id)?;
 			}
 			InternalEvent::OpenCommitActions { id, summary } => {
-				self.commit_actions_popup.open(id, summary)?;
+				self.commit_actions_popup.open(
+					id,
+					summary,
+					self.status_tab.tracked_clean(),
+				)?;
+				// Reconcile changes made since leaving Status without blocking input.
+				self.status_tab.refresh_status()?;
 			}
 			InternalEvent::RenameBranch(branch_ref, cur_name) => {
 				self.rename_branch_popup
@@ -1424,9 +1589,6 @@ impl App {
 				}
 				flags
 					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
-			}
-			InternalEvent::ViewSubmodules => {
-				self.submodule_popup.open()?;
 			}
 			InternalEvent::Tags => {
 				self.refs_tab.open_sub_tab(RefsSubTab::Tags);
@@ -1532,6 +1694,10 @@ impl App {
 				flags
 					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
 			}
+			InternalEvent::OpenDiffSearch(model) => {
+				self.content_search_popup.open_diff(model)?;
+				flags.insert(NeedsUpdate::COMMANDS);
+			}
 			InternalEvent::OpenContentSearch(lines) => {
 				self.content_search_popup.open(lines)?;
 				flags
@@ -1579,8 +1745,7 @@ impl App {
 						&matching_lines,
 					);
 				}
-				flags
-					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
+				flags.insert(NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::OptionSwitched(o) => {
 				match o {
@@ -1591,7 +1756,7 @@ impl App {
 					| AppOption::DetailLeftRatio => {}
 					AppOption::ThemePreset => {
 						self.apply_theme_refresh();
-						flags.insert(NeedsUpdate::COMMANDS);
+						return Ok(NeedsUpdate::COMMANDS);
 					}
 					AppOption::UiLanguage => {
 						self.apply_locale_refresh();
@@ -1621,6 +1786,7 @@ impl App {
 						self.file_revlog_popup.sync_diff_mode();
 						self.inspect_commit_popup.sync_diff_mode();
 						self.compare_commits_popup.sync_diff_mode();
+						return Ok(NeedsUpdate::COMMANDS);
 					}
 					AppOption::DiffContextLines
 					| AppOption::DiffIgnoreWhitespaces
@@ -1639,7 +1805,7 @@ impl App {
 				self.file_revlog_popup.sync_diff_mode();
 				self.inspect_commit_popup.sync_diff_mode();
 				self.compare_commits_popup.sync_diff_mode();
-				flags.insert(NeedsUpdate::ALL);
+				flags.insert(NeedsUpdate::COMMANDS);
 			}
 			InternalEvent::FuzzyFinderChanged(
 				idx,
@@ -1680,15 +1846,6 @@ impl App {
 				self.popup_stack.push(popup);
 				flags
 					.insert(NeedsUpdate::ALL | NeedsUpdate::COMMANDS);
-			}
-			InternalEvent::OpenRepo { path } => {
-				let submodule_repo_path = RepoPath::Path(
-					Path::new(&repo_work_dir(&self.repo.borrow())?)
-						.join(path),
-				);
-				//TODO: validate this is a valid repo first, so we can show proper error otherwise
-				self.do_quit =
-					QuitState::OpenSubmodule(submodule_repo_path);
 			}
 			InternalEvent::OpenResetPopup(id) => {
 				self.reset_popup.open(id)?;
@@ -1760,32 +1917,25 @@ impl App {
 					"*".into(),
 				));
 			}
-			Action::StashDrop(_)
-			| Action::StashPop(_)
-			| Action::StashApply(_) => {
-				if let Err(e) = self
-					.stashlist_tab
-					.action_confirmed(&self.repo.borrow(), &action)
-				{
-					self.queue.push(InternalEvent::ShowErrorMsg(
-						e.to_string(),
-					));
-				}
+			Action::StashDrop(ids) => {
+				self.start_repo_operation(RepoOperation::StashDrop(ids));
+			}
+			Action::StashPop(id) => {
+				self.start_repo_operation(RepoOperation::StashPop(id));
+			}
+			Action::StashApply(id) => {
+				self.start_repo_operation(RepoOperation::StashApply(id));
 			}
 			Action::ResetHunk(path, hash) => {
-				sync::reset_hunk(
-					&self.repo.borrow(),
-					&path,
-					hash,
-					Some(self.options.borrow().diff_options()),
-				)?;
+				let options = self.options.borrow().diff_options();
+				self.start_repo_operation(RepoOperation::Patch(
+					path, PatchEdit::DiscardHunk(hash, options),
+				));
 			}
 			Action::ResetLines(path, lines) => {
-				sync::discard_lines(
-					&self.repo.borrow(),
-					&path,
-					&lines,
-				)?;
+				self.start_repo_operation(RepoOperation::Patch(
+					path, PatchEdit::DiscardLines(lines),
+				));
 			}
 			Action::DeleteLocalBranch(branch_ref) => {
 				if let Err(e) = sync::delete_branch(
@@ -1802,41 +1952,11 @@ impl App {
 			Action::DeleteRemoteBranch(branch_ref) => {
 				self.delete_remote_branch(&branch_ref);
 			}
-			Action::MergeBranch(branch_name, branch_type) => {
-				let res = sync::merge_branch(
-					&self.repo.borrow(),
-					&branch_name,
-					branch_type,
-				);
-				if let Err(e) = res {
-					self.queue.push(InternalEvent::ShowErrorMsg(
-						format!("merge branch error:\n{e}"),
-					));
-				} else {
-					let unclean = sync::repo_state(&self.repo.borrow())?
-						!= RepoState::Clean;
-					if unclean {
-						self.set_tab(0)?;
-					}
-				}
+			Action::MergeBranch(branch, kind) => {
+				self.start_repo_operation(RepoOperation::MergeBranch(branch, kind));
 			}
-			Action::RebaseBranch(branch_name, branch_type) => {
-				let res = sync::rebase_branch(
-					&self.repo.borrow(),
-					&branch_name,
-					branch_type,
-				);
-				if let Err(e) = res {
-					self.queue.push(InternalEvent::ShowErrorMsg(
-						format!("rebase error:\n{e}"),
-					));
-				} else {
-					let unclean = sync::repo_state(&self.repo.borrow())?
-						!= RepoState::Clean;
-					if unclean {
-						self.set_tab(0)?;
-					}
-				}
+			Action::RebaseBranch(branch, kind) => {
+				self.start_repo_operation(RepoOperation::RebaseBranch(branch, kind));
 			}
 			Action::DeleteRemote(remote_name) => {
 				self.delete_remote(&remote_name);
@@ -1864,17 +1984,13 @@ impl App {
 				self.pull_popup.try_conflict_free_merge(rebase);
 			}
 			Action::AbortRevert | Action::AbortMerge => {
-				self.status_tab.revert_pending_state();
+				self.start_repo_operation(RepoOperation::AbortPending);
 			}
 			Action::AbortRebase => {
-				self.status_tab.abort_rebase();
+				self.start_repo_operation(RepoOperation::AbortRebase);
 			}
-			Action::UndoCommit => {
-				try_or_popup!(
-					self,
-					"undo commit failed:",
-					undo_last_commit(&self.repo.borrow())
-				);
+			Action::UndoCommit(id) => {
+				self.start_repo_operation(RepoOperation::Undo(id));
 			}
 			Action::PushTags => {
 				self.push_tags_popup.push_tags()?;
@@ -1889,7 +2005,12 @@ impl App {
 			}
 		}
 
-		flags.insert(NeedsUpdate::ALL);
+		// The completion notification refreshes the repository after the write.
+		if self.repo_operation.is_none() {
+			flags.insert(NeedsUpdate::ALL);
+		} else {
+			flags.insert(NeedsUpdate::COMMANDS);
+		}
 
 		Ok(())
 	}
@@ -1922,10 +2043,8 @@ impl App {
 				"{} is still in progress.",
 				pending.label
 			)));
-		} else if self.push_popup.any_work_pending()
+		} else if self.remote_sync_pending()
 			|| self.push_tags_popup.any_work_pending()
-			|| self.pull_popup.any_work_pending()
-			|| self.fetch_popup.any_work_pending()
 		{
 			self.queue.push(InternalEvent::ShowErrorMsg(
 				"Wait for the current remote operation to finish."
@@ -1937,7 +2056,10 @@ impl App {
 				operation,
 				self.repo_operation_sender.clone(),
 			) {
-				Ok(pending) => self.repo_operation = Some(pending),
+				Ok(pending) => {
+					self.repo_operation = Some(pending);
+					self.update_commands();
+				}
 				Err(error) => self.queue.push(
 					InternalEvent::ShowErrorMsg(error.to_string()),
 				),
@@ -1995,6 +2117,21 @@ impl App {
 			Ok(OperationOutcome::Done) => {
 				self.toast.show(format!("{label} done"));
 			}
+			Ok(OperationOutcome::ShowStatus) => {
+				self.queue.push(InternalEvent::TabSwitchStatus);
+			}
+			Ok(OperationOutcome::StashSaved) => {
+				self.stashmsg_popup.clear_message();
+				self.toast.show(tr("Stash created", "已创建储藏"));
+				self.queue.push(InternalEvent::TabSwitch(AppTabs::Stashlist));
+			}
+			Ok(OperationOutcome::StashDropped) => {
+				self.stashlist_tab.clear_marked();
+			}
+			Ok(OperationOutcome::StashPopped) => {
+				self.stashlist_tab.clear_marked();
+				self.queue.push(InternalEvent::TabSwitchStatus);
+			}
 			Ok(OperationOutcome::LastFileMoved) => {
 				self.status_tab.last_file_moved()?;
 				self.toast.show(format!("{label} done"));
@@ -2017,7 +2154,7 @@ impl App {
 				));
 			}
 			Ok(OperationOutcome::LfsDone { title, message }) => {
-				self.lfs_tab.trigger_background_refresh();
+				self.lfs_tab.refresh_if_visible();
 				if message.contains('\n') {
 					self.msg_popup
 						.show_success(title, message.as_str())?;
@@ -2117,15 +2254,23 @@ impl App {
 	fn commands(&self) -> Vec<CommandInfo> {
 		let mut res = Vec::new();
 
+		if !self.any_popup_visible() && self.inline_input_active() {
+			return vec![
+				CommandInfo::new(
+					strings::commands::confirm_action(
+						&self.key_config,
+					),
+					true,
+					true,
+				),
+				CommandInfo::new(
+					strings::commands::close_popup(&self.key_config),
+					true,
+					true,
+				),
+			];
+		}
 		command_pump(&mut res, false, &self.components());
-
-		res.push(CommandInfo::new(
-			strings::commands::find_file(&self.key_config),
-			!self.fuzzy_find_popup.is_visible(),
-			(!self.any_popup_visible()
-				&& self.files_tab.is_visible())
-				|| self.revision_files_popup.is_visible(),
-		));
 
 		res.push(
 			CommandInfo::new(
@@ -2347,22 +2492,13 @@ impl App {
 			status_tab.push_str(label);
 			status_tab.push_str(" [Esc]");
 		}
-		let stash_count = self.stashlist_tab.stash_count();
-		let stashes_tab = if stash_count > 0 {
-			format!(
-				"{} ({stash_count})",
-				strings::tab_stashes(&self.key_config)
-			)
-		} else {
-			strings::tab_stashes(&self.key_config)
-		};
 		let show_lfs = self.show_lfs_tab();
 		let mut tab_strings: Vec<String> = vec![
 			status_tab,
 			strings::tab_log(&self.key_config),
 			strings::tab_refs(&self.key_config),
 			strings::tab_files(&self.key_config),
-			stashes_tab,
+			strings::tab_stashes(&self.key_config),
 		];
 		if show_lfs {
 			let (pending, needs_repair) = self.lfs_tab.badge_info();
@@ -2443,6 +2579,14 @@ impl App {
 			strings::commands::options_popup(kc),
 			strings::commands::quit(kc),
 		];
+		let all_quick = if self.any_popup_visible()
+			|| self.inline_input_active()
+			|| self.repo_operation.is_some()
+		{
+			&[][..]
+		} else {
+			&all_quick[..]
+		};
 		let sep_before_quick = if context_w > 0 { 3 } else { 0 };
 		let available_for_quick = right_budget
 			.saturating_sub(context_w)
@@ -2523,5 +2667,66 @@ impl App {
 				areas[1],
 			);
 		}
+	}
+}
+
+#[cfg(test)]
+mod mouse_tests {
+	use super::*;
+
+	#[test]
+	fn ignored_mouse_events_do_not_reach_the_layer_below() {
+		let env = Environment::test_env();
+		let mut top = StashMsgPopup::new(&env);
+		let mut below = LogSearchPopup::new(&env);
+		top.show().unwrap();
+		below.open().unwrap();
+		let back = crate::ui::mouse_event(
+			MouseEventKind::Down(MouseButton::Right),
+			5,
+			5,
+		);
+		assert!(!dispatch_input(&back, &mut [&mut top, &mut below])
+			.unwrap());
+		assert!(below.is_visible());
+		top.hide();
+		assert!(dispatch_input(&back, &mut [&mut top, &mut below])
+			.unwrap());
+		assert!(!below.is_visible());
+	}
+}
+
+#[cfg(test)]
+mod diff_refresh_tests {
+	use super::*;
+	#[test]
+	fn changing_layout_only_refreshes_commands() -> Result<()> {
+		let (dir, _repo) = git2_testing::repo_init();
+		let cliargs = CliArgs {
+			repo_path: sync::RepoPath::from(dir.path().to_path_buf()),
+			theme: dir.path().join("theme.ron"),
+			notify_watcher: false,
+			select_file: None,
+			key_bindings_path: None,
+			key_symbols_path: None,
+		};
+		let (git, _git_rx) = crossbeam_channel::unbounded();
+		let (app, _app_rx) = crossbeam_channel::unbounded();
+		let mut ui = App::new(
+			cliargs,
+			git,
+			app,
+			Input::new(),
+			Theme::default(),
+			KeyConfig::default(),
+		)?;
+		for event in [
+			InternalEvent::DiffModeChanged,
+			InternalEvent::OptionSwitched(AppOption::DiffMode),
+		] {
+			let flags = ui.process_internal_event(event)?;
+			assert_eq!(flags.bits(), NeedsUpdate::COMMANDS.bits());
+		}
+		Ok(())
 	}
 }

@@ -9,10 +9,7 @@ use super::{
 	CommitId, RepoPath,
 };
 use crate::{
-	error::Error,
-	error::Result,
-	hash,
-	sync::repository::repo,
+	error::Error, error::Result, hash, sync::repository::repo,
 };
 use easy_cast::Conv;
 use git2::{
@@ -40,9 +37,11 @@ impl From<git2::DiffLineType> for DiffLineType {
 	fn from(line_type: git2::DiffLineType) -> Self {
 		match line_type {
 			git2::DiffLineType::HunkHeader => Self::Header,
-			git2::DiffLineType::DeleteEOFNL
-			| git2::DiffLineType::Deletion => Self::Delete,
+			// The marker names describe the change in newline state.
+			// A removed newline follows an addition, and vice versa.
 			git2::DiffLineType::AddEOFNL
+			| git2::DiffLineType::Deletion => Self::Delete,
+			git2::DiffLineType::DeleteEOFNL
 			| git2::DiffLineType::Addition => Self::Add,
 			_ => Self::None,
 		}
@@ -116,6 +115,8 @@ pub struct Hunk {
 /// collection of hunks, sum of all diff lines
 #[derive(Default, Clone, Hash, PartialEq, Eq, Debug)]
 pub struct FileDiff {
+	/// Source identity for partial edits. Absent for history and ambiguous paths.
+	pub version: Option<DiffVersion>,
 	/// list of hunks
 	pub hunks: Vec<Hunk>,
 	/// lines total summed up over hunks
@@ -126,6 +127,16 @@ pub struct FileDiff {
 	pub sizes: (u64, u64),
 	/// size delta in bytes
 	pub size_delta: i64,
+}
+
+/// The repository, path, diff settings and file versions that produced a patch.
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+pub struct DiffVersion {
+	scope: u64,
+	pub(crate) old: git2::Oid,
+	pub(crate) new: git2::Oid,
+	pub(crate) old_mode: u32,
+	pub(crate) new_mode: u32,
 }
 
 /// see <https://libgit2.org/libgit2/#HEAD/type/git_diff_options>
@@ -206,10 +217,52 @@ pub fn get_diff(
 	scope_time!("get_diff");
 
 	let repo = repo(repo_path)?;
-	let work_dir = work_dir(&repo)?;
-	let diff = get_diff_raw(&repo, p, stage, false, options)?;
+	status_diff(&repo, p, stage, options.unwrap_or_default(), |_| {})
+}
 
-	raw_diff_to_file_diff(&diff, work_dir)
+/// During an edit, collect the original bytes from the very same patch
+/// used to verify the snapshot. Display requests retain no second copy.
+pub(super) fn status_diff(
+	repo: &Repository,
+	p: &str,
+	stage: bool,
+	options: DiffOptions,
+	mut inspect: impl FnMut(&git2::DiffLine<'_>),
+) -> Result<FileDiff> {
+	let root = work_dir(repo)?;
+	let diff = get_diff_raw(repo, p, stage, false, Some(options))?;
+	// libgit2 fills the worktree blob ID when it prints the patch.
+	// For untracked files this comes from the in-memory patch instead.
+	let mut new_id = None;
+	let mut result =
+		raw_diff_to_file_diff(&diff, root, |delta, line| {
+			new_id.get_or_insert_with(|| delta.new_file().id());
+			inspect(line);
+		})?;
+	let Some(delta) = diff.get_delta(0) else {
+		return Ok(result);
+	};
+	let old = delta.old_file();
+	let new = delta.new_file();
+	if diff.deltas().len() == 1
+		&& old.path() == Some(Path::new(p))
+		&& new.path() == Some(Path::new(p))
+		&& matches!(
+			delta.status(),
+			Delta::Added
+				| Delta::Deleted
+				| Delta::Modified
+				| Delta::Untracked
+		) {
+		result.version = Some(DiffVersion {
+			scope: hash(&(repo.path(), root, p, stage, options)),
+			old: old.id(),
+			new: new_id.unwrap_or_else(|| new.id()),
+			old_mode: old.mode().into(),
+			new_mode: new.mode().into(),
+		});
+	}
+	Ok(result)
 }
 
 /// total (added, deleted) lines across all staged files.
@@ -423,7 +476,7 @@ pub fn get_diff_commit(
 	let diff =
 		get_commit_diff_checking_stash(&repo, id, Some(p), options)?;
 
-	raw_diff_to_file_diff(&diff, work_dir)
+	raw_diff_to_file_diff(&diff, work_dir, |_, _| {})
 }
 
 /// get file changes of a diff between two commits
@@ -440,7 +493,7 @@ pub fn get_diff_commits(
 	let diff =
 		get_compare_commits_diff(&repo, ids, Some(p), options)?;
 
-	raw_diff_to_file_diff(&diff, work_dir)
+	raw_diff_to_file_diff(&diff, work_dir, |_, _| {})
 }
 
 ///
@@ -448,6 +501,7 @@ pub fn get_diff_commits(
 fn raw_diff_to_file_diff(
 	diff: &Diff,
 	work_dir: &Path,
+	mut inspect: impl FnMut(&DiffDelta<'_>, &git2::DiffLine<'_>),
 ) -> Result<FileDiff> {
 	let mut res = FileDiff::default();
 	let mut current_lines = Vec::new();
@@ -477,6 +531,7 @@ fn raw_diff_to_file_diff(
 				.saturating_sub(i64::conv(sizes.0));
 		}
 		if let Some(hunk) = hunk {
+			inspect(&delta, &line);
 			let hunk_header = HunkHeader::from(hunk);
 
 			match current_hunk {
@@ -489,8 +544,16 @@ fn raw_diff_to_file_diff(
 				}
 			}
 
+			// libgit2 numbers synthetic EOF markers as if they were
+			// source lines. Never expose those numbers as edit targets.
+			let position = match line.origin_value() {
+				git2::DiffLineType::Addition
+				| git2::DiffLineType::Deletion
+				| git2::DiffLineType::Context => (&line).into(),
+				_ => DiffLinePosition::default(),
+			};
 			let diff_line = DiffLine {
-				position: DiffLinePosition::from(&line),
+				position,
 				content: String::from_utf8_lossy(line.content())
 					//Note: trim await trailing newline characters
 					.trim_matches(is_newline)
@@ -1250,8 +1313,7 @@ mod tests {
 
 		let id = commit(repo_path, "").unwrap();
 
-		let diff =
-			get_diff_commit(repo_path, id, "", None).unwrap();
+		let diff = get_diff_commit(repo_path, id, "", None).unwrap();
 
 		dbg!(&diff);
 		assert_eq!(diff.sizes, (1, 2));

@@ -10,25 +10,27 @@ use crate::{
 	queue::{InternalEvent, Queue, StackablePopupOpen},
 	string_utils::tabs_to_spaces,
 	strings,
-	ui::{self, style::SharedTheme, AsyncSyntaxJob},
+	ui::{self, style::SharedTheme, SyntaxText},
 	AsyncAppNotification, AsyncNotification, SyntaxHighlightProgress,
 };
 use anyhow::Result;
 use asyncgit::{
-	asyncjob::AsyncSingleJob,
+	asyncjob::{AsyncJob, AsyncSingleJob, RunParams},
 	sync::{BlameHunk, CommitId, FileBlame, RepoPathRef},
-	AsyncBlame, AsyncGitNotification, BlameParams,
+	AsyncBlame, AsyncGitNotification, BlameParams, ProgressPercent,
 };
 use crossbeam_channel::Sender;
-use crossterm::event::Event;
+use crossterm::event::{
+	Event, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::{
-	layout::{Constraint, Rect},
+	layout::{Constraint, Margin, Position, Rect},
 	symbols::line::VERTICAL,
 	text::{Span, Text},
 	widgets::{Block, Borders, Cell, Clear, Row, Table, TableState},
 	Frame,
 };
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 static NO_COMMIT_ID: &str = "0000000";
 static NO_AUTHOR: &str = "<no author>";
@@ -36,21 +38,64 @@ static MIN_AUTHOR_WIDTH: usize = 3;
 static MAX_AUTHOR_WIDTH: usize = 20;
 
 struct SyntaxFileBlame {
-	pub file_blame: FileBlame,
-	pub styled_text: Option<Text<'static>>,
+	pub file_blame: Arc<FileBlame>,
+	pub styled_text: Option<Arc<Text<'static>>>,
 }
 
 impl SyntaxFileBlame {
-	fn path(&self) -> &str {
-		&self.file_blame.path
-	}
-
-	const fn commit_id(&self) -> &CommitId {
+	fn commit_id(&self) -> &CommitId {
 		&self.file_blame.commit_id
 	}
 
-	const fn lines(&self) -> &Vec<(Option<BlameHunk>, String)> {
+	fn lines(&self) -> &[(Option<BlameHunk>, String)] {
 		&self.file_blame.lines
+	}
+}
+
+#[derive(Clone)]
+struct BlameSyntaxJob {
+	file: Arc<FileBlame>,
+	syntax: String,
+	style: ratatui::style::Style,
+	styled_text: Option<Arc<Text<'static>>>,
+}
+
+impl AsyncJob for BlameSyntaxJob {
+	type Notification = AsyncAppNotification;
+	type Progress = ProgressPercent;
+
+	fn run(
+		&mut self,
+		params: RunParams<Self::Notification, Self::Progress>,
+	) -> asyncgit::Result<Self::Notification> {
+		let lines = &self.file.lines;
+		let mut source = String::with_capacity(
+			lines.iter().map(|(_, line)| line.len() + 1).sum(),
+		);
+		for (_, line) in lines {
+			source.push_str(line);
+			source.push('\n');
+		}
+		// Until this finishes (or if parsing fails), the popup can
+		// draw the visible rows directly from the shared source.
+		match SyntaxText::new(
+			tabs_to_spaces(source),
+			Path::new(&self.file.path),
+			&params,
+			&self.syntax,
+			false,
+		) {
+			Ok(syntax) => {
+				self.styled_text =
+					Some(Arc::new(syntax.to_owned_text(self.style)));
+			}
+			Err(error) => {
+				log::error!("Blame highlighting failed: {error}");
+			}
+		}
+		Ok(AsyncAppNotification::SyntaxHighlighting(
+			SyntaxHighlightProgress::Done,
+		))
 	}
 }
 
@@ -58,7 +103,7 @@ enum BlameProcess {
 	GettingBlame(AsyncBlame),
 	SyntaxHighlighting {
 		unstyled_file_blame: SyntaxFileBlame,
-		job: AsyncSingleJob<AsyncSyntaxJob>,
+		job: AsyncSingleJob<BlameSyntaxJob>,
 	},
 	Result(SyntaxFileBlame),
 }
@@ -92,7 +137,8 @@ pub struct BlameFilePopup {
 	params: Option<BlameParams>,
 	table_state: std::cell::Cell<TableState>,
 	key_config: SharedKeyConfig,
-	current_height: std::cell::Cell<usize>,
+	rows_area: std::cell::Cell<Rect>,
+	double_click: ui::DoubleClick,
 	blame: Option<BlameProcess>,
 	app_sender: Sender<AsyncAppNotification>,
 	git_sender: Sender<AsyncGitNotification>,
@@ -126,8 +172,9 @@ impl DrawableComponent for BlameFilePopup {
 				.as_ref()
 				.and_then(|blame| blame.result())
 				.map_or(0, |b| b.lines().len());
-			let inner_height =
-				usize::from(area.height.saturating_sub(2));
+			let inner = area.inner(Margin::new(1, 1));
+			self.rows_area.set(inner);
+			let inner_height = usize::from(inner.height);
 			let mut table_state = self.table_state.take();
 			let selected = table_state.selected();
 			let mut offset = table_state.offset();
@@ -140,8 +187,9 @@ impl DrawableComponent for BlameFilePopup {
 					offset = sel + 1 - inner_height;
 				}
 			}
-			let end =
-				offset.saturating_add(inner_height).min(number_of_rows);
+			let end = offset
+				.saturating_add(inner_height)
+				.min(number_of_rows);
 			let rows =
 				self.get_rows_slice(area.width.into(), offset, end);
 
@@ -164,7 +212,9 @@ impl DrawableComponent for BlameFilePopup {
 				.block(
 					Block::default()
 						.borders(Borders::ALL)
-						.border_type(ratatui::widgets::BorderType::Rounded)
+						.border_type(
+							ratatui::widgets::BorderType::Rounded,
+						)
 						.title(Span::styled(
 							title_with_highlight_progress,
 							self.theme.title(true),
@@ -173,8 +223,9 @@ impl DrawableComponent for BlameFilePopup {
 				);
 
 			let mut visible_state = TableState::default();
-			visible_state
-				.select(selected.map(|sel| sel.saturating_sub(offset)));
+			visible_state.select(
+				selected.map(|sel| sel.saturating_sub(offset)),
+			);
 
 			f.render_widget(Clear, area);
 			f.render_stateful_widget(table, area, &mut visible_state);
@@ -206,7 +257,6 @@ impl DrawableComponent for BlameFilePopup {
 			);
 
 			self.table_state.set(table_state);
-			self.current_height.set(area.height.into());
 		}
 
 		Ok(())
@@ -280,6 +330,10 @@ impl Component for BlameFilePopup {
 		event: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.is_visible() {
+			if let Event::Mouse(mouse) = event {
+				return Ok(self.handle_mouse(*mouse));
+			}
+			self.double_click.reset();
 			if let Event::Key(key) = event {
 				if key_match(key, self.key_config.keys.exit_popup) {
 					self.hide_stacked(false);
@@ -323,14 +377,7 @@ impl Component for BlameFilePopup {
 					key,
 					self.key_config.keys.move_right,
 				) {
-					if let Some(commit_id) = self.selected_commit() {
-						self.hide_stacked(true);
-						self.queue.push(InternalEvent::OpenPopup(
-							StackablePopupOpen::InspectCommit(
-								InspectCommitOpen::new(commit_id),
-							),
-						));
-					}
+					self.open_selected_commit();
 				} else if key_match(
 					key,
 					self.key_config.keys.file_history,
@@ -389,7 +436,8 @@ impl BlameFilePopup {
 			open_request: None,
 			table_state: std::cell::Cell::new(TableState::default()),
 			key_config: env.key_config.clone(),
-			current_height: std::cell::Cell::new(0),
+			rows_area: std::cell::Cell::default(),
+			double_click: ui::DoubleClick::default(),
 			app_sender: env.sender_app.clone(),
 			git_sender: env.sender_git.clone(),
 			blame: None,
@@ -459,6 +507,8 @@ impl BlameFilePopup {
 
 	///
 	pub fn open(&mut self, open: BlameFileOpen) -> Result<()> {
+		self.double_click.reset();
+		self.rows_area.set(Rect::ZERO);
 		self.open_request = Some(open.clone());
 		self.params = Some(BlameParams {
 			file_path: open.file_path,
@@ -515,7 +565,7 @@ impl BlameFilePopup {
 					if let Some((
 						previous_blame_params,
 						last_file_blame,
-					)) = async_blame.last()?
+					)) = async_blame.last_arc()?
 					{
 						if previous_blame_params == *params {
 							self.blame = Some(
@@ -538,7 +588,7 @@ impl BlameFilePopup {
 						}
 					}
 
-					async_blame.request(params.clone())?;
+					async_blame.request_arc(params.clone())?;
 				}
 			}
 		}
@@ -565,26 +615,13 @@ impl BlameFilePopup {
 		};
 
 		if let Some(job) = job.take_last() {
-			if let Some(syntax) = job.result() {
-				if syntax.path()
-					== Path::new(unstyled_file_blame.path())
-				{
-					let styled_text = syntax
-						.to_owned_text(self.theme.text(false, false));
-					if let Some(BlameProcess::SyntaxHighlighting {
-						unstyled_file_blame,
-						..
-					}) = self.blame.take()
-					{
-						self.blame = Some(BlameProcess::Result(
-							SyntaxFileBlame {
-								file_blame: unstyled_file_blame
-									.file_blame,
-								styled_text: Some(styled_text),
-							},
-						));
-					}
-				}
+			if Arc::ptr_eq(&job.file, &unstyled_file_blame.file_blame)
+			{
+				self.blame =
+					Some(BlameProcess::Result(SyntaxFileBlame {
+						file_blame: job.file,
+						styled_text: job.styled_text,
+					}));
 			}
 		}
 	}
@@ -634,7 +671,7 @@ impl BlameFilePopup {
 				let lines = file_blame.lines();
 				let start = offset.min(lines.len());
 				let end = end.min(lines.len());
-				let styled_text = file_blame.styled_text.as_ref();
+				let styled_text = file_blame.styled_text.as_deref();
 				lines[start..end]
 					.iter()
 					.enumerate()
@@ -661,28 +698,12 @@ impl BlameFilePopup {
 			return;
 		};
 
-		let Some(params) = &self.params else {
-			return;
-		};
-
-		let lines = unstyled_file_blame.lines();
-		let total_len: usize =
-			lines.iter().map(|l| l.1.len() + 1).sum();
-		let mut joined = String::with_capacity(total_len);
-		for (i, (_, line)) in lines.iter().enumerate() {
-			if i > 0 {
-				joined.push('\n');
-			}
-			joined.push_str(line);
-		}
-		let mut text = tabs_to_spaces(joined);
-		text.push('\n');
-
-		job.spawn(AsyncSyntaxJob::new(
-			text,
-			params.file_path.clone(),
-			self.theme.get_syntax(),
-		));
+		job.spawn(BlameSyntaxJob {
+			file: Arc::clone(&unstyled_file_blame.file_blame),
+			syntax: self.theme.get_syntax(),
+			style: self.theme.text(false, false),
+			styled_text: None,
+		});
 	}
 
 	fn get_line_blame<'a>(
@@ -803,6 +824,7 @@ impl BlameFilePopup {
 		let old_selection = table_state.selected().unwrap_or(0);
 		let max_selection = self.get_max_line_number();
 
+		let page = usize::from(self.rows_area.get().height);
 		let new_selection = match scroll_type {
 			ScrollType::Up => old_selection.saturating_sub(1),
 			ScrollType::Down => {
@@ -810,14 +832,10 @@ impl BlameFilePopup {
 			}
 			ScrollType::Home => 0,
 			ScrollType::End => max_selection,
-			ScrollType::PageUp => old_selection.saturating_sub(
-				self.current_height.get().saturating_sub(2),
-			),
-			ScrollType::PageDown => old_selection
-				.saturating_add(
-					self.current_height.get().saturating_sub(2),
-				)
-				.min(max_selection),
+			ScrollType::PageUp => old_selection.saturating_sub(page),
+			ScrollType::PageDown => {
+				old_selection.saturating_add(page).min(max_selection)
+			}
 		};
 
 		let needs_update = new_selection != old_selection;
@@ -856,6 +874,7 @@ impl BlameFilePopup {
 	}
 
 	pub fn goto_line(&mut self, line_1based: usize) {
+		self.double_click.reset();
 		self.visible = true;
 		let mut table_state = self.table_state.take();
 		let target = line_1based
@@ -863,6 +882,61 @@ impl BlameFilePopup {
 			.clamp(0, self.get_max_line_number());
 		table_state.select(Some(target));
 		self.table_state.set(table_state);
+	}
+
+	fn handle_mouse(&mut self, mouse: MouseEvent) -> EventState {
+		if mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+			self.hide_stacked(false);
+			return EventState::Consumed;
+		}
+		let rows = self.rows_area.get();
+		if !rows.contains(Position::new(mouse.column, mouse.row)) {
+			return EventState::NotConsumed;
+		}
+		match mouse.kind {
+			MouseEventKind::Down(MouseButton::Left) => {
+				let state = self.table_state.get_mut();
+				let index =
+					state.offset() + usize::from(mouse.row - rows.y);
+				if self
+					.blame
+					.as_ref()
+					.and_then(BlameProcess::result)
+					.is_some_and(|result| {
+						index < result.lines().len()
+					}) {
+					state.select(Some(index));
+					if self.double_click.click(mouse) {
+						self.open_selected_commit();
+					}
+				} else {
+					self.double_click.reset();
+				}
+			}
+			MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+				self.double_click.reset();
+				self.move_selection(
+					if mouse.kind == MouseEventKind::ScrollDown {
+						ScrollType::Down
+					} else {
+						ScrollType::Up
+					},
+				);
+			}
+			_ => return EventState::NotConsumed,
+		}
+		EventState::Consumed
+	}
+
+	fn open_selected_commit(&mut self) {
+		if let Some(commit_id) = self.selected_commit() {
+			self.hide_stacked(true);
+			self.queue.push(InternalEvent::OpenPopup(
+				StackablePopupOpen::InspectCommit(
+					InspectCommitOpen::new(commit_id),
+				),
+			));
+		}
 	}
 
 	fn selected_commit(&self) -> Option<CommitId> {
@@ -903,4 +977,111 @@ const fn number_of_digits(number: usize) -> usize {
 	}
 
 	result
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use ratatui::{backend::TestBackend, Terminal};
+
+	fn mouse(kind: MouseEventKind, row: u16) -> Event {
+		Event::Mouse(MouseEvent {
+			kind,
+			column: 10,
+			row,
+			modifiers: crossterm::event::KeyModifiers::NONE,
+		})
+	}
+
+	#[test]
+	fn theme_refresh_shares_blame_and_returns_owned_styled_lines() {
+		let mut env = Environment::test_env();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = BlameFilePopup::new(&env, "blame");
+		let file = Arc::new(FileBlame {
+			commit_id: CommitId::default(),
+			path: "demo.rs".into(),
+			lines: vec![
+				(None, "\tlet x = 1;".into()),
+				(None, String::new()),
+			],
+		});
+		popup.blame = Some(BlameProcess::Result(SyntaxFileBlame {
+			file_blame: Arc::clone(&file),
+			styled_text: None,
+		}));
+		popup.goto_line(2);
+		for _ in 0..2 {
+			popup.refresh_theme();
+			assert!(popup.any_work_pending());
+			assert_eq!(popup.get_rows_slice(100, 0, 2).len(), 2);
+			while popup.any_work_pending() {
+				let note = receiver
+					.recv_timeout(std::time::Duration::from_secs(15))
+					.unwrap();
+				popup
+					.update_async(AsyncNotification::App(note))
+					.unwrap();
+			}
+			let result =
+				popup.blame.as_ref().unwrap().result().unwrap();
+			assert!(Arc::ptr_eq(&file, &result.file_blame));
+			let lines = &result.styled_text.as_ref().unwrap().lines;
+			assert_eq!(lines.len(), 2);
+			assert_eq!(lines[0].to_string(), "  let x = 1;");
+			assert_eq!(popup.get_selection(), Some(1));
+		}
+	}
+
+	#[test]
+	fn double_click_opens_the_visible_commit_and_remembers_its_line()
+	{
+		let env = Environment::test_env();
+		let mut popup = BlameFilePopup::new(&env, "blame");
+		let commit_id = CommitId::default();
+		let mut lines = vec![(None, String::new()); 6];
+		lines[3].0 = Some(BlameHunk {
+			commit_id,
+			author: "author".into(),
+			time: 0,
+			start_line: 3,
+			end_line: 3,
+		});
+		popup.blame = Some(BlameProcess::Result(SyntaxFileBlame {
+			file_blame: Arc::new(FileBlame {
+				commit_id,
+				path: "test".into(),
+				lines,
+			}),
+			styled_text: None,
+		}));
+		popup.open_request = Some(BlameFileOpen {
+			file_path: "test".into(),
+			commit_id: None,
+			selection: None,
+		});
+		popup.goto_line(6);
+		let mut terminal =
+			Terminal::new(TestBackend::new(100, 12)).unwrap();
+		terminal
+			.draw(|f| popup.draw(f, Rect::new(2, 3, 90, 5)).unwrap())
+			.unwrap();
+		let left = MouseEventKind::Down(MouseButton::Left);
+		popup.event(&mouse(left, 3)).unwrap();
+		assert_eq!(popup.get_selection(), Some(5));
+		popup.event(&mouse(MouseEventKind::ScrollUp, 5)).unwrap();
+		assert_eq!(popup.get_selection(), Some(4));
+		popup.event(&mouse(left, 4)).unwrap();
+		assert_eq!(popup.get_selection(), Some(3));
+		assert!(popup.is_visible());
+		popup.event(&mouse(left, 4)).unwrap();
+		assert!(!popup.is_visible());
+		assert!(matches!(env.queue.pop(),
+			Some(InternalEvent::PopupStackPush(StackablePopupOpen::BlameFile(open))) if open.selection == Some(3)
+		));
+		assert!(matches!(env.queue.pop(),
+			Some(InternalEvent::OpenPopup(StackablePopupOpen::InspectCommit(open))) if open.commit_id == commit_id
+		));
+	}
 }

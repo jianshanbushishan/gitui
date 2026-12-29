@@ -10,6 +10,9 @@ use std::path::Path;
 
 use super::{lfs, RepoPath, ShowUntrackedFilesConfig};
 
+#[cfg(windows)]
+mod directory_watch;
+
 ///
 #[derive(Copy, Clone, Hash, PartialEq, Eq, Debug)]
 pub enum StatusItemType {
@@ -161,6 +164,8 @@ pub(crate) struct StatusScanner {
 	repository: Option<git2::Repository>,
 	cached_path: Option<RepoPath>,
 	meta_fingerprint: Option<u64>,
+	#[cfg(windows)]
+	clean_tree: Option<directory_watch::CleanTree>,
 }
 
 fn file_stat_sig(
@@ -175,11 +180,9 @@ fn env_git_fingerprint() -> u64 {
 	let mut hasher = std::collections::hash_map::DefaultHasher::new();
 	let mut environment: Vec<_> = std::env::vars_os()
 		.filter(|(name, _)| {
-			name.as_encoded_bytes()
-				.get(..4)
-				.is_some_and(|prefix| {
-					prefix.eq_ignore_ascii_case(b"GIT_")
-				})
+			name.as_encoded_bytes().get(..4).is_some_and(|prefix| {
+				prefix.eq_ignore_ascii_case(b"GIT_")
+			})
 		})
 		.collect();
 	environment.sort();
@@ -216,12 +219,10 @@ impl StatusScanner {
 		&mut self,
 		path: &RepoPath,
 		config: Option<ShowUntrackedFilesConfig>,
-	) -> Result<(Vec<StatusItem>, Vec<StatusItem>)> {
+	) -> Result<crate::StatusPair> {
 		let result = self.scan_inner(path, config);
 		if result.is_err() {
-			self.repository = None;
-			self.cached_path = None;
-			self.meta_fingerprint = None;
+			*self = Self::default();
 		}
 		result
 	}
@@ -230,7 +231,7 @@ impl StatusScanner {
 		&mut self,
 		path: &RepoPath,
 		config: Option<ShowUntrackedFilesConfig>,
-	) -> Result<(Vec<StatusItem>, Vec<StatusItem>)> {
+	) -> Result<crate::StatusPair> {
 		let env_hash = env_git_fingerprint();
 		let reuse_valid = self.cached_path.as_ref() == Some(path)
 			&& self.repository.as_ref().is_some_and(|r| {
@@ -239,27 +240,89 @@ impl StatusScanner {
 			});
 
 		if !reuse_valid {
+			*self = Self::default();
 			let fresh = repo(path)?;
 			let fp = repo_meta_fingerprint(&fresh, env_hash);
 			self.repository = Some(fresh);
 			self.cached_path = Some(path.clone());
 			self.meta_fingerprint = Some(fp);
 		}
-		// Soft index refresh remains enabled in get_status_split_repo, so external
-		// staging/reset and atomic index replacements are visible on the next scan.
+		// Refresh libgit2's index only when LFS detection needs it.
+		// Native Git opens the current index itself.
 		let cached = self.repository.as_ref().ok_or_else(|| {
 			Error::Generic(
 				"status repository cache unavailable".into(),
 			)
 		})?;
-		// Detection inspects index attributes too. Use the cached index and a
-		// soft refresh so ordinary polling does not reload the full index into
-		// a temporary repository before the actual status scan.
-		if !cached.is_bare() {
-			cached.index()?.read(false)?;
+		let lfs_repo = lfs::is_status_repo(cached)?;
+		#[cfg(windows)]
+		if lfs_repo && cached.workdir().is_some() {
+			return directory_watch::scan(
+				cached,
+				config,
+				&mut self.clean_tree,
+			);
 		}
-		get_status_split_repo(cached, config, lfs::is_repo(cached)?)
+		scan_status_pair(cached, config, |mode| {
+			get_status_split_repo(cached, Some(mode), lfs_repo)
+		})
 	}
+}
+
+fn scan_status_pair(
+	repo: &git2::Repository,
+	config: Option<ShowUntrackedFilesConfig>,
+	query: impl FnOnce(
+		ShowUntrackedFilesConfig,
+	) -> Result<(Vec<StatusItem>, Vec<StatusItem>)>,
+) -> Result<crate::StatusPair> {
+	let config = match config {
+		Some(config) => config,
+		None => untracked_files_config_repo(repo)?,
+	};
+	// Even when untracked files are hidden, count them for remote operations.
+	// Normal mode avoids descending into each untracked directory.
+	let scan_config = if config.include_none() {
+		ShowUntrackedFilesConfig::Normal
+	} else {
+		config
+	};
+	let (staged, mut workdir) = query(scan_config)?;
+	let unchanged = staged.is_empty() && workdir.is_empty();
+	let idle = repo.state() == git2::RepositoryState::Clean;
+	if config.include_none() {
+		workdir.retain(|item| item.status != StatusItemType::New);
+	}
+	Ok(crate::StatusPair {
+		staged: staged.into(),
+		workdir: workdir.into(),
+		can_sync: idle && unchanged,
+		can_stash: idle && !unchanged && repo.head().is_ok(),
+	})
+}
+
+/// Recheck after confirmation or credential entry, before starting a transfer.
+pub fn ensure_clean_for_sync(repo_path: &RepoPath) -> Result<()> {
+	let repo = repo(repo_path)?;
+	if !scan_status_pair(
+		&repo,
+		Some(ShowUntrackedFilesConfig::Normal),
+		|mode| {
+			get_status_split_repo(
+				&repo,
+				Some(mode),
+				lfs::is_repo(&repo)?,
+			)
+		},
+	)?
+	.can_sync
+	{
+		return Err(Error::Generic(
+			"Remote sync requires a clean working tree and index."
+				.into(),
+		));
+	}
+	Ok(())
 }
 
 /// Fetch staged and worktree changes in one repository status walk.
@@ -416,6 +479,14 @@ pub(super) fn get_lfs_status(
 	repo: &git2::Repository,
 	show_untracked: ShowUntrackedFilesConfig,
 ) -> Result<(Vec<StatusItem>, Vec<StatusItem>)> {
+	read_lfs_status(repo, show_untracked, false)
+}
+
+fn read_lfs_status(
+	repo: &git2::Repository,
+	show_untracked: ShowUntrackedFilesConfig,
+	read_only: bool,
+) -> Result<(Vec<StatusItem>, Vec<StatusItem>)> {
 	let untracked = match show_untracked {
 		ShowUntrackedFilesConfig::All => "--untracked-files=all",
 		ShowUntrackedFilesConfig::Normal => {
@@ -423,11 +494,16 @@ pub(super) fn get_lfs_status(
 		}
 		ShowUntrackedFilesConfig::No => "--untracked-files=no",
 	};
-	let output = lfs::git(
-		repo,
-		["status", "--porcelain=v2", "-z", "--renames", untracked],
-		false,
-	)?;
+	let args =
+		["status", "--porcelain=v2", "-z", "--renames", untracked];
+	let output = if read_only {
+		// An optional index.lock would itself invalidate the directory watch.
+		let mut cmd = super::git_cli::command(repo);
+		cmd.env("GIT_OPTIONAL_LOCKS", "0").args(args);
+		super::git_cli::checked(cmd.output()?)?
+	} else {
+		lfs::git(repo, args, false)?
+	};
 	parse_porcelain_status(&output)
 }
 
@@ -583,6 +659,16 @@ mod tests {
 		);
 	}
 
+	fn assert_matches_fresh_scan(
+		scanner: &mut StatusScanner,
+		path: &RepoPath,
+	) {
+		let snapshot = scanner.scan(path, None).unwrap();
+		let (staged, workdir) = get_status_split(path, None).unwrap();
+		assert_eq!(snapshot.staged.as_ref(), staged);
+		assert_eq!(snapshot.workdir.as_ref(), workdir);
+	}
+
 	#[test]
 	fn reused_status_observes_external_index_head_and_config_changes()
 	{
@@ -596,53 +682,57 @@ mod tests {
 		let branch_name =
 			external.head().unwrap().name().unwrap().to_owned();
 		let mut scanner = StatusScanner::default();
-		assert_eq!(
-			scanner.scan(&path, None).unwrap(),
-			get_status_split(&path, None).unwrap()
-		);
+		assert_matches_fresh_scan(&mut scanner, &path);
 		let initial_identity = scanner.meta_fingerprint;
 		fs::write(root.join("tracked.txt"), "changed content\n")
 			.unwrap();
 		stage_add_file(&path, Path::new("tracked.txt")).unwrap();
-		assert_eq!(
-			scanner.scan(&path, None).unwrap(),
-			get_status_split(&path, None).unwrap()
-		);
+		assert_matches_fresh_scan(&mut scanner, &path);
 		assert_eq!(scanner.meta_fingerprint, initial_identity);
-		assert_eq!(scanner.scan(&path, None).unwrap().0.len(), 1);
+		assert_eq!(
+			scanner.scan(&path, None).unwrap().staged.len(),
+			1
+		);
 		commit(&path, "external commit").unwrap();
-		assert!(scanner.scan(&path, None).unwrap().0.is_empty());
+		assert!(scanner.scan(&path, None).unwrap().staged.is_empty());
 		assert_ne!(scanner.meta_fingerprint, initial_identity);
 		external.set_head_detached(initial_head).unwrap();
+		assert_matches_fresh_scan(&mut scanner, &path);
 		assert_eq!(
-			scanner.scan(&path, None).unwrap(),
-			get_status_split(&path, None).unwrap()
+			scanner.scan(&path, None).unwrap().staged.len(),
+			1
 		);
-		assert_eq!(scanner.scan(&path, None).unwrap().0.len(), 1);
 		external.set_head(&branch_name).unwrap();
-		assert!(scanner.scan(&path, None).unwrap().0.is_empty());
+		assert!(scanner.scan(&path, None).unwrap().staged.is_empty());
 		fs::write(root.join("untracked.txt"), "new").unwrap();
-		assert_eq!(scanner.scan(&path, None).unwrap().1.len(), 1);
+		assert_eq!(
+			scanner.scan(&path, None).unwrap().workdir.len(),
+			1
+		);
 		external
 			.config()
 			.unwrap()
 			.set_str("status.showUntrackedFiles", "no")
 			.unwrap();
-		assert!(scanner.scan(&path, None).unwrap().1.is_empty());
+		let hidden = scanner.scan(&path, None).unwrap();
+		assert!(hidden.workdir.is_empty());
+		assert!(!hidden.can_sync);
+		assert!(hidden.can_stash);
+		assert!(ensure_clean_for_sync(&path).is_err());
 		external
 			.config()
 			.unwrap()
 			.set_str("status.showUntrackedFiles", "all")
 			.unwrap();
-		assert_eq!(scanner.scan(&path, None).unwrap().1.len(), 1);
+		assert_eq!(
+			scanner.scan(&path, None).unwrap().workdir.len(),
+			1
+		);
 		let missing: RepoPath =
 			root.join("missing-repository").into();
 		assert!(scanner.scan(&missing, None).is_err());
 		assert!(scanner.repository.is_none());
-		assert_eq!(
-			scanner.scan(&path, None).unwrap(),
-			get_status_split(&path, None).unwrap()
-		);
+		assert_matches_fresh_scan(&mut scanner, &path);
 	}
 
 	#[test]
@@ -655,20 +745,20 @@ mod tests {
 		};
 		let mut scanner = StatusScanner::default();
 		fs::write(workdir.path().join("new.txt"), "new").unwrap();
-		assert_eq!(scanner.scan(&path, None).unwrap().1.len(), 1);
+		assert_eq!(
+			scanner.scan(&path, None).unwrap().workdir.len(),
+			1
+		);
 		fs::write(workdir.path().join(".gitignore"), "new.txt\n")
 			.unwrap();
+		assert_matches_fresh_scan(&mut scanner, &path);
 		assert_eq!(
-			scanner.scan(&path, None).unwrap(),
-			get_status_split(&path, None).unwrap()
-		);
-		assert_eq!(
-			scanner.scan(&path, None).unwrap().1[0].path,
+			scanner.scan(&path, None).unwrap().workdir[0].path,
 			".gitignore"
 		);
 		fs::remove_file(workdir.path().join(".gitignore")).unwrap();
 		assert_eq!(
-			scanner.scan(&path, None).unwrap().1[0].path,
+			scanner.scan(&path, None).unwrap().workdir[0].path,
 			"new.txt"
 		);
 	}

@@ -21,6 +21,7 @@ impl BranchName {
 
 	///
 	pub fn lookup(&mut self) -> Result<String> {
+		self.last_result = None;
 		let repo = sync::repo(&self.repo.borrow())?;
 		let branch_name = get_branch_name_repo(&repo)?;
 		self.last_result = Some(branch_name.clone());

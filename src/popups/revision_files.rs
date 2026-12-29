@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use asyncgit::sync::CommitId;
-use crossterm::event::Event;
+use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui::{layout::Rect, widgets::Clear, Frame};
 use std::path::Path;
 
@@ -147,10 +147,22 @@ impl Component for RevisionFilesPopup {
 		event: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.is_visible() {
-			if let Event::Key(key) = event {
-				if key_match(key, self.key_config.keys.exit_popup) {
-					self.hide_stacked(false);
+			if self.files.has_popup() {
+				return self.files.event(event);
+			}
+			let close = match event {
+				Event::Key(key) => {
+					key_match(key, self.key_config.keys.exit_popup)
 				}
+				Event::Mouse(mouse) => {
+					mouse.kind
+						== MouseEventKind::Down(MouseButton::Right)
+				}
+				_ => false,
+			};
+			if close {
+				self.hide_stacked(false);
+				return Ok(EventState::Consumed);
 			}
 
 			let res = self.files.event(event)?;
@@ -159,7 +171,6 @@ impl Component for RevisionFilesPopup {
 			{
 				self.hide_stacked(true);
 			}
-
 			return Ok(res);
 		}
 
@@ -172,11 +183,37 @@ impl Component for RevisionFilesPopup {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		self.files.hide();
 	}
 
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
+		self.files.show()
+	}
+}
 
-		Ok(())
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crossterm::event::{KeyModifiers, MouseEvent};
+
+	#[test]
+	fn right_click_returns_to_previous_popup() {
+		let env = Environment::test_env();
+		let mut popup = RevisionFilesPopup::new(&env);
+		popup.show().unwrap();
+		let back = Event::Mouse(MouseEvent {
+			kind: MouseEventKind::Down(MouseButton::Right),
+			column: 10,
+			row: 5,
+			modifiers: KeyModifiers::NONE,
+		});
+		assert!(popup.event(&back).unwrap().is_consumed());
+		assert!(!popup.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::PopupStackPop)
+		));
+		assert!(!popup.event(&back).unwrap().is_consumed());
 	}
 }

@@ -8,13 +8,15 @@ use crate::{
 	queue::{InternalEvent, Queue},
 	strings::{self, popup_commit_sha_invalid},
 	ui::{self, style::SharedTheme},
+	AsyncAppNotification,
 };
 use anyhow::Result;
+use asyncgit::asyncjob::{AsyncJob, AsyncSingleJob, RunParams};
 use asyncgit::sync::{
-	CommitId, LogFilterSearchOptions, RepoPathRef, SearchFields,
-	SearchOptions,
+	CommitId, LogFilterSearchOptions, RepoPath, RepoPathRef,
+	SearchFields, SearchOptions,
 };
-use crossterm::event::Event;
+use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui::{
 	layout::{
 		Alignment, Constraint, Direction, Layout, Margin, Rect,
@@ -23,10 +25,12 @@ use ratatui::{
 	widgets::{Block, Borders, Paragraph},
 	Frame,
 };
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
 	EnterText,
 	FuzzyOption,
@@ -44,12 +48,46 @@ enum PopupMode {
 	JumpCommitSha,
 }
 
+#[derive(Clone)]
+struct ResolveRevision {
+	repo: RepoPath,
+	revision: String,
+	generation: u64,
+	id: Option<CommitId>,
+}
+
+impl AsyncJob for ResolveRevision {
+	type Notification = AsyncAppNotification;
+	type Progress = ();
+
+	fn run(
+		&mut self,
+		_: RunParams<Self::Notification, ()>,
+	) -> asyncgit::Result<Self::Notification> {
+		self.id =
+			CommitId::from_revision(&self.repo, &self.revision).ok();
+		Ok(AsyncAppNotification::RevisionResolved)
+	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RevisionLookup {
+	Idle,
+	Validating,
+	ConfirmWhenReady,
+}
+
 pub struct LogSearchPopup {
+	resolver: AsyncSingleJob<ResolveRevision>,
+	revision: String,
+	generation: u64,
+	lookup: RevisionLookup,
 	repo: RepoPathRef,
 	queue: Queue,
 	visible: bool,
 	mode: PopupMode,
 	selection: Selection,
+	option_area: Cell<Rect>,
 	key_config: SharedKeyConfig,
 	find_text: TextInputComponent,
 	options: (SearchFields, SearchOptions),
@@ -73,6 +111,10 @@ impl LogSearchPopup {
 
 		Self {
 			repo: env.repo.clone(),
+			resolver: AsyncSingleJob::new(env.sender_app.clone()),
+			revision: String::new(),
+			generation: 0,
+			lookup: RevisionLookup::Idle,
 			queue: env.queue.clone(),
 			visible: false,
 			mode: PopupMode::Search,
@@ -89,6 +131,7 @@ impl LogSearchPopup {
 			theme: env.theme.clone(),
 			find_text,
 			selection: Selection::EnterText,
+			option_area: Cell::default(),
 			jump_commit_id: None,
 			file_history: false,
 			previous_filter_results: None,
@@ -130,8 +173,9 @@ impl LogSearchPopup {
 		self.set_mode(&PopupMode::Search);
 		if !self.last_query.is_empty() {
 			self.find_text.set_text(self.last_query.clone());
-			let end_col = u16::try_from(self.last_query.chars().count())
-				.unwrap_or(u16::MAX);
+			let end_col =
+				u16::try_from(self.last_query.chars().count())
+					.unwrap_or(u16::MAX);
 			self.find_text.set_cursor(0, end_col);
 		}
 
@@ -139,6 +183,7 @@ impl LogSearchPopup {
 	}
 
 	fn set_mode(&mut self, mode: &PopupMode) {
+		self.cancel_revision();
 		self.find_text.set_text(String::new());
 
 		match mode {
@@ -226,138 +271,120 @@ impl LogSearchPopup {
 		}
 	}
 
+	fn cancel_revision(&mut self) {
+		self.resolver.cancel();
+		self.generation = self.generation.wrapping_add(1);
+		self.revision.clear();
+		self.lookup = RevisionLookup::Idle;
+	}
+
 	fn validate_commit_sha(&mut self) {
-		let path = self.repo.borrow();
-		if let Ok(commit_id) = CommitId::from_revision(
-			&path,
-			self.find_text.get_text().trim(),
-		) {
-			self.jump_commit_id = Some(commit_id);
-		} else {
-			self.jump_commit_id = None;
+		let revision = self.find_text.get_text().trim();
+		// Cursor keys are consumed by the editor too.
+		if revision == self.revision {
+			return;
+		}
+		let revision = revision.to_owned();
+		self.cancel_revision();
+		self.jump_commit_id = None;
+		if !revision.is_empty() {
+			self.revision.clone_from(&revision);
+			self.lookup = RevisionLookup::Validating;
+			self.resolver.spawn(ResolveRevision {
+				repo: self.repo.borrow().clone(),
+				revision,
+				generation: self.generation,
+				id: None,
+			});
 		}
 	}
 
-	#[allow(clippy::too_many_lines)]
-	fn get_text_options(&self) -> Vec<Line<'_>> {
-		let x_summary =
-			if self.options.0.contains(SearchFields::MESSAGE_SUMMARY)
-			{
-				"X"
-			} else {
-				" "
-			};
-
-		let x_body =
-			if self.options.0.contains(SearchFields::MESSAGE_BODY) {
-				"X"
-			} else {
-				" "
-			};
-
-		let x_files =
-			if self.options.0.contains(SearchFields::FILENAMES) {
-				"X"
-			} else {
-				" "
-			};
-
-		let x_authors =
-			if self.options.0.contains(SearchFields::AUTHORS) {
-				"X"
-			} else {
-				" "
-			};
-
-		let x_commit_hash =
-			if self.options.0.contains(SearchFields::COMMIT_HASHES) {
-				"X"
-			} else {
-				" "
-			};
-
-		let x_opt_fuzzy =
-			if self.options.1.contains(SearchOptions::FUZZY_SEARCH) {
-				"X"
-			} else {
-				" "
-			};
-
-		let x_opt_casesensitive =
-			if self.options.1.contains(SearchOptions::CASE_SENSITIVE)
-			{
-				"X"
-			} else {
-				" "
-			};
-		let x_filter_results =
-			if self.options.1.contains(SearchOptions::FILTER_RESULTS)
-			{
-				"X"
-			} else {
-				" "
-			};
-
-		let opt_line = |checked: &str, label: &str, selected: bool| {
-			let prefix = if selected { "> " } else { "  " };
-			Line::from(vec![Span::styled(
-				format!("{prefix}[{checked}] {label}"),
-				self.theme.text(true, selected),
-			)])
+	pub fn finish_revision(&mut self) {
+		let Some(job) = self.resolver.take_last() else {
+			return;
 		};
-
-		let mut lines = vec![
-			opt_line(
-				x_opt_fuzzy,
-				"fuzzy search",
-				matches!(self.selection, Selection::FuzzyOption),
-			),
-			opt_line(
-				x_opt_casesensitive,
-				"case sensitive",
-				matches!(self.selection, Selection::CaseOption),
-			),
-			opt_line(
-				x_filter_results,
-				"filter results",
-				matches!(
-					self.selection,
-					Selection::FilterResultsOption
-				),
-			),
-			opt_line(
-				x_summary,
-				"summary",
-				matches!(self.selection, Selection::SummarySearch),
-			),
-			opt_line(
-				x_body,
-				"message body",
-				matches!(
-					self.selection,
-					Selection::MessageBodySearch
-				),
-			),
-			opt_line(
-				x_files,
-				"committed files",
-				matches!(self.selection, Selection::FilenameSearch),
-			),
-			opt_line(
-				x_authors,
-				"authors",
-				matches!(self.selection, Selection::AuthorsSearch),
-			),
-			opt_line(
-				x_commit_hash,
-				"commit hash",
-				matches!(self.selection, Selection::CommitHashSearch),
-			),
-		];
-		if self.file_history {
-			lines.remove(2);
+		if self.generation != job.generation
+			|| self.lookup == RevisionLookup::Idle
+		{
+			return;
 		}
-		lines
+		let confirm = self.lookup == RevisionLookup::ConfirmWhenReady;
+		self.lookup = RevisionLookup::Idle;
+		if job.repo != *self.repo.borrow() {
+			return;
+		}
+		self.jump_commit_id = job.id;
+		if confirm && self.is_valid() {
+			self.execute_confirm();
+		}
+	}
+
+	/// Draw, keyboard navigation and hit-testing share the visible order.
+	fn visible_options(
+		&self,
+	) -> impl Iterator<Item = (Selection, &'static str, bool)> {
+		let (fields, options) = self.options;
+		let history = self.file_history;
+		[
+			(
+				Selection::FuzzyOption,
+				"fuzzy search",
+				options.contains(SearchOptions::FUZZY_SEARCH),
+			),
+			(
+				Selection::CaseOption,
+				"case sensitive",
+				options.contains(SearchOptions::CASE_SENSITIVE),
+			),
+			(
+				Selection::FilterResultsOption,
+				"filter results",
+				options.contains(SearchOptions::FILTER_RESULTS),
+			),
+			(
+				Selection::SummarySearch,
+				"summary",
+				fields.contains(SearchFields::MESSAGE_SUMMARY),
+			),
+			(
+				Selection::MessageBodySearch,
+				"message body",
+				fields.contains(SearchFields::MESSAGE_BODY),
+			),
+			(
+				Selection::FilenameSearch,
+				"committed files",
+				fields.contains(SearchFields::FILENAMES),
+			),
+			(
+				Selection::AuthorsSearch,
+				"authors",
+				fields.contains(SearchFields::AUTHORS),
+			),
+			(
+				Selection::CommitHashSearch,
+				"commit hash",
+				fields.contains(SearchFields::COMMIT_HASHES),
+			),
+		]
+		.into_iter()
+		.filter(move |(item, _, _)| {
+			!history || *item != Selection::FilterResultsOption
+		})
+	}
+
+	fn get_text_options(&self) -> Vec<Line<'_>> {
+		self.visible_options()
+			.map(|(item, label, checked)| {
+				let selected = self.selection == item;
+				let prefix = if selected { "> " } else { "  " };
+				let mark = if checked { "X" } else { " " };
+				Line::from(Span::styled(
+					format!("{prefix}[{mark}] {label}"),
+					self.theme.text(true, selected),
+				))
+			})
+			.collect()
 	}
 
 	const fn option_selected(&self) -> bool {
@@ -420,65 +447,25 @@ impl LogSearchPopup {
 		}
 	}
 
-	fn move_selection(&mut self, arg: bool) {
-		if arg {
-			//up
-			self.selection = match self.selection {
-				Selection::EnterText => Selection::CommitHashSearch,
-				Selection::FuzzyOption => Selection::EnterText,
-				Selection::CaseOption => Selection::FuzzyOption,
-				Selection::FilterResultsOption => {
-					Selection::CaseOption
-				}
-				Selection::SummarySearch => {
-					Selection::FilterResultsOption
-				}
-				Selection::MessageBodySearch => {
-					Selection::SummarySearch
-				}
-				Selection::FilenameSearch => {
-					Selection::MessageBodySearch
-				}
-				Selection::AuthorsSearch => Selection::FilenameSearch,
-				Selection::CommitHashSearch => {
-					Selection::AuthorsSearch
-				}
-			};
-		} else {
-			self.selection = match self.selection {
-				Selection::EnterText => Selection::FuzzyOption,
-				Selection::FuzzyOption => Selection::CaseOption,
-				Selection::CaseOption => {
-					Selection::FilterResultsOption
-				}
-				Selection::FilterResultsOption => {
-					Selection::SummarySearch
-				}
-				Selection::SummarySearch => {
-					Selection::MessageBodySearch
-				}
-				Selection::MessageBodySearch => {
-					Selection::FilenameSearch
-				}
-				Selection::FilenameSearch => Selection::AuthorsSearch,
-				Selection::AuthorsSearch => {
-					Selection::CommitHashSearch
-				}
-				Selection::CommitHashSearch => Selection::EnterText,
-			};
-		}
-		if self.file_history
-			&& matches!(
-				self.selection,
-				Selection::FilterResultsOption
-			) {
-			self.selection = if arg {
-				Selection::CaseOption
-			} else {
-				Selection::SummarySearch
-			};
-		}
+	fn move_selection(&mut self, up: bool) {
+		let entries = || {
+			std::iter::once(Selection::EnterText).chain(
+				self.visible_options().map(|(item, _, _)| item),
+			)
+		};
+		let count = entries().count();
+		let current = entries()
+			.position(|item| item == self.selection)
+			.unwrap_or_default();
+		let next = if up { current + count - 1 } else { current + 1 };
+		let item = entries()
+			.nth(next % count)
+			.unwrap_or(Selection::EnterText);
+		self.select(item);
+	}
 
+	fn select(&mut self, item: Selection) {
+		self.selection = item;
 		self.find_text
 			.enabled(matches!(self.selection, Selection::EnterText));
 		if matches!(self.selection, Selection::EnterText) {
@@ -527,6 +514,10 @@ impl LogSearchPopup {
 			}));
 
 		self.find_text.draw(f, chunks[0])?;
+		let mut rows = chunks[1];
+		rows.y = rows.y.saturating_add(1);
+		rows.height = rows.height.saturating_sub(1);
+		self.option_area.set(rows);
 
 		f.render_widget(
 			Paragraph::new(self.get_text_options())
@@ -547,7 +538,8 @@ impl LogSearchPopup {
 		f: &mut Frame,
 		area: Rect,
 	) -> Result<()> {
-		let show_invalid = !self.is_valid()
+		let show_invalid = self.lookup == RevisionLookup::Idle
+			&& !self.is_valid()
 			&& !self.find_text.get_text().trim().is_empty();
 		let height = if show_invalid { 4 } else { 3 };
 		let area = ui::responsive_popup_rect(
@@ -655,10 +647,12 @@ impl LogSearchPopup {
 		if let Event::Key(key) = &event {
 			if key_match(key, self.key_config.keys.exit_popup) {
 				self.set_mode(&PopupMode::Search);
-			} else if key_match(key, self.key_config.keys.enter)
-				&& self.is_valid()
-			{
-				self.execute_confirm();
+			} else if key_match(key, self.key_config.keys.enter) {
+				if self.lookup != RevisionLookup::Idle {
+					self.lookup = RevisionLookup::ConfirmWhenReady;
+				} else if self.is_valid() {
+					self.execute_confirm();
+				}
 			} else if self.find_text.event(event)?.is_consumed() {
 				self.validate_commit_sha();
 				self.find_text.enabled(
@@ -742,7 +736,8 @@ impl Component for LogSearchPopup {
 
 			out.push(CommandInfo::new(
 				strings::commands::confirm_action(&self.key_config),
-				self.is_valid(),
+				self.is_valid()
+					|| self.lookup != RevisionLookup::Idle,
 				self.visible,
 			));
 		}
@@ -756,6 +751,49 @@ impl Component for LogSearchPopup {
 	) -> Result<EventState> {
 		if !self.is_visible() {
 			return Ok(EventState::NotConsumed);
+		}
+
+		if let Event::Mouse(mouse) = event {
+			let pos = (mouse.column, mouse.row).into();
+			let rows = self.option_area.get();
+			match mouse.kind {
+				MouseEventKind::Down(MouseButton::Right) => {
+					match self.mode {
+						PopupMode::Search => self.hide(),
+						PopupMode::JumpCommitSha => {
+							self.set_mode(&PopupMode::Search);
+						}
+					}
+				}
+				MouseEventKind::Down(MouseButton::Left)
+					if self.find_text.get_area().contains(pos) =>
+				{
+					self.select(Selection::EnterText);
+				}
+				MouseEventKind::Down(MouseButton::Left)
+					if matches!(self.mode, PopupMode::Search)
+						&& rows.contains(pos) =>
+				{
+					if let Some((item, _, _)) = self
+						.visible_options()
+						.nth(usize::from(mouse.row - rows.y))
+					{
+						self.select(item);
+						self.toggle_option();
+					}
+				}
+				MouseEventKind::ScrollUp
+				| MouseEventKind::ScrollDown
+					if matches!(self.mode, PopupMode::Search)
+						&& rows.contains(pos) =>
+				{
+					self.move_selection(
+						mouse.kind == MouseEventKind::ScrollUp,
+					);
+				}
+				_ => return Ok(EventState::NotConsumed),
+			}
+			return Ok(EventState::Consumed);
 		}
 
 		match self.mode {
@@ -777,6 +815,7 @@ impl Component for LogSearchPopup {
 	}
 
 	fn hide(&mut self) {
+		self.cancel_revision();
 		self.visible = false;
 	}
 
@@ -793,6 +832,53 @@ mod tests {
 	use crate::queue::InternalEvent;
 	use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 	use ratatui::{backend::TestBackend, Terminal};
+
+	#[test]
+	fn mouse_toggles_the_visible_search_option_and_restores_input() {
+		let mut popup = LogSearchPopup::new(&Environment::test_env());
+		let mut terminal =
+			Terminal::new(TestBackend::new(80, 22)).unwrap();
+		let left = MouseEventKind::Down(MouseButton::Left);
+		for history in [false, true] {
+			if history {
+				popup.open_for_file_history().unwrap();
+			} else {
+				popup.open().unwrap();
+			}
+			terminal
+				.draw(|f| popup.draw(f, f.area()).unwrap())
+				.unwrap();
+			let rows = popup.option_area.get();
+			popup
+				.event(&crate::ui::mouse_event(
+					left,
+					rows.x + 3,
+					rows.y + 2,
+				))
+				.unwrap();
+			assert!(!popup.is_input_mode());
+			assert_eq!(
+				popup
+					.options
+					.1
+					.contains(SearchOptions::FILTER_RESULTS),
+				history
+			);
+			assert_eq!(
+				popup
+					.options
+					.0
+					.contains(SearchFields::MESSAGE_SUMMARY),
+				!history
+			);
+			let text = popup.find_text.get_area();
+			popup
+				.event(&crate::ui::mouse_event(left, text.x, text.y))
+				.unwrap();
+			assert!(popup.is_input_mode());
+			popup.hide();
+		}
+	}
 
 	#[test]
 	fn search_cursor_blinks_only_while_editable() {
@@ -929,6 +1015,50 @@ mod tests {
 	}
 
 	#[test]
+	fn jump_waits_for_the_current_revision_and_respects_escape() {
+		let (dir, repo) = git2_testing::repo_init();
+		let head = repo.head().unwrap().target().unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (tx, rx) = crossbeam_channel::unbounded();
+		env.sender_app = tx;
+		let mut popup = LogSearchPopup::new(&env);
+		popup.open().unwrap();
+		popup.set_mode(&PopupMode::JumpCommitSha);
+		let enter = Event::Key((&env.key_config.keys.enter).into());
+		popup.find_text.set_text("HEAD".into());
+		popup.validate_commit_sha();
+		popup.event(&enter).unwrap();
+		assert!(popup.lookup == RevisionLookup::ConfirmWhenReady);
+		// Leave a completed reply in the queue until after Escape. If the
+		// job hadn't started yet, cancel() could simply remove it.
+		rx.recv_timeout(Duration::from_secs(5)).unwrap();
+		popup
+			.event(&Event::Key(
+				(&env.key_config.keys.exit_popup).into(),
+			))
+			.unwrap();
+		popup.finish_revision();
+		assert!(env.queue.pop().is_none());
+		assert!(popup.visible);
+
+		popup.set_mode(&PopupMode::JumpCommitSha);
+		popup.find_text.set_text("badref".into());
+		popup.validate_commit_sha();
+		popup.find_text.set_text("HEAD".into());
+		popup.validate_commit_sha();
+		popup.event(&enter).unwrap();
+		while popup.lookup != RevisionLookup::Idle {
+			rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			popup.finish_revision();
+		}
+		assert!(!popup.visible);
+		assert!(
+			matches!(env.queue.pop(), Some(InternalEvent::SelectCommitInRevlog(id)) if id == head.into())
+		);
+	}
+
+	#[test]
 	fn invalid_sha_does_not_overwrite_bottom_border() {
 		let env = Environment::test_env();
 		let mut popup = LogSearchPopup::new(&env);
@@ -939,9 +1069,7 @@ mod tests {
 			ratatui::backend::TestBackend::new(80, 20),
 		)
 		.unwrap();
-		terminal
-			.draw(|f| popup.draw(f, f.area()).unwrap())
-			.unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
 		let rendered = terminal.backend().to_string();
 		assert!(rendered.contains(popup_commit_sha_invalid()));
 		assert!(rendered.contains("╰────────"));

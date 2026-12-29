@@ -133,6 +133,11 @@ impl PullFixture {
 	}
 
 	fn fetch(&self) {
+		let error = self.fetch_error();
+		assert!(error.is_empty(), "{error}");
+	}
+
+	fn fetch_error(&self) -> String {
 		let (tx, rx) = crossbeam_channel::unbounded();
 		let pull = AsyncPull::new(self.repo.clone(), &tx);
 		drop(tx);
@@ -159,7 +164,7 @@ impl PullFixture {
 				}
 			}
 		}
-		assert!(error.is_empty(), "{error}");
+		error
 	}
 
 	fn fast_forward(&self) -> asyncgit::Result<()> {
@@ -215,12 +220,12 @@ fn pull_hydrates_added_and_changed_assets() {
 	fixture.assert_unhydrated(UNCHANGED);
 	fixture.assert_unhydrated(CHANGED);
 	let old_pointer = fixture.index_pointer(CHANGED);
-	fs::write(fixture.receiver.join(NOTES), local_notes).unwrap();
 
 	fixture
 		.commit_upstream(&[(CHANGED, updated), (added, new_asset)]);
 	fixture.push();
 	fixture.fetch();
+	fs::write(fixture.receiver.join(NOTES), local_notes).unwrap();
 	fixture.fast_forward().unwrap();
 
 	fixture.assert_at_upstream();
@@ -298,10 +303,10 @@ fn pull_reports_missing_object_after_advancing_branch() {
 	};
 	let old_pointer = fixture.index_pointer(CHANGED);
 	let local_notes = b"local notes\n";
-	fs::write(fixture.receiver.join(NOTES), local_notes).unwrap();
 	fixture.commit_upstream(&[(CHANGED, b"unpublished\0asset")]);
 	git(&fixture.sender, &["push", "--no-verify", "origin", "main"]);
 	fixture.fetch();
+	fs::write(fixture.receiver.join(NOTES), local_notes).unwrap();
 
 	let error = fixture.fast_forward().unwrap_err().to_string();
 	assert!(
@@ -345,11 +350,23 @@ fn pull_refuses_to_overwrite_local_lfs_edits() {
 	let old_head = fixture.head();
 	let old_pointer = fixture.index_pointer(CHANGED);
 	let local_content = b"local\0edits";
-	fs::write(fixture.receiver.join(CHANGED), local_content).unwrap();
 
 	fixture.commit_upstream(&[(CHANGED, b"updated\0asset")]);
 	fixture.push();
+	// Dirty LFS content blocks the transfer before even the remote ref moves.
+	fs::write(fixture.receiver.join(CHANGED), local_content).unwrap();
+	let error = fixture.fetch_error();
+	assert!(error.contains("clean working tree"), "{error}");
+	assert_eq!(
+		git(&fixture.receiver, &["rev-parse", "origin/main"]),
+		old_head
+	);
+	assert_eq!(fixture.worktree(CHANGED), local_content);
+
+	// Also cover edits made between a successful fetch and checkout.
+	fs::write(fixture.receiver.join(CHANGED), &old_pointer).unwrap();
 	fixture.fetch();
+	fs::write(fixture.receiver.join(CHANGED), local_content).unwrap();
 
 	assert!(fixture.fast_forward().is_err());
 	assert_eq!(fixture.head(), old_head);

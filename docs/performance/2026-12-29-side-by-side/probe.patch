@@ -1,0 +1,412 @@
+diff --git a/src/components/diff.rs b/src/components/diff.rs
+--- a/src/components/diff.rs
++++ b/src/components/diff.rs
+@@ -1565,3 +1565,289 @@
+ 		assert!(!text.contains("+let b = 3;"));
+ 	}
+ }
++
++#[cfg(test)]
++mod sbs_probe {
++	use super::*;
++	use crate::components::diff_model::{REVIEW_ASCII, REVIEW_PLAIN};
++	use asyncgit::{sync::diff::Hunk, DiffLine};
++	use ratatui::{backend::TestBackend, Terminal};
++	use std::{
++		hint::black_box as bb, sync::atomic::Ordering::Relaxed,
++		time::Instant,
++	};
++	fn sample(n: usize, len: usize) -> Arc<FileDiff> {
++		let lines = (1..=n)
++			.map(|i| {
++				let mut s = format!(
++					"    let item_{i} = calc(input, {i}); // "
++				);
++				if len > 0 {
++					s.push_str(&"abcdefghijklmnop".repeat(len / 16));
++					s.truncate(len);
++				}
++				DiffLine {
++					content: s.into(),
++					line_type: DiffLineType::Add,
++					position: DiffLinePosition {
++						old_lineno: None,
++						new_lineno: Some(i as u32),
++					},
++				}
++			})
++			.collect();
++		Arc::new(FileDiff {
++			hunks: vec![Hunk {
++				header_hash: 0,
++				lines,
++			}],
++			lines: n,
++			..Default::default()
++		})
++	}
++	fn run(name: &str, n: usize, mut f: impl FnMut(usize)) {
++		f(0);
++		let mut t = Vec::new();
++		for k in 0..11 {
++			let start = Instant::now();
++			for i in 0..n {
++				f(bb(k * n + i));
++			}
++			t.push(start.elapsed().as_secs_f64() * 1e6 / n as f64);
++		}
++		t.sort_by(f64::total_cmp);
++		println!(
++			"PROBE {name} us/op median={:.4} min={:.4} max={:.4}",
++			t[5], t[0], t[10]
++		);
++	}
++	#[test]
++	fn review() {
++		let env = Environment::test_env();
++		let theme = ui::style::Theme::default();
++		for n in [200, 4000, 4001] {
++			let data = sample(n, 0);
++			for plain in [false, true] {
++				REVIEW_PLAIN.store(plain, Relaxed);
++				run(
++					&format!("build_drop n={n} plain={plain}"),
++					1,
++					|_| {
++						bb(DiffModel::build(
++							"a.rs",
++							bb(&data),
++							&theme,
++						));
++					},
++				);
++			}
++		}
++		REVIEW_PLAIN.store(false, Relaxed);
++		let mut c = DiffComponent::new(&env, false);
++		c.focus(true);
++		let data = sample(100000, 0);
++		let same = Arc::new((*data).clone());
++		c.update(
++			"big.rs".into(),
++			false,
++			data.clone(),
++			DiffType::WorkDir,
++		);
++		run("update_new_arc", 3, |_| {
++			c.update(
++				"big.rs".into(),
++				false,
++				bb(&same).clone(),
++				DiffType::WorkDir,
++			)
++		});
++		run("update_reuse_arc", 50000, |_| {
++			c.update(
++				"big.rs".into(),
++				false,
++				bb(&data).clone(),
++				DiffType::WorkDir,
++			)
++		});
++		run("goto_linear", 10, |i| {
++			c.goto_line((i * 7919 % 100000 + 1) as u32);
++			bb(c.selection.get_end());
++		});
++		let build_idx = |c: &DiffComponent| {
++			let m = c.model.as_ref().unwrap();
++			let mut idx: Vec<_> = (0..m.sbs.len())
++				.filter_map(|i| {
++					m.sbs_preferred_lineno(i).map(|ln| (ln, i))
++				})
++				.collect();
++			idx.sort_unstable();
++			idx.dedup_by_key(|p| p.0);
++			idx
++		};
++		run("build_index", 5, |_| {
++			bb(build_idx(&c));
++		});
++		let ix = build_idx(&c);
++		run("goto_binary", 20000, |i| {
++			let ln = (i * 7919 % 100000 + 1) as u32;
++			let p = ix.partition_point(|e| e.0 < ln);
++			let (_, r) = ix
++				[p.saturating_sub(1)..(p + 1).min(ix.len())]
++				.iter()
++				.min_by_key(|(l, j)| (l.abs_diff(ln), *j))
++				.unwrap();
++			c.update_selection(*r);
++			bb(c.selection.get_end());
++		});
++		for (len, off) in [(80, 0), (65536, 0), (65536, 60000)] {
++			let data = sample(60, len);
++			c.clear(false);
++			c.update(
++				"long.txt".into(),
++				false,
++				data,
++				DiffType::WorkDir,
++			);
++			let mut t =
++				Terminal::new(TestBackend::new(160, 32)).unwrap();
++			t.draw(|f| c.draw(f, f.area()).unwrap()).unwrap();
++			for _ in 0..off {
++				c.horizontal_scroll
++					.move_right(HorizontalScrollType::Right);
++			}
++			assert_eq!(c.horizontal_scroll.get_right(), off);
++			for fast in [false, true] {
++				REVIEW_ASCII.store(fast, Relaxed);
++				let m = c.model.as_ref().unwrap();
++				run(
++					&format!(
++						"rows30 len={len} off={off} fast={fast}"
++					),
++					if fast || len == 80 { 200 } else { 1 },
++					|k| {
++						for j in 0..30 {
++							bb(m.render_sbs_row(
++								j + k % 2,
++								158,
++								false,
++								false,
++								off,
++								&theme,
++								None,
++							));
++						}
++					},
++				);
++				run(
++					&format!("frame len={len} off={off} fast={fast}"),
++					if fast || len == 80 { 30 } else { 1 },
++					|k| {
++						c.update_selection(if k % 2 == 0 {
++							0
++						} else {
++							30
++						});
++						t.draw(|f| c.draw(f, f.area()).unwrap())
++							.unwrap();
++						bb(t.backend().buffer());
++					},
++				);
++				println!(
++					"PROBE len={len} off={off} fast={fast} {:?}",
++					c.model
++						.as_ref()
++						.unwrap()
++						.render_sbs_row(
++							0, 158, false, false, off, &theme, None
++						)
++						.unwrap()
++						.to_string()
++						.trim()
++				);
++			}
++		}
++		REVIEW_ASCII.store(false, Relaxed);
++	}
++
++	#[test]
++	fn review_ux() {
++		let env = Environment::test_env();
++		let mut c = DiffComponent::new(&env, false);
++		c.focus(true);
++		let data = FileDiff {
++			hunks: vec![Hunk {
++				header_hash: 1,
++				lines: [
++					(
++						"@@ -1 +1,2 @@",
++						DiffLineType::Header,
++						None,
++						None,
++					),
++					("foo", DiffLineType::Delete, Some(1), None),
++					("bar", DiffLineType::Add, None, Some(1)),
++					("abcdef", DiffLineType::Add, None, Some(2)),
++				]
++				.into_iter()
++				.map(|(s, line_type, old_lineno, new_lineno)| {
++					DiffLine {
++						content: s.into(),
++						line_type,
++						position: DiffLinePosition {
++							old_lineno,
++							new_lineno,
++						},
++					}
++				})
++				.collect(),
++			}],
++			lines: 4,
++			..Default::default()
++		};
++		c.update(
++			"a.txt".into(),
++			false,
++			Arc::new(data),
++			DiffType::WorkDir,
++		);
++		let mut t = Terminal::new(TestBackend::new(120, 8)).unwrap();
++		t.draw(|f| c.draw(f, f.area()).unwrap()).unwrap();
++		println!("PROBE searchable={:?}", c.searchable_lines());
++		let m = c.model.as_ref().unwrap();
++		for search in [None, Some(("ef", true))] {
++			let row = m
++				.render_sbs_row(
++					2,
++					118,
++					false,
++					false,
++					1,
++					&ui::style::Theme::default(),
++					search,
++				)
++				.unwrap();
++			println!(
++				"PROBE off=1 search={search:?} row={:?}",
++				row.to_string().trim()
++			);
++		}
++		c.goto_line(2);
++		t.draw(|f| c.draw(f, f.area()).unwrap()).unwrap();
++		let mut t = Terminal::new(TestBackend::new(90, 8)).unwrap();
++		t.draw(|f| c.draw(f, f.area()).unwrap()).unwrap();
++		println!("PROBE resize rendered_idx={} selected={:?} before_key={:?}",c.selection.get_end(),t.backend().buffer()[(6,3)].bg,c.selected_lines());
++		c.event(&Event::Key(crossterm::event::KeyEvent::new(
++			KeyCode::Char('s'),
++			KeyModifiers::empty(),
++		)))
++		.unwrap();
++		if let Some(InternalEvent::RepoOperation(
++			RepoOperation::Patch(_, PatchEdit::StageLines(pos)),
++		)) = env.queue.pop()
++		{
++			println!("PROBE resize queued_s={pos:?}");
++		} else {
++			panic!("no stage command");
++		}
++	}
++}
+diff --git a/src/components/diff_model.rs b/src/components/diff_model.rs
+--- a/src/components/diff_model.rs
++++ b/src/components/diff_model.rs
+@@ -36,6 +36,7 @@
+ 	pub line_type: DiffLineType,
+ 	pub position: DiffLinePosition,
+ 	pub plain: String,
++	simple_ascii: bool,
+ 	pub spans: Vec<Span<'static>>,
+ }
+ 
+@@ -113,7 +114,7 @@
+ 		// Native in-process syntax highlighting (bounded to avoid latency
+ 		// spikes on giant generated diffs).
+ 		let syntax_spans: Vec<Vec<(Style, Range<usize>)>> =
+-			if total_lines > 0
++			if !REVIEW_PLAIN.load(std::sync::atomic::Ordering::Relaxed) && total_lines > 0
+ 				&& total_lines <= MAX_SYNTAX_HIGHLIGHT_LINES
+ 			{
+ 				let flat: Vec<&str> = plain_lines
+@@ -178,6 +179,7 @@
+ 				longest_sbs_cell = longest_sbs_cell.max(display_w);
+ 
+ 				unified.push(UnifiedRow {
++					simple_ascii: plain.bytes().all(|b| (32..=126).contains(&b)),
+ 					hunk_idx,
+ 					end_of_hunk: local_idx + 1 == hunk_len,
+ 					line_type: line.line_type,
+@@ -652,6 +654,17 @@
+ 		}
+ 		let text = span.content.as_ref();
+ 		let style = theme.apply_select(span.style, selected);
++
++		if REVIEW_ASCII.load(std::sync::atomic::Ordering::Relaxed) && row.simple_ascii {
++			let start = skip.min(text.len());
++			skip -= start;
++			let end = (start + max_width - used).min(text.len());
++			if end > start {
++				out.push(Span::styled(&text[start..end], style));
++				used += end - start;
++			}
++			continue;
++		}
+ 
+ 		let visible_slice = if skip > 0 {
+ 			let mut byte_skip = 0_usize;
+@@ -1350,3 +1363,7 @@
+ 		assert_eq!(text.width(), 4);
+ 	}
+ }
++
++use std::sync::atomic::AtomicBool;
++pub static REVIEW_ASCII: AtomicBool = AtomicBool::new(false);
++pub static REVIEW_PLAIN: AtomicBool = AtomicBool::new(false);
+diff --git a/asyncgit/src/sync/staging/stage_tracked.rs b/asyncgit/src/sync/staging/stage_tracked.rs
+--- a/asyncgit/src/sync/staging/stage_tracked.rs
++++ b/asyncgit/src/sync/staging/stage_tracked.rs
+@@ -190,3 +190,61 @@
+ 		assert_eq!(diff.lines, 4);
+ 	}
+ }
++
++#[cfg(test)]
++#[test]
++fn review_pair_edits() {
++	use crate::sync::{
++		tests::{repo_init, write_commit_file},
++		utils::{repo_write_file, stage_add_file},
++	};
++	for op in ["stage", "unstage", "discard"] {
++		for line in [1, 2] {
++			let (dir, repo) = repo_init().unwrap();
++			let path: RepoPath = dir.path().to_str().unwrap().into();
++			write_commit_file(&repo, "test.txt", "A\nB\n", "base");
++			repo_write_file(&repo, "test.txt", "a\nb\n").unwrap();
++			let selection = [
++				DiffLinePosition {
++					old_lineno: Some(line),
++					new_lineno: None,
++				},
++				DiffLinePosition {
++					old_lineno: None,
++					new_lineno: Some(line),
++				},
++			];
++			if op == "discard" {
++				super::discard_lines(&path, "test.txt", &selection)
++					.unwrap();
++				println!(
++					"PROBE {op} pair={line} worktree={:?}",
++					super::load_file(&repo, "test.txt").unwrap()
++				);
++			} else {
++				if op == "unstage" {
++					stage_add_file(&path, Path::new("test.txt"))
++						.unwrap();
++				}
++				stage_lines(
++					&path,
++					"test.txt",
++					op == "unstage",
++					&selection,
++				)
++				.unwrap();
++				let mut index = repo.index().unwrap();
++				index.read(true).unwrap();
++				let id = index
++					.get_path(Path::new("test.txt"), 0)
++					.unwrap()
++					.id;
++				let blob = repo.find_blob(id).unwrap();
++				println!(
++					"PROBE {op} pair={line} index={:?}",
++					std::str::from_utf8(blob.content()).unwrap()
++				);
++			}
++		}
++	}
++}

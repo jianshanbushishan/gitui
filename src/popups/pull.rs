@@ -1,3 +1,4 @@
+use super::remote_login::RemoteLogin;
 use crate::{
 	app::Environment,
 	components::{
@@ -8,13 +9,12 @@ use crate::{
 	popups::PushPopup,
 	queue::{InternalEvent, Queue},
 	repo_operation::RepoOperation,
-	strings, try_or_popup,
+	strings,
 	ui::{self, style::SharedTheme},
 };
 use anyhow::Result;
 use asyncgit::{
 	sync::{
-		self,
 		cred::{
 			extract_username_password_for_fetch,
 			need_username_password_for_fetch, BasicAuthCredential,
@@ -46,6 +46,7 @@ pub struct PullPopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	input_cred: CredComponent,
+	login: RemoteLogin,
 	started_at: Option<std::time::Instant>,
 }
 
@@ -65,6 +66,7 @@ impl PullPopup {
 			),
 			progress: None,
 			input_cred: CredComponent::new(env),
+			login: RemoteLogin::new(env),
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			started_at: None,
@@ -73,22 +75,34 @@ impl PullPopup {
 
 	///
 	pub fn fetch(&mut self, branch: String) -> Result<()> {
+		if self.any_work_pending() || self.input_cred.is_visible() {
+			return Ok(());
+		}
 		self.branch = branch;
+		let needs_login =
+			need_username_password_for_fetch(&self.repo.borrow())?;
 		self.show()?;
-		if need_username_password_for_fetch(&self.repo.borrow())? {
-			let cred = extract_username_password_for_fetch(
-				&self.repo.borrow(),
-			)
-			.unwrap_or_else(|_| BasicAuthCredential::new(None, None));
-			if cred.is_complete() {
-				self.fetch_from_remote(Some(cred))
-			} else {
-				self.input_cred.set_cred(cred);
-				self.input_cred.show()
-			}
+		self.progress = None;
+		if needs_login {
+			self.login.start(
+				self.repo.borrow().clone(),
+				extract_username_password_for_fetch,
+			);
+			Ok(())
 		} else {
 			self.fetch_from_remote(None)
 		}
+	}
+
+	pub fn update_login(&mut self) -> Result<()> {
+		if let Some(cred) = self.login.finish(&mut self.input_cred)? {
+			if let Err(error) = self.fetch_from_remote(Some(cred)) {
+				self.pending = false;
+				self.hide();
+				return Err(error);
+			}
+		}
+		Ok(())
 	}
 
 	fn fetch_from_remote(
@@ -112,13 +126,15 @@ impl PullPopup {
 
 	///
 	pub const fn any_work_pending(&self) -> bool {
-		self.pending
+		self.pending || self.login.pending()
 	}
 
 	///
 	pub fn update_git(&mut self, ev: AsyncGitNotification) {
 		if ev == AsyncGitNotification::Pull
 			&& (self.pending || self.is_visible())
+			&& !self.login.pending()
+			&& !self.input_cred.is_visible()
 		{
 			if self.cancelled {
 				self.pending =
@@ -169,33 +185,23 @@ impl PullPopup {
 	}
 
 	pub fn try_conflict_free_merge(&self, rebase: bool) {
-		if rebase {
-			try_or_popup!(
-				self,
-				"rebase failed:",
-				sync::merge_upstream_rebase(
-					&self.repo.borrow(),
-					&self.branch
-				)
-			);
-		} else {
-			try_or_popup!(
-				self,
-				"merge failed:",
-				sync::merge_upstream_commit(
-					&self.repo.borrow(),
-					&self.branch
-				)
-			);
-		}
+		self.queue.push(InternalEvent::RepoOperation(
+			RepoOperation::IntegratePull {
+				branch: self.branch.clone(),
+				rebase,
+			},
+		));
 	}
 }
 
 impl DrawableComponent for PullPopup {
 	fn draw(&self, f: &mut Frame, rect: Rect) -> Result<()> {
 		if self.visible {
-			let (state, progress) =
-				PushPopup::get_progress(self.progress.as_ref());
+			let (state, progress) = if self.login.pending() {
+				(RemoteLogin::label().to_owned(), 0)
+			} else {
+				PushPopup::get_progress(self.progress.as_ref())
+			};
 			let label = if let Some(started) = self.started_at {
 				let secs = started.elapsed().as_secs();
 				format!("{state} ({secs}s)")
@@ -278,18 +284,22 @@ impl Component for PullPopup {
 					} else if !self.input_cred.is_visible() {
 						self.hide();
 					}
-				} else if key_match(e, self.key_config.keys.exit_popup)
-				{
+				} else if key_match(
+					e,
+					self.key_config.keys.exit_popup,
+				) {
 					if self.pending {
 						self.cancelled = true;
 						self.pending = false;
-						self.queue.push(InternalEvent::ShowWarningToast(
-							crate::i18n::tr(
-								"Pull cancelled",
-								"已取消拉取",
-							)
-							.to_owned(),
-						));
+						self.queue.push(
+							InternalEvent::ShowWarningToast(
+								crate::i18n::tr(
+									"Pull cancelled",
+									"已取消拉取",
+								)
+								.to_owned(),
+							),
+						);
 					}
 					self.hide();
 				}
@@ -308,6 +318,7 @@ impl Component for PullPopup {
 	}
 
 	fn hide(&mut self) {
+		self.login.cancel();
 		self.visible = false;
 		self.started_at = None;
 	}
@@ -434,6 +445,10 @@ mod tests {
 	fn pull_confirms_merge_for_diverged_branches() {
 		let (_dir, repo, mut popup) = prepare_pull();
 		commit_file(&repo, "HEAD", b"local\n");
+		repo.checkout_head(Some(
+			git2::build::CheckoutBuilder::new().force(),
+		))
+		.unwrap();
 
 		popup.finish_fetch();
 
@@ -457,7 +472,7 @@ mod tests {
 	}
 
 	#[test]
-	fn pull_propagates_checkout_failure_without_merge_confirmation() {
+	fn pull_stops_if_worktree_changed_during_fetch() {
 		let (dir, repo, mut popup) = prepare_pull();
 		let head = repo.head().unwrap().target();
 		std::fs::write(
@@ -468,13 +483,9 @@ mod tests {
 
 		popup.finish_fetch();
 		let Err(error) = run_queued_pull(&popup) else {
-			panic!("expected a checkout error");
+			panic!("expected a dirty worktree error");
 		};
-
-		assert!(matches!(
-			error.downcast_ref::<asyncgit::Error>(),
-			Some(asyncgit::Error::Git(_))
-		));
+		assert!(error.to_string().contains("clean working tree"));
 		assert_eq!(repo.head().unwrap().target(), head);
 		assert_eq!(
 			std::fs::read(dir.path().join(PULL_FILE)).unwrap(),

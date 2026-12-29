@@ -31,6 +31,49 @@ pub struct PushRequest {
 	pub basic_credential: Option<BasicAuthCredential>,
 }
 
+impl PushRequest {
+	fn run(
+		self,
+		repo: &RepoPath,
+		progress: Sender<ProgressNotification>,
+		hook: git2_hooks::HookProgress<'_>,
+	) -> Result<()> {
+		// Remote branch/tag deletion uses the same transport.
+		if !self.delete {
+			crate::sync::status::ensure_clean_for_sync(repo)?;
+		}
+		// Recheck after the confirmation and any credential prompt. The
+		// transport additionally checks the server's advertised OID.
+		if self.force
+			&& !self.delete
+			&& self.push_type == PushType::Branch
+			&& (crate::branch_compare::branch_sync(
+				repo,
+				&self.branch,
+			)?
+			.push
+				!= Some(crate::BranchPush::Force)
+				|| crate::sync::get_default_remote_for_push(repo)?
+					!= self.remote)
+		{
+			return Err(crate::error::Error::Generic(
+				"Force push requires a diverged current branch and a verified upstream. Fetch and check the branch again.".into(),
+			));
+		}
+		push_raw_with_hook(
+			repo,
+			&self.remote,
+			&self.branch,
+			self.push_type,
+			self.force,
+			self.delete,
+			self.basic_credential,
+			Some(progress),
+			Some(hook),
+		)
+	}
+}
+
 //TODO: since this is empty we can go with a simple AtomicBool to mark that we are fetching or not
 #[derive(Default, Clone, Debug)]
 struct PushState {}
@@ -160,16 +203,10 @@ impl AsyncPush {
 				}
 			};
 			let _ = sender.try_send(AsyncGitNotification::Push);
-			let res = push_raw_with_hook(
+			let res = params.run(
 				&repo,
-				params.remote.as_str(),
-				params.branch.as_str(),
-				params.push_type,
-				params.force,
-				params.delete,
-				params.basic_credential.clone(),
-				Some(progress_sender.clone()),
-				Some(&notify_hook),
+				progress_sender.clone(),
+				&notify_hook,
 			);
 
 			let _ = progress_sender.send(ProgressNotification::Done);
@@ -249,6 +286,35 @@ mod tests {
 			thread::sleep(Duration::from_millis(10));
 		}
 		false
+	}
+
+	#[test]
+	fn force_push_rechecks_divergence_before_transfer() {
+		use crate::sync::tests::{
+			repo_clone, repo_init, write_commit_file,
+		};
+		let (remote_dir, remote) = repo_init().unwrap();
+		let (dir, local) =
+			repo_clone(remote_dir.path().to_str().unwrap()).unwrap();
+		let branch =
+			local.head().unwrap().shorthand().unwrap().to_owned();
+		let original = remote.head().unwrap().target();
+		write_commit_file(&local, "new", "new", "local commit");
+		let push = PushRequest {
+			branch,
+			remote: "origin".into(),
+			force: true,
+			..Default::default()
+		};
+		let err = push
+			.run(
+				&RepoPath::from(dir.path().to_path_buf()),
+				bounded(16).0,
+				&|_| {},
+			)
+			.unwrap_err();
+		assert!(err.to_string().contains("diverged current branch"));
+		assert_eq!(remote.head().unwrap().target(), original);
 	}
 
 	#[test]

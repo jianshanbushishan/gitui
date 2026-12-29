@@ -108,11 +108,17 @@ impl ChangesComponent {
 		self.files.scroll_mouse(down)
 	}
 
-	pub fn select_at_row(&mut self, row: u16) -> bool {
-		self.files.select_at_row(row)
+	pub fn click(
+		&mut self,
+		mouse: crossterm::event::MouseEvent,
+	) -> bool {
+		self.files.click(mouse)
 	}
 
-	#[cfg(test)]
+	pub fn has_popup(&self) -> bool {
+		self.files.has_popup()
+	}
+
 	pub(crate) const fn is_pending(&self) -> bool {
 		self.files.is_pending()
 	}
@@ -188,6 +194,20 @@ impl ChangesComponent {
 		false
 	}
 
+	fn can_ignore_selection(&self) -> bool {
+		self.files.selection_ref().is_some_and(|item| {
+			match &item.kind {
+				FileTreeItemKind::File(file) => {
+					file.status == StatusItemType::New
+						&& std::path::Path::new(&file.path)
+							.file_name()
+							.is_some_and(|name| name != ".gitignore")
+				}
+				FileTreeItemKind::Path(_) => true,
+			}
+		})
+	}
+
 	fn add_to_ignore(&self) -> bool {
 		if let Some(tree_item) = self.selection() {
 			if let Err(e) = sync::add_to_ignore(
@@ -233,7 +253,7 @@ impl Component for ChangesComponent {
 		if self.is_working_dir {
 			out.push(CommandInfo::new(
 				strings::commands::stage_all(&self.key_config),
-				true,
+				self.total_file_count() > 1,
 				some_selection && self.focused(),
 			));
 			out.push(CommandInfo::new(
@@ -248,12 +268,12 @@ impl Component for ChangesComponent {
 			));
 			out.push(CommandInfo::new(
 				strings::commands::reset_all(&self.key_config),
-				true,
+				self.total_file_count() > 1,
 				!self.is_empty() && self.focused(),
 			));
 			out.push(CommandInfo::new(
 				strings::commands::ignore_item(&self.key_config),
-				true,
+				self.can_ignore_selection(),
 				some_selection && self.focused(),
 			));
 		} else {
@@ -264,7 +284,7 @@ impl Component for ChangesComponent {
 			));
 			out.push(CommandInfo::new(
 				strings::commands::unstage_all(&self.key_config),
-				true,
+				self.total_file_count() > 1,
 				some_selection && self.focused(),
 			));
 		}
@@ -315,7 +335,7 @@ impl Component for ChangesComponent {
 					e,
 					self.key_config.keys.status_ignore_file,
 				) && self.is_working_dir
-					&& !self.is_empty()
+					&& self.can_ignore_selection()
 				{
 					Ok(self.add_to_ignore().into())
 				} else {
@@ -355,8 +375,65 @@ mod tests {
 	use crossterm::event::KeyEvent;
 
 	#[test]
-	fn reset_all_requires_focused_nonempty_workdir_and_confirmation()
-	{
+	fn only_offer_relevant_file_actions() {
+		let env = Environment::test_env();
+		let mut changes =
+			ChangesComponent::new(&env, "Changes", true, true);
+		for (path, status, can_ignore) in [
+			("tracked", StatusItemType::Modified, false),
+			(".gitignore", StatusItemType::New, false),
+			("local", StatusItemType::New, true),
+		] {
+			let file = StatusItem {
+				path: path.into(),
+				status,
+			};
+			changes.set_items(&[file]).unwrap();
+			let mut cmds = Vec::new();
+			changes.commands(&mut cmds, false);
+			let visible = |text| {
+				cmds.iter()
+					.any(|c| c.text == text && c.show_in_quickbar())
+			};
+			assert_eq!(
+				visible(strings::commands::ignore_item(
+					&env.key_config
+				)),
+				can_ignore
+			);
+			assert!(!visible(strings::commands::stage_all(
+				&env.key_config
+			)));
+			assert!(visible(strings::commands::stage_item(
+				&env.key_config
+			)));
+		}
+		changes
+			.set_items(&[
+				StatusItem {
+					path: "a".into(),
+					status: StatusItemType::Modified,
+				},
+				StatusItem {
+					path: "b".into(),
+					status: StatusItemType::Modified,
+				},
+			])
+			.unwrap();
+		let mut cmds = Vec::new();
+		changes.commands(&mut cmds, false);
+		for text in [
+			strings::commands::stage_all(&env.key_config),
+			strings::commands::reset_all(&env.key_config),
+		] {
+			assert!(cmds
+				.iter()
+				.any(|c| c.text == text && c.show_in_quickbar()));
+		}
+	}
+
+	#[test]
+	fn reset_all_shortcut_requires_focused_nonempty_workdir() {
 		let env = Environment::test_env();
 		let event = Event::Key(KeyEvent::from(
 			&env.key_config.keys.status_reset_all,
@@ -384,14 +461,9 @@ mod tests {
 			let expected = working_dir && focused && has_changes;
 			let mut commands = Vec::new();
 			changes.commands(&mut commands, false);
-			assert_eq!(
-				commands.iter().any(|command| command
-					.text
-					.name
-					.starts_with("Reset All")
-					&& command.show_in_quickbar()),
-				expected
-			);
+			assert!(!commands.iter().any(|command| command.text
+				== strings::commands::reset_all(&env.key_config)
+				&& command.show_in_quickbar()));
 			assert_eq!(
 				changes.event(&event).unwrap().is_consumed(),
 				expected

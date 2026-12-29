@@ -15,6 +15,7 @@ Enter or right-arrow. To close again, press ESC.
 
 mod files;
 mod lfs;
+mod log_mouse;
 mod refs;
 mod revlog;
 mod stashlist;

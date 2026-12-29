@@ -172,19 +172,143 @@ pub(super) fn path_or_repo_root(path: &str) -> &str {
 	}
 }
 
-/// Undo last commit in repo
+/// Undo the most recent commit, preserving both the index and worktree.
 pub fn undo_last_commit(repo_path: &RepoPath) -> Result<()> {
 	let repo = repo(repo_path)?;
-	let previous_commit = repo.revparse_single("HEAD~")?;
+	reset_to_parent(&repo, get_head_repo(&repo)?)
+}
 
-	Repository::reset(
-		&repo,
-		&previous_commit,
-		git2::ResetType::Soft,
-		None,
-	)?;
-
+fn reset_to_parent(repo: &Repository, id: CommitId) -> Result<()> {
+	let parent = repo.find_commit(id.into())?.parent(0)?;
+	repo.reset(parent.as_object(), git2::ResetType::Soft, None)?;
 	Ok(())
+}
+
+/// Mutually exclusive corrections offered by the history view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitCorrection {
+	/// Keep the changes staged and move an unpublished HEAD back one commit.
+	Undo,
+	/// Stage the inverse without rewriting published or older history.
+	Revert,
+}
+
+fn correction(
+	repo: &Repository,
+	commit: &git2::Commit<'_>,
+) -> Result<Option<CommitCorrection>> {
+	if repo.state() != git2::RepositoryState::Clean || repo.is_bare()
+	{
+		return Ok(None);
+	}
+	correction_at_head(repo, commit, get_head_repo(repo)?)
+}
+
+fn correction_at_head(
+	repo: &Repository,
+	commit: &git2::Commit<'_>,
+	head: CommitId,
+) -> Result<Option<CommitCorrection>> {
+	if head == CommitId::new(commit.id()) {
+		// Equivalent to "git rev-list -1 HEAD --not --remotes". Include
+		// other remotes and branches that have advanced past this commit.
+		let mut walk = repo.revwalk()?;
+		walk.push(commit.id())?;
+		walk.hide_glob("refs/remotes/*")?;
+		if walk.next().transpose()?.is_some() {
+			return Ok(commit
+				.parent(0)
+				.ok()
+				.map(|_| CommitCorrection::Undo));
+		}
+	}
+	// Reverting a merge would require a mainline parent selection.
+	Ok((commit.parent_count() <= 1)
+		.then_some(CommitCorrection::Revert))
+}
+
+/// Check the current refs again when handling a shortcut or confirmation.
+pub fn commit_correction(
+	repo_path: &RepoPath,
+	id: CommitId,
+) -> Result<Option<CommitCorrection>> {
+	let repo = repo(repo_path)?;
+	let commit = repo.find_commit(id.into())?;
+	correction(&repo, &commit)
+}
+
+/// Recheck the menu choice in case HEAD or the remote refs have changed.
+pub fn revert_if_available(
+	repo_path: &RepoPath,
+	id: CommitId,
+) -> Result<bool> {
+	if commit_correction(repo_path, id)?
+		!= Some(CommitCorrection::Revert)
+	{
+		return Ok(false);
+	}
+	super::revert_commit(repo_path, id)?;
+	Ok(true)
+}
+
+/// Actions available when the history menu opens.
+#[derive(Default)]
+pub struct HistoryActions {
+	/// Available correction for this commit, if any.
+	pub correction: Option<CommitCorrection>,
+	/// Reword requires a parent and an idle repository.
+	pub reword: bool,
+	/// Interactive rebase requires a clean, linear range.
+	pub rebase: bool,
+	/// Resetting a clean index and worktree to HEAD would do nothing.
+	pub reset: bool,
+}
+
+/// Resolve commit and ref constraints without scanning the working tree.
+/// Until a status snapshot arrives, omit actions that depend on cleanliness.
+pub fn history_actions(
+	repo_path: &RepoPath,
+	id: CommitId,
+	tracked_clean: Option<bool>,
+) -> Result<HistoryActions> {
+	use super::interactive_rebase::{
+		linear_range, MAX_INTERACTIVE_REBASE_COMMITS,
+	};
+	let repo = repo(repo_path)?;
+	let commit = repo.find_commit(id.into())?;
+	if repo.state() != git2::RepositoryState::Clean || repo.is_bare()
+	{
+		return Ok(HistoryActions::default());
+	}
+	let head = get_head_repo(&repo)?;
+	Ok(HistoryActions {
+		correction: correction_at_head(&repo, &commit, head)?,
+		reword: commit.parent_count() > 0,
+		rebase: tracked_clean == Some(true)
+			&& linear_range(
+				&repo,
+				id,
+				MAX_INTERACTIVE_REBASE_COMMITS,
+			)
+			.is_ok(),
+		reset: tracked_clean == Some(false) || head != id,
+	})
+}
+
+/// Reject a stale selection if HEAD moved or was published during confirmation.
+pub fn undo_commit_if_head(
+	repo_path: &RepoPath,
+	id: CommitId,
+) -> Result<()> {
+	let repo = repo(repo_path)?;
+	let commit = repo.find_commit(id.into())?;
+	if correction(&repo, &commit)? != Some(CommitCorrection::Undo) {
+		return Err(Error::Generic(
+			"Only an unpublished HEAD with a parent can be undone."
+				.into(),
+		));
+	}
+	reset_to_parent(&repo, id)
 }
 
 /// stage a removed file

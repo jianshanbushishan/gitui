@@ -23,6 +23,7 @@ log = "0.4"
 # git2 = { git="https://github.com/extrawurst/git2-rs.git", rev="fc13dcc", features = ["vendored-openssl"]}
 # pinning to vendored openssl, using the git2 feature this gets lost with new resolver
 openssl-sys = { version = "0.9", features = ["vendored"], optional = true }
+process-wrap = { version = "9.1.1", default-features = false, features = ["std", "creation-flags", "job-object", "process-group"] }
 rayon = "1.11"
 rayon-core = "1.13"
 scopetime = { path = "../scopetime", version = "0.1" }
@@ -37,6 +38,7 @@ url = "2.5"
 # WinCNG lacks Curve25519 and disables ECDH by default, preventing SSH
 # connections to servers that only offer modern elliptic-curve key exchange.
 libssh2-sys = { version = "0.3.2", features = ["openssl-on-win32"] }
+windows = { version = "0.62.2", features = ["Win32_System_Threading", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 env_logger = "0.11"

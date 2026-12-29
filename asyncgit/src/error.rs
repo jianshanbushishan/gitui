@@ -1,7 +1,4 @@
-use std::{
-	num::TryFromIntError, path::StripPrefixError,
-	string::FromUtf8Error,
-};
+use std::{num::TryFromIntError, string::FromUtf8Error};
 use thiserror::Error;
 
 ///
@@ -58,10 +55,6 @@ pub enum Error {
 	///
 	#[error("git config error: {0}")]
 	GitConfig(String),
-
-	///
-	#[error("strip prefix error: {0}")]
-	StripPrefix(#[from] StripPrefixError),
 
 	///
 	#[error("utf8 error:{0}")]

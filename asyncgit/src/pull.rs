@@ -97,12 +97,16 @@ impl AsyncPull {
 				arc_progress,
 			);
 
-			let res = fetch(
-				&repo,
-				&params.branch,
-				params.basic_credential,
-				Some(progress_sender.clone()),
-			);
+			let res =
+				crate::sync::status::ensure_clean_for_sync(&repo)
+					.and_then(|()| {
+						fetch(
+							&repo,
+							&params.branch,
+							params.basic_credential,
+							Some(progress_sender.clone()),
+						)
+					});
 
 			let _ = progress_sender.send(ProgressNotification::Done);
 

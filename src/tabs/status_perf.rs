@@ -104,7 +104,7 @@ fn real_repository_refresh() {
 				)
 			);
 			let handler_start = Instant::now();
-			status
+			let redraw = status
 				.update_async(event)
 				.expect("status notification failed");
 			if let AsyncNotification::Git(event) = event {
@@ -113,16 +113,20 @@ fn real_repository_refresh() {
 					.expect("status notification failed");
 			}
 			handler_ns += handler_start.elapsed().as_nanos();
-			let draw_start = Instant::now();
-			terminal
-				.draw(|f| {
-					status.draw(f, f.area()).expect(
+			if redraw {
+				let draw_start = Instant::now();
+				terminal
+					.draw(|f| {
+						status.draw(f, f.area()).expect(
+							"real repository performance probe failed",
+						);
+					})
+					.expect(
 						"real repository performance probe failed",
 					);
-				})
-				.expect("real repository performance probe failed");
-			draw_ns += draw_start.elapsed().as_nanos();
-			draw_count += 1;
+				draw_ns += draw_start.elapsed().as_nanos();
+				draw_count += 1;
+			}
 			if is_status {
 				status_drawn = Some(start.elapsed().as_nanos());
 			}

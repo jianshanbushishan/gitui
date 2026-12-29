@@ -10,7 +10,8 @@ use crate::{
 	keys::{key_match, key_match_punctuation, SharedKeyConfig},
 	options::SharedOptions,
 	queue::{Action, InternalEvent, NeedsUpdate, Queue},
-	strings, try_or_popup,
+	repo_operation::RepoOperation,
+	strings,
 	ui::{SplitPane, SplitSlot},
 	AsyncAppNotification, AsyncNotification,
 };
@@ -19,16 +20,15 @@ use asyncgit::{
 	asyncjob::AsyncSingleJob,
 	cached,
 	sync::{
-		self, diff::DiffOptions, RepoPath, RepoPathRef, RepoState,
+		self, diff::DiffOptions, CommitId, RepoPath, RepoPathRef,
+		RepoState,
 	},
-	sync::{BranchCompare, CommitId},
 	AsyncBranchCompareJob, AsyncDiff, AsyncGitNotification,
-	AsyncLineStats, AsyncStatusPair, DiffParams, DiffType, LineStats,
-	StatusItem, StatusItemType, StatusPair,
+	AsyncLineStats, AsyncStatusPair, BranchPush, BranchSync,
+	DiffParams, DiffType, LineStats, RepoContext, StatusItem,
+	StatusItemType, StatusPair,
 };
-use crossterm::event::{
-	Event, KeyCode, MouseButton, MouseEventKind,
-};
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use itertools::Itertools;
 use ratatui::{
 	layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -38,14 +38,24 @@ use ratatui::{
 use std::cell::Cell;
 use unicode_width::UnicodeWidthStr;
 
+mod context;
 mod file_preview;
 mod lfs;
 #[cfg(test)]
 #[path = "status_perf.rs"]
 mod perf;
+use context::ContextJob;
 use file_preview::{PreviewResult, StatusFilePreviewJob};
 use lfs::{PathsJob, SelectionJob};
-use std::{collections::HashSet, rc::Rc};
+use std::{
+	collections::HashSet,
+	rc::Rc,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
+	time::Instant,
+};
 
 /// what part of the screen is focused
 #[derive(PartialEq)]
@@ -73,11 +83,6 @@ enum DiffTarget {
 	WorkingDir,
 }
 
-struct RemoteStatus {
-	has_remote_for_fetch: bool,
-	has_remote_for_push: bool,
-}
-
 const fn uses_full_file_preview(status: StatusItemType) -> bool {
 	matches!(status, StatusItemType::New)
 }
@@ -103,6 +108,9 @@ struct LfsState {
 	paths_job: AsyncSingleJob<PathsJob>,
 	paths_generation: u64,
 	applied_paths_generation: u64,
+	cancelled: Arc<AtomicBool>,
+	waiting: Option<(String, Instant)>,
+	error: Option<String>,
 	selection_job: AsyncSingleJob<SelectionJob>,
 	selection_generation: u64,
 	selected: Option<(String, bool)>,
@@ -122,9 +130,14 @@ pub struct Status {
 	right_pane: RightPane,
 	preview: PreviewState,
 	lfs: LfsState,
-	remotes: RemoteStatus,
+	can_sync: Rc<Cell<bool>>,
+	tracked_clean: Option<bool>,
+	can_stash: Rc<Cell<bool>>,
+	permissions: (bool, bool),
+	repo_context: Option<Arc<RepoContext>>,
+	context_job: AsyncSingleJob<ContextJob>,
+	context_generation: u64,
 	git_diff: AsyncDiff,
-	git_state: RepoState,
 	repo_state_text: String,
 	first_conflicted_path: Option<String>,
 	changes_fetcher: AsyncStatusPair,
@@ -132,7 +145,7 @@ pub struct Status {
 	/// the UI thread. See [`AsyncLineStats`].
 	git_line_stats: AsyncLineStats,
 	git_branch_compare: AsyncSingleJob<AsyncBranchCompareJob>,
-	git_branch_state: Option<BranchCompare>,
+	git_branch_state: Option<BranchSync>,
 	/// Branch for which `git_branch_state` (including an error/None result)
 	/// was resolved.
 	git_branch_state_branch: Option<String>,
@@ -146,7 +159,6 @@ pub struct Status {
 	/// excluded so the count only reflects changes to files git
 	/// already knows about.
 	unstaged_line_stats: (usize, usize),
-	git_branch_name: cached::BranchName,
 	queue: Queue,
 	git_action_executed: bool,
 	options: SharedOptions,
@@ -196,8 +208,8 @@ impl DrawableComponent for Status {
 			diff_zoomed,
 		);
 
-		let show_filter =
-			self.filtering || !self.filter_input.get_text().is_empty();
+		let show_filter = self.filtering
+			|| !self.filter_input.get_text().is_empty();
 		let left_body = if show_filter && left_rect.height >= 7 {
 			let split = Layout::default()
 				.direction(Direction::Vertical)
@@ -297,6 +309,10 @@ impl Status {
 		components
 	}
 
+	pub fn has_popup(&self) -> bool {
+		self.index.has_popup() || self.index_wd.has_popup()
+	}
+
 	fn components_mut(&mut self) -> Vec<&mut dyn Component> {
 		let mut components: Vec<&mut dyn Component> =
 			vec![&mut self.index, &mut self.index_wd];
@@ -314,15 +330,12 @@ impl Status {
 	#[allow(clippy::too_many_lines)]
 	pub fn new(env: &Environment) -> Self {
 		let repo_clone = env.repo.borrow().clone();
-		let mut index_wd = ChangesComponent::new(
+		let index_wd = ChangesComponent::new(
 			env,
 			&strings::title_status(&env.key_config),
 			true,
 			true,
 		);
-		index_wd.set_empty_hint(Self::build_wd_empty_hint(
-			&env.key_config,
-		));
 		let mut index = ChangesComponent::new(
 			env,
 			&strings::title_index(&env.key_config),
@@ -331,6 +344,7 @@ impl Status {
 		);
 		index.set_empty_hint(Self::build_staged_empty_hint(
 			&env.key_config,
+			false,
 		));
 		let mut filter_input = TextInputComponent::new(
 			env,
@@ -347,11 +361,16 @@ impl Status {
 		Self {
 			queue: env.queue.clone(),
 			visible: true,
-			remotes: RemoteStatus {
-				has_remote_for_fetch: false,
-				has_remote_for_push: false,
-			},
-			git_state: RepoState::Clean,
+			can_sync: env.can_sync.clone(),
+			tracked_clean: None,
+			can_stash: env.can_stash.clone(),
+			permissions: (false, false),
+			// Seed the first frame before any notifications are available.
+			repo_context: RepoContext::read(&repo_clone)
+				.ok()
+				.map(Arc::new),
+			context_job: AsyncSingleJob::new(env.sender_app.clone()),
+			context_generation: 0,
 			repo_state_text: String::new(),
 			first_conflicted_path: None,
 			focus: Focus::WorkDir,
@@ -376,6 +395,9 @@ impl Status {
 				),
 				paths_generation: 0,
 				applied_paths_generation: 0,
+				cancelled: Arc::default(),
+				waiting: None,
+				error: None,
 				selection_job: AsyncSingleJob::new(
 					env.sender_app.clone(),
 				),
@@ -405,9 +427,6 @@ impl Status {
 			line_stats_options: DiffOptions::default(),
 			staged_line_stats: (0, 0),
 			unstaged_line_stats: (0, 0),
-			git_branch_name: cached::BranchName::new(
-				env.repo.clone(),
-			),
 			key_config: env.key_config.clone(),
 			options: env.options.clone(),
 			repo: env.repo.clone(),
@@ -421,23 +440,40 @@ impl Status {
 		}
 	}
 
-	fn build_wd_empty_hint(key_config: &SharedKeyConfig) -> String {
-		format!(
-			"{}\n[{}] {} · [{}] {} · [{}] {}",
-			crate::i18n::tr(
-				"✓ Working tree clean",
-				"✓ 工作区干净"
-			),
+	fn refresh_wd_empty_hint(&mut self) {
+		use crate::i18n::tr;
+		let key_config = &self.key_config;
+		let title = if self.can_sync() {
+			tr("✓ Working tree clean", "✓ 工作区干净")
+		} else {
+			tr("No unstaged changes shown", "暂无可显示的未暂存更改")
+		};
+		let hint = format!(
+			"{title}\n[{}] {}",
 			key_config.get_hint(key_config.keys.select_branch),
-			crate::i18n::tr("branches", "分支"),
-			key_config.get_hint(key_config.keys.pull),
-			crate::i18n::tr("pull", "拉取"),
-			key_config.get_hint(key_config.keys.push),
-			crate::i18n::tr("push", "推送"),
-		)
+			tr("branches", "分支"),
+		);
+		self.index_wd.set_empty_hint(hint);
 	}
 
-	fn build_staged_empty_hint(key_config: &SharedKeyConfig) -> String {
+	fn refresh_staged_empty_hint(&mut self) {
+		self.index.set_empty_hint(Self::build_staged_empty_hint(
+			&self.key_config,
+			!self.index_wd.is_empty(),
+		));
+	}
+
+	fn build_staged_empty_hint(
+		key_config: &SharedKeyConfig,
+		can_stage: bool,
+	) -> String {
+		if !can_stage {
+			return crate::i18n::tr(
+				"No staged changes",
+				"暂无已暂存更改",
+			)
+			.to_owned();
+		}
 		format!(
 			"{}\n{} [{}]",
 			crate::i18n::tr("No staged changes", "暂无已暂存更改"),
@@ -449,13 +485,9 @@ impl Status {
 	pub fn refresh_locale(&mut self) {
 		self.index_wd
 			.set_title(strings::title_status(&self.key_config));
-		self.index
-			.set_title(strings::title_index(&self.key_config));
-		self.index_wd
-			.set_empty_hint(Self::build_wd_empty_hint(&self.key_config));
-		self.index.set_empty_hint(Self::build_staged_empty_hint(
-			&self.key_config,
-		));
+		self.index.set_title(strings::title_index(&self.key_config));
+		self.refresh_wd_empty_hint();
+		self.refresh_staged_empty_hint();
 	}
 
 	pub fn staged_summary(&self) -> Option<String> {
@@ -478,22 +510,24 @@ impl Status {
 		!self.lfs.paths.is_empty()
 	}
 
-	pub fn current_branch(&mut self) -> Option<String> {
-		self.git_branch_name.lookup().ok()
+	pub fn current_branch(&self) -> Option<String> {
+		// An explicit pull must target the current HEAD, even between polls.
+		cached::BranchName::new(self.repo.clone()).lookup().ok()
 	}
 
 	pub fn branch_name_cached(&self) -> Option<String> {
-		self.git_branch_name.last()
+		self.repo_context.as_ref()?.branch.clone()
 	}
 
 	pub fn branch_ahead_behind(&self) -> Option<(usize, usize)> {
-		self.git_branch_state
-			.as_ref()
-			.map(|state| (state.ahead, state.behind))
+		let upstream = self.branch_sync()?.upstream.as_ref()?;
+		Some((upstream.ahead, upstream.behind))
 	}
 
-	pub const fn repo_state(&self) -> &RepoState {
-		&self.git_state
+	pub fn repo_state(&self) -> &RepoState {
+		self.repo_context
+			.as_ref()
+			.map_or(&RepoState::Clean, |ctx| &ctx.state)
 	}
 
 	/// Returns `(staged_count, unstaged_count)` for the global header
@@ -529,7 +563,10 @@ impl Status {
 			.borders(Borders::ALL)
 			.border_type(BorderType::Rounded)
 			.border_style(self.theme.block(self.filtering))
-			.title(Span::styled(title, self.theme.title(self.filtering)));
+			.title(Span::styled(
+				title,
+				self.theme.title(self.filtering),
+			));
 		let inner = block.inner(area);
 		f.render_widget(block, area);
 		if inner.width < 3 || inner.height == 0 {
@@ -564,6 +601,7 @@ impl Status {
 		let query = self.filter_input.get_text().to_owned();
 		self.index_wd.set_filter(&query)?;
 		self.index.set_filter(&query)?;
+		self.refresh_staged_empty_hint();
 		self.update_diff()?;
 		Ok(())
 	}
@@ -607,16 +645,54 @@ impl Status {
 	/// upstream ahead/behind, and merge/rebase state) even when another
 	/// tab is active so the global top bar stays accurate everywhere.
 	pub fn refresh_repo_context(&mut self) {
-		let previous_branch = self.git_branch_name.last();
-		let current_branch = self.git_branch_name.lookup().ok();
-		if current_branch != previous_branch
-			|| self.git_branch_state_branch != current_branch
+		// Keep only the newest queued refresh, including watcher events
+		// received while a previous lookup was still running.
+		self.context_generation =
+			self.context_generation.wrapping_add(1);
+		self.context_job.spawn(ContextJob {
+			repo: self.repo.borrow().clone(),
+			generation: self.context_generation,
+			context: None,
+			state_text: String::new(),
+		});
+	}
+
+	fn apply_repo_context(&mut self, job: ContextJob) -> bool {
+		if job.generation != self.context_generation
+			|| job.repo != *self.repo.borrow()
+		{
+			return false;
+		}
+		let previous = self.branch_name_cached();
+		let changed = self.repo_context != job.context
+			|| self.repo_state_text != job.state_text;
+		if changed {
+			self.repo_context = job.context;
+			self.repo_state_text = job.state_text;
+			self.update_permissions();
+			self.refresh_wd_empty_hint();
+		}
+		let branch = self.branch_name_cached();
+		if previous != branch {
+			self.git_branch_state = None;
+			self.git_branch_state_branch = None;
+		}
+		if previous != branch
+			|| self.git_branch_state_branch != branch
+			|| (self.visible && !self.git_branch_compare.is_pending())
 		{
 			self.request_branch_compare();
 		}
-		if let Ok(state) = sync::repo_state(&self.repo.borrow()) {
-			self.git_state = state;
-		}
+		changed
+	}
+
+	fn update_permissions(&self) {
+		let idle = self
+			.repo_context
+			.as_ref()
+			.is_some_and(|ctx| ctx.state == RepoState::Clean);
+		self.can_sync.set(idle && self.permissions.0);
+		self.can_stash.set(idle && self.permissions.1);
 	}
 
 	/// Toggle zoomed (full-width) Diff pane. If currently on a file in
@@ -641,9 +717,11 @@ impl Status {
 		matching_lines: &[usize],
 	) {
 		match self.right_pane {
-			RightPane::File => self
-				.file_preview
-				.set_search_result(query, line, matching_lines),
+			RightPane::File => self.file_preview.set_search_result(
+				query,
+				line,
+				matching_lines,
+			),
 			RightPane::Diff => self.diff.content_search_selected(
 				query,
 				line,
@@ -683,7 +761,11 @@ impl Status {
 		self.first_conflicted_path.is_some()
 	}
 
-	fn styled_line_stats(&self, added: usize, deleted: usize) -> Vec<Span<'static>> {
+	fn styled_line_stats(
+		&self,
+		added: usize,
+		deleted: usize,
+	) -> Vec<Span<'static>> {
 		if added == 0 && deleted == 0 {
 			return Vec::new();
 		}
@@ -691,7 +773,8 @@ impl Status {
 			Span::styled("(", self.theme.text(false, false)),
 			Span::styled(
 				format!("+{added}"),
-				self.theme.diff_line(asyncgit::DiffLineType::Add, false),
+				self.theme
+					.diff_line(asyncgit::DiffLineType::Add, false),
 			),
 			Span::raw(" "),
 			Span::styled(
@@ -816,7 +899,7 @@ impl Status {
 		f: &mut ratatui::Frame,
 		r: ratatui::layout::Rect,
 	) {
-		if self.git_state != RepoState::Clean {
+		if *self.repo_state() != RepoState::Clean {
 			let txt = self.repo_state_text.as_str();
 			let resolve_hint = if self.has_conflicted_files() {
 				format!(
@@ -826,7 +909,7 @@ impl Status {
 			} else {
 				String::new()
 			};
-			let action_hint = match self.git_state {
+			let action_hint = match self.repo_state() {
 				RepoState::Rebase => format!(
 					"{resolve_hint}  [{}] Continue  [{}] Abort",
 					self.key_config
@@ -858,7 +941,10 @@ impl Status {
 						.borders(Borders::all())
 						.border_style(self.theme.warning())
 						.title(Span::styled(
-							format!("Pending {:?}", self.git_state),
+							format!(
+								"Pending {:?}",
+								self.repo_state()
+							),
 							self.theme.warning(),
 						)),
 				)
@@ -869,7 +955,7 @@ impl Status {
 	}
 
 	fn repo_state_unclean(&self) -> bool {
-		self.git_state != RepoState::Clean
+		*self.repo_state() != RepoState::Clean
 	}
 
 	fn can_focus_diff(&self) -> bool {
@@ -947,21 +1033,29 @@ impl Status {
 		None
 	}
 
+	/// The history menu ignores untracked files, just like interactive rebase.
+	pub const fn tracked_clean(&self) -> Option<bool> {
+		self.tracked_clean
+	}
+
+	/// Other tabs reuse the same background scan without refreshing diffs.
+	pub fn refresh_status(&self) -> Result<()> {
+		self.changes_fetcher
+			.fetch(self.options.borrow().status_show_untracked())?;
+		Ok(())
+	}
+
 	///
 	pub fn update(&mut self) -> Result<()> {
 		if self.is_visible() {
-			let previous_branch = self.git_branch_name.last();
-			let current_branch = self.git_branch_name.lookup().ok();
-			if current_branch != previous_branch {
-				self.request_branch_compare();
-			}
-			let config =
-				self.options.borrow().status_show_untracked();
+			// Put the scan on the worker pool before secondary preview jobs.
+			self.refresh_status()?;
+			self.refresh_repo_context();
 			let diff_options = self.options.borrow().diff_options();
 
 			if self.right_pane == RightPane::File {
 				// Status equality does not imply content equality. Poll bytes
-				// independently, including when StatusPairUnchanged is ignored.
+				// independently of status notifications.
 				self.request_file_preview(false);
 			} else if self.right_pane == RightPane::Lfs {
 				if !self.lfs.selection_job.is_pending() {
@@ -970,21 +1064,10 @@ impl Status {
 			} else {
 				self.git_diff.refresh()?;
 			}
-			self.changes_fetcher.fetch(config)?;
 
 			if diff_options != self.line_stats_options {
 				self.line_stats_options = diff_options;
 				self.request_line_stats()?;
-			}
-
-			let repo = self.repo.borrow();
-			self.git_state =
-				sync::repo_state(&repo).unwrap_or(RepoState::Clean);
-			if self.git_state == RepoState::Clean {
-				self.repo_state_text.clear();
-			} else {
-				self.repo_state_text =
-					Self::repo_state_text(&repo, &self.git_state);
 			}
 		}
 
@@ -992,43 +1075,57 @@ impl Status {
 	}
 
 	///
-	pub fn anything_pending(&self) -> bool {
-		self.git_diff.is_pending()
-			|| self.changes_fetcher.is_pending()
-			|| self.git_line_stats.is_pending()
-			|| self.git_branch_compare.is_pending()
+	pub const fn loading_status(&self) -> bool {
+		self.index.is_pending() || self.index_wd.is_pending()
+	}
+
+	// Refreshes reuse the last snapshot. Only the first scan blocks the view.
+	pub fn foreground_pending(&self) -> bool {
+		(self.loading_status() && self.changes_fetcher.is_pending())
+			|| self.git_diff.is_pending()
 			|| self.file_preview.any_work_pending()
 			|| self.preview.job.is_pending()
-			|| self.lfs.paths_job.is_pending()
+			|| self.lfs.waiting.is_some()
+				&& self.lfs.paths_job.is_pending()
 			|| self.lfs.selection_job.is_pending()
 	}
 
-	/// Forward application-level async notifications to the full-file
-	/// preview used for newly added files.
+	#[cfg(test)]
+	pub fn anything_pending(&self) -> bool {
+		self.foreground_pending()
+			|| self.changes_fetcher.is_pending()
+			|| self.git_line_stats.is_pending()
+			|| self.git_branch_compare.is_pending()
+			|| self.context_job.is_pending()
+			|| self.lfs.paths_job.is_pending()
+	}
+
+	/// Return false for redundant context notifications. Other events may
+	/// still require a redraw by another component.
 	pub fn update_async(
 		&mut self,
 		ev: AsyncNotification,
-	) -> Result<()> {
+	) -> Result<bool> {
 		self.file_preview.update(ev);
 		match ev {
+			AsyncNotification::App(
+				AsyncAppNotification::RepoContext,
+			) => {
+				return Ok(self.context_job.take_last().is_some_and(
+					|job| self.apply_repo_context(job),
+				));
+			}
 			AsyncNotification::App(
 				AsyncAppNotification::StatusFilePreview,
 			) => self.apply_file_preview(),
 			AsyncNotification::App(
 				AsyncAppNotification::LfsStatus,
 			) => {
-				if let Some(job) = self.lfs.paths_job.take_last() {
-					if job.generation == self.lfs.paths_generation {
-						self.lfs.paths = Rc::new(job.tracked);
-						self.lfs.examined_paths = job.examined;
-						self.lfs.applied_paths_generation =
-							job.generation;
-						self.index
-							.set_lfs_paths(self.lfs.paths.clone());
-						self.index_wd
-							.set_lfs_paths(self.lfs.paths.clone());
-						self.update_diff()?;
-					}
+				if self.lfs.apply_paths() {
+					self.index.set_lfs_paths(self.lfs.paths.clone());
+					self.index_wd
+						.set_lfs_paths(self.lfs.paths.clone());
+					self.update_diff()?;
 				}
 			}
 			AsyncNotification::App(
@@ -1046,7 +1143,7 @@ impl Status {
 			}
 			_ => (),
 		}
-		Ok(())
+		Ok(true)
 	}
 
 	fn request_lfs_selection(&self) {
@@ -1130,17 +1227,10 @@ impl Status {
 		self.file_preview.clear();
 	}
 
-	fn check_remotes(&mut self) {
-		self.remotes.has_remote_for_fetch =
-			sync::get_default_remote_for_fetch(
-				&self.repo.borrow().clone(),
-			)
-			.is_ok();
-		self.remotes.has_remote_for_push =
-			sync::get_default_remote_for_push(
-				&self.repo.borrow().clone(),
-			)
-			.is_ok();
+	pub fn refresh_sync(&mut self) {
+		self.git_branch_state = None;
+		self.git_branch_state_branch = None;
+		self.refresh_repo_context();
 	}
 
 	///
@@ -1153,9 +1243,36 @@ impl Status {
 		// would associate its error text with a later scan and keep both status
 		// trees in their loading state.
 		if ev == AsyncGitNotification::StatusPairFailed {
+			self.tracked_clean = None;
+			self.permissions = (false, false);
+			self.update_permissions();
+			self.refresh_wd_empty_hint();
 			return self.update_status_failed();
 		}
 
+		if matches!(
+			ev,
+			AsyncGitNotification::StatusPairChanged
+				| AsyncGitNotification::StatusPairUnchanged
+		) {
+			let status = self.changes_fetcher.last_completed()?;
+			self.tracked_clean = status.as_ref().map(|snapshot| {
+				snapshot.staged.is_empty()
+					&& snapshot.workdir.iter().all(|item| {
+						item.status == StatusItemType::New
+					})
+			});
+			self.permissions = status
+				.map_or((false, false), |snapshot| {
+					(snapshot.can_sync, snapshot.can_stash)
+				});
+			self.update_permissions();
+		}
+
+		if ev == AsyncGitNotification::BranchCompare {
+			self.update_branch_compare();
+			return Ok(());
+		}
 		if !self.is_visible() {
 			return Ok(());
 		}
@@ -1177,18 +1294,16 @@ impl Status {
 					self.request_line_stats()?;
 				}
 			}
-			AsyncGitNotification::Branches => self.check_remotes(),
-			AsyncGitNotification::Push
-			| AsyncGitNotification::Pull
-			| AsyncGitNotification::CommitFiles => {
+			AsyncGitNotification::Branches => self.refresh_sync(),
+			AsyncGitNotification::CommitFiles => {
 				self.request_branch_compare();
 			}
-			AsyncGitNotification::BranchCompare => {
-				self.update_branch_compare();
-			}
-			_ => (),
+			_ => return Ok(()),
 		}
 
+		if self.index_wd.is_empty() {
+			self.refresh_wd_empty_hint();
+		}
 		Ok(())
 	}
 
@@ -1204,6 +1319,7 @@ impl Status {
 			.map(|item| item.path.clone());
 		self.index.set_items(&status.staged)?;
 		self.index_wd.set_items(&status.workdir)?;
+		self.refresh_staged_empty_hint();
 
 		if let Some(error) = self.changes_fetcher.take_failure()? {
 			self.queue.push(InternalEvent::ShowErrorMsg(format!(
@@ -1268,27 +1384,38 @@ impl Status {
 			.map(|item| item.path.clone());
 		self.index.set_items(&status.staged)?;
 		self.index_wd.set_items(&status.workdir)?;
+		self.refresh_staged_empty_hint();
 		self.request_lfs_paths(status);
 		self.update_diff()?;
-		self.request_branch_compare();
 		Ok(())
 	}
 
 	fn request_lfs_paths(&mut self, status: &StatusPair) {
 		if status.staged.is_empty()
 			&& status.workdir.is_empty()
-			&& self.lfs.paths.is_empty()
+			&& self.lfs.examined_paths.is_empty()
+			&& self.lfs.paths_generation
+				== self.lfs.applied_paths_generation
 		{
 			return;
 		}
+		self.lfs.cancelled.store(true, Ordering::Relaxed);
+		self.lfs.cancelled = Arc::default();
 		self.lfs.paths_generation =
 			self.lfs.paths_generation.wrapping_add(1);
+		let priority = self
+			.selected_status_item()
+			.map(|(item, _)| item.path)
+			.filter(|path| !self.lfs.examined_paths.contains(path));
 		self.lfs.paths_job.spawn_io(PathsJob {
 			repo: self.repo.borrow().clone(),
 			status: status.clone(),
 			generation: self.lfs.paths_generation,
+			cancelled: Arc::clone(&self.lfs.cancelled),
+			priority,
 			tracked: HashSet::new(),
 			examined: HashSet::new(),
+			error: None,
 		});
 	}
 
@@ -1354,17 +1481,33 @@ impl Status {
 		};
 		self.diff.set_file_position(file_pos);
 		let selection = self.selected_status_item();
+		self.lfs.record_wait(
+			selection.as_ref().map(|(item, _)| item.path.as_str()),
+		);
 		if self.present_lfs_selection(selection.as_ref())? {
+			self.git_diff.cancel()?;
 			return Ok(());
 		}
 		if let Some((item, is_stage)) = selection {
-			if self.lfs.paths_generation
-				!= self.lfs.applied_paths_generation
-				&& !self.lfs.examined_paths.contains(&item.path)
-			{
+			if self.lfs.waiting.is_some() {
+				self.git_diff.cancel()?;
 				self.right_pane = RightPane::Diff;
 				self.clear_file_preview();
 				self.diff.clear(true);
+				self.sync_right_focus();
+				return Ok(());
+			}
+			if let Some(error) =
+				self.lfs.error.as_ref().filter(|_| {
+					!self.lfs.examined_paths.contains(&item.path)
+				}) {
+				self.git_diff.cancel()?;
+				self.lfs.lines = vec![format!(
+					"Could not check Git LFS status: {error}"
+				)];
+				self.right_pane = RightPane::Lfs;
+				self.clear_file_preview();
+				self.diff.clear(false);
 				self.sync_right_focus();
 				return Ok(());
 			}
@@ -1382,6 +1525,10 @@ impl Status {
 			};
 
 			if uses_full_file_preview(item.status) {
+				self.git_diff.cancel()?;
+				if self.right_pane == RightPane::Diff {
+					self.diff.clear(false);
+				}
 				let preview_key = (path, is_stage);
 				let needs_load =
 					self.preview.key.as_ref() != Some(&preview_key);
@@ -1404,29 +1551,19 @@ impl Status {
 			}
 
 			if self.diff.current() == (path.clone(), is_stage) {
-				// we are already showing a diff of the right file
-				// maybe the diff changed (outside file change)
 				if let Some((params, last)) =
 					self.git_diff.last_arc()?
 				{
 					if params == diff_params {
-						// all params match, so we might need to update
 						self.diff
 							.update(path, is_stage, last, diff_type);
-					} else {
-						// params changed, we need to request the right diff
-						self.request_diff(
-							diff_params,
-							path,
-							is_stage,
-						)?;
+						return Ok(());
 					}
 				}
-			} else {
-				// we dont show the right diff right now, so we need to request
-				self.request_diff(diff_params, path, is_stage)?;
 			}
+			self.request_diff(diff_params, path, is_stage)?;
 		} else {
+			self.git_diff.cancel()?;
 			self.right_pane = RightPane::Diff;
 			self.clear_file_preview();
 			self.sync_right_focus();
@@ -1465,8 +1602,8 @@ impl Status {
 	}
 
 	fn push(&self, force: bool) {
-		if self.can_push() {
-			if let Some(branch) = self.git_branch_name.last() {
+		if self.can_push(force) {
+			if let Some(branch) = self.branch_name_cached() {
 				self.queue.push(InternalEvent::ConfirmAction(
 					Action::ForcePush(branch, force),
 				));
@@ -1481,18 +1618,15 @@ impl Status {
 	}
 
 	fn pull(&self) {
-		if let Some(branch) = self.git_branch_name.last() {
-			self.queue.push(InternalEvent::Pull(branch));
+		if self.can_pull() {
+			if let Some(branch) = self.branch_name_cached() {
+				self.queue.push(InternalEvent::Pull(branch));
+			}
 		}
 	}
 
-	fn undo_last_commit(&self) {
-		self.queue
-			.push(InternalEvent::ConfirmAction(Action::UndoCommit));
-	}
-
 	pub fn request_branch_compare(&self) {
-		if let Some(branch) = self.git_branch_name.last() {
+		if let Some(branch) = self.branch_name_cached() {
 			self.git_branch_compare.spawn(
 				AsyncBranchCompareJob::new(
 					self.repo.borrow().clone(),
@@ -1537,7 +1671,10 @@ impl Status {
 			if let Some((branch, result)) = job.result() {
 				// A queued comparison can finish after the user switched
 				// branches. Never apply that stale result to the new branch.
-				if self.git_branch_name.last().as_deref()
+				if self
+					.repo_context
+					.as_ref()
+					.and_then(|ctx| ctx.branch.as_deref())
 					== Some(branch.as_str())
 				{
 					self.git_branch_state = result.ok();
@@ -1547,67 +1684,73 @@ impl Status {
 		}
 	}
 
-	fn can_push(&self) -> bool {
-		let Some(branch) = self.git_branch_name.last() else {
-			return false;
-		};
-		if self.git_branch_state_branch.as_ref() != Some(&branch) {
-			return false;
+	pub fn can_stash(&self) -> bool {
+		self.can_stash.get()
+	}
+
+	pub fn can_sync(&self) -> bool {
+		self.can_sync.get() && *self.repo_state() == RepoState::Clean
+	}
+
+	fn branch_sync(&self) -> Option<&BranchSync> {
+		let branch = self.repo_context.as_ref()?.branch.as_deref()?;
+		if self.git_branch_state_branch.as_deref() != Some(branch) {
+			return None;
 		}
-		let is_ahead = self
-			.git_branch_state
-			.as_ref()
-			.is_none_or(|state| state.ahead > 0);
-
-		is_ahead && self.remotes.has_remote_for_push
+		self.git_branch_state.as_ref()
 	}
 
-	const fn can_fetch(&self) -> bool {
-		self.remotes.has_remote_for_fetch
+	pub fn push_kind(&self) -> Option<BranchPush> {
+		if !self.can_sync() {
+			return None;
+		}
+		self.branch_sync()?.push
 	}
 
-	fn can_pull(&self) -> bool {
+	fn can_push(&self, force: bool) -> bool {
+		self.push_kind()
+			.is_some_and(|kind| (kind == BranchPush::Force) == force)
+	}
+
+	fn can_fetch(&self) -> bool {
+		self.can_sync()
+			&& self
+				.repo_context
+				.as_ref()
+				.is_some_and(|ctx| ctx.has_fetch_remote)
+	}
+
+	// A manual fetch remains valid on a clean tree, even when the bar
+	// has a more specific next step for this branch.
+	fn show_fetch(&self) -> bool {
 		self.can_fetch()
-			&& self.git_branch_state.is_some()
-			&& self.git_branch_name.last().is_some_and(|branch| {
-				self.git_branch_state_branch.as_ref() == Some(&branch)
-			})
+			&& !self.can_pull()
+			&& self.push_kind().is_none()
+	}
+
+	pub fn can_pull(&self) -> bool {
+		self.can_sync()
+			&& self
+				.branch_ahead_behind()
+				.is_some_and(|(_, behind)| behind > 0)
 	}
 
 	fn can_abort_merge(&self) -> bool {
-		self.git_state == RepoState::Merge
+		*self.repo_state() == RepoState::Merge
 	}
 
 	fn pending_rebase(&self) -> bool {
-		self.git_state == RepoState::Rebase
+		*self.repo_state() == RepoState::Rebase
 	}
 
 	fn pending_revert(&self) -> bool {
-		self.git_state == RepoState::Revert
-	}
-
-	pub fn revert_pending_state(&self) {
-		try_or_popup!(
-			self,
-			"revert pending state",
-			sync::abort_pending_state(&self.repo.borrow())
-		);
-	}
-
-	pub fn abort_rebase(&self) {
-		try_or_popup!(
-			self,
-			"abort rebase",
-			sync::abort_pending_rebase(&self.repo.borrow())
-		);
+		*self.repo_state() == RepoState::Revert
 	}
 
 	fn continue_rebase(&self) {
-		try_or_popup!(
-			self,
-			"continue rebase",
-			sync::continue_pending_rebase(&self.repo.borrow())
-		);
+		self.queue.push(InternalEvent::RepoOperation(
+			RepoOperation::ContinueRebase,
+		));
 	}
 
 	fn commands_nav(
@@ -1644,13 +1787,18 @@ impl Status {
 			CommandInfo::new(
 				crate::components::CommandText::new(
 					format!(
-						"{} [/]",
-						crate::i18n::tr("Filter", "过滤")
+						"{} [{}]",
+						crate::i18n::tr("Filter", "过滤"),
+						self.key_config.get_hint(
+							self.key_config.keys.inline_filter
+						)
 					),
 					"filter changed file paths inline",
 					"-- Changes --",
 				),
-				!focus_on_diff,
+				!focus_on_diff
+					&& (self.dirty_counts() != (0, 0)
+						|| !self.filter_input.get_text().is_empty()),
 				(self.visible && !focus_on_diff) || force_all,
 			)
 			.order(strings::order::NAV),
@@ -1658,7 +1806,7 @@ impl Status {
 		out.push(
 			CommandInfo::new(
 				strings::commands::select_staging(&self.key_config),
-				!focus_on_diff,
+				!focus_on_diff && !self.index.is_empty(),
 				(self.visible
 					&& !focus_on_diff
 					&& self.focus == Focus::WorkDir)
@@ -1669,7 +1817,7 @@ impl Status {
 		out.push(
 			CommandInfo::new(
 				strings::commands::select_unstaged(&self.key_config),
-				!focus_on_diff,
+				!focus_on_diff && !self.index_wd.is_empty(),
 				(self.visible
 					&& !focus_on_diff
 					&& self.focus == Focus::Stage)
@@ -1696,7 +1844,9 @@ mod tests {
 	fn inline_filter_matches_cjk_and_clears_on_esc() {
 		use crate::{app::Environment, components::Component};
 		use asyncgit::StatusItem;
-		use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+		use crossterm::event::{
+			Event, KeyCode, KeyEvent, KeyModifiers,
+		};
 
 		let env = Environment::test_env();
 		let mut status = Status::new(&env);
@@ -1779,6 +1929,7 @@ mod tests {
 			status.show().unwrap();
 			let event = wait_for_status_scan(&receiver);
 			status.update_git(event).unwrap();
+			assert_eq!(status.tracked_clean(), Some(true));
 			assert!(!status.git_line_stats.is_pending());
 			assert!(!status.line_stats_dirty);
 			assert_eq!(status.staged_line_stats, (0, 0));
@@ -2009,6 +2160,8 @@ mod tests {
 		let mut status = Status::new(&env);
 		status
 			.apply_status_snapshot(&StatusPair {
+				can_sync: false,
+				can_stash: true,
 				staged: [].into(),
 				workdir: [StatusItem {
 					path: "asset.bin".into(),
@@ -2108,8 +2261,202 @@ mod tests {
 	}
 
 	#[test]
+	fn sync_commands_and_keys_require_a_clean_index_and_worktree() {
+		use crate::{
+			app::Environment, components::Component, strings,
+		};
+		use asyncgit::sync;
+		use crossterm::event::{Event, KeyEvent};
+		use std::{fs, path::Path};
+
+		let (dir, repo) = git2_testing::repo_init();
+		repo.remote("origin", dir.path().to_str().unwrap()).unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let mut status = Status::new(&env);
+		status.git_branch_state_branch = status.current_branch();
+		assert!(!status.can_sync());
+		let path = Path::new("tracked.txt");
+		let file = dir.path().join(path);
+		fs::write(&file, "initial").unwrap();
+		sync::stage_add_file(&env.repo.borrow(), path).unwrap();
+		sync::commit(&env.repo.borrow(), "initial").unwrap();
+
+		let check = |status: &mut Status, counts| {
+			status.refresh_status().unwrap();
+			status
+				.update_git(wait_for_status_scan(&receiver))
+				.unwrap();
+			assert_eq!(status.dirty_counts(), counts);
+			let clean = counts == (0, 0);
+			assert_eq!(status.tracked_clean(), Some(clean));
+			assert_eq!(status.can_stash(), !clean);
+			assert_eq!(
+				sync::status::ensure_clean_for_sync(
+					&env.repo.borrow()
+				)
+				.is_ok(),
+				clean
+			);
+			let config = &env.key_config;
+			let keys = &config.keys;
+			use asyncgit::{BranchPush, BranchSync};
+			// Expected toolbar order here is pull, fetch, push, force push.
+			for (ahead, behind, push, visible) in [
+				(0, 0, None, [false, true, false, false]),
+				(
+					2,
+					0,
+					Some(BranchPush::FastForward(2)),
+					[false, false, true, false],
+				),
+				(0, 2, None, [true, false, false, false]),
+				(
+					1,
+					1,
+					Some(BranchPush::Force),
+					[true, false, false, true],
+				),
+				(1, 1, None, [true, false, false, false]),
+				(
+					0,
+					0,
+					Some(BranchPush::Publish),
+					[false, false, true, false],
+				),
+			] {
+				status.git_branch_state = Some(BranchSync {
+					upstream: Some(sync::BranchCompare {
+						ahead,
+						behind,
+					}),
+					push,
+				});
+				let mut commands = Vec::new();
+				status.commands(&mut commands, false);
+				for ((key, text), show) in [
+					(
+						&keys.pull,
+						strings::commands::status_pull(config),
+					),
+					(
+						&keys.fetch,
+						strings::commands::status_fetch(config),
+					),
+					(
+						&keys.push,
+						strings::commands::status_push(config),
+					),
+					(
+						&keys.force_push,
+						strings::commands::status_force_push(config),
+					),
+				]
+				.into_iter()
+				.zip(visible)
+				{
+					assert_eq!(
+						commands.iter().any(|c| c.text == text
+							&& c.show_in_quickbar()),
+						clean && show,
+						"{} {ahead}/{behind}",
+						text.name
+					);
+					env.queue.clear();
+					status
+						.event(&Event::Key(KeyEvent::from(key)))
+						.unwrap();
+					assert_eq!(
+						env.queue.pop().is_some(),
+						clean && (show || *key == keys.fetch),
+						"{} {ahead}/{behind}",
+						text.name
+					);
+				}
+			}
+		};
+
+		check(&mut status, (0, 0));
+		fs::write(&file, "edited").unwrap();
+		check(&mut status, (0, 1));
+		sync::stage_add_file(&env.repo.borrow(), path).unwrap();
+		check(&mut status, (1, 0));
+		fs::write(&file, "more edits").unwrap();
+		check(&mut status, (1, 1));
+		sync::stage_add_file(&env.repo.borrow(), path).unwrap();
+		sync::commit(&env.repo.borrow(), "clean again").unwrap();
+		check(&mut status, (0, 0));
+	}
+
+	#[test]
+	fn hidden_context_refresh_updates_branch_and_gates_stale_results()
+	{
+		use crate::{
+			app::Environment, AsyncAppNotification, AsyncNotification,
+		};
+		use asyncgit::sync::RepoState;
+		let (dir, repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let (sender, _git_receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let mut status = Status::new(&env);
+		status.visible = false;
+		status.permissions = (true, false);
+		status.update_permissions();
+		assert!(status.can_sync());
+		let old = super::ContextJob {
+			repo: env.repo.borrow().clone(),
+			generation: status.context_generation,
+			context: status.repo_context.clone(),
+			state_text: String::new(),
+		};
+		let head = repo.head().unwrap().peel_to_commit().unwrap();
+		repo.branch("context-test", &head, false).unwrap();
+		repo.set_head("refs/heads/context-test").unwrap();
+		let marker = repo.path().join("MERGE_HEAD");
+		std::fs::write(&marker, format!("{}\n", head.id())).unwrap();
+		let refresh = |status: &mut Status| {
+			status.refresh_repo_context();
+			let notification = receiver
+				.recv_timeout(Duration::from_secs(5))
+				.unwrap();
+			assert_eq!(
+				notification,
+				AsyncAppNotification::RepoContext
+			);
+			status
+				.update_async(AsyncNotification::App(notification))
+				.unwrap()
+		};
+		assert!(refresh(&mut status));
+		assert!(!refresh(&mut status));
+		assert_eq!(
+			status.branch_name_cached().as_deref(),
+			Some("context-test")
+		);
+		assert_eq!(*status.repo_state(), RepoState::Merge);
+		assert!(!env.can_sync.get());
+		status.apply_repo_context(old);
+		assert_eq!(*status.repo_state(), RepoState::Merge);
+		assert!(!status.can_sync());
+		std::fs::remove_file(marker).unwrap();
+		refresh(&mut status);
+		assert_eq!(*status.repo_state(), RepoState::Clean);
+		assert!(env.can_sync.get());
+		wait_for_status_jobs(&status);
+	}
+
+	#[test]
 	fn fetch_is_available_without_an_upstream_branch() {
-		use crate::{app::Environment, queue::InternalEvent};
+		use crate::{
+			app::Environment, queue::InternalEvent,
+			AsyncAppNotification, AsyncNotification,
+		};
 
 		let (dir, repo) = git2_testing::repo_init();
 		let branch =
@@ -2122,14 +2469,28 @@ mod tests {
 
 		let mut env = Environment::test_env();
 		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let (sender, context_receiver) =
+			crossbeam_channel::unbounded();
+		env.sender_app = sender;
 		let mut status = Status::new(&env);
-		status.check_remotes();
+		status.refresh_status().unwrap();
+		status.update_git(wait_for_status_scan(&receiver)).unwrap();
 		assert!(!status.can_fetch());
 		status.fetch();
 		assert!(env.queue.pop().is_none());
 
 		repo.remote("origin", dir.path().to_str().unwrap()).unwrap();
-		status.check_remotes();
+		status.refresh_sync();
+		assert!(!status.can_fetch());
+		let notification = context_receiver
+			.recv_timeout(Duration::from_secs(5))
+			.unwrap();
+		assert_eq!(notification, AsyncAppNotification::RepoContext);
+		status
+			.update_async(AsyncNotification::App(notification))
+			.unwrap();
 		assert!(status.can_fetch());
 		assert!(!status.can_pull());
 
@@ -2138,6 +2499,7 @@ mod tests {
 			env.queue.pop(),
 			Some(InternalEvent::FetchRemotes)
 		));
+		wait_for_status_jobs(&status);
 	}
 
 	#[test]
@@ -2343,16 +2705,18 @@ mod tests {
 		std::fs::write(&path, b"\0other").unwrap();
 		status.visible = true;
 		status.update().unwrap();
-		let notification = receiver
-			.recv_timeout(std::time::Duration::from_secs(5))
-			.unwrap();
-		assert_eq!(
-			notification,
-			AsyncAppNotification::StatusFilePreview
-		);
-		status
-			.update_async(AsyncNotification::App(notification))
-			.unwrap();
+		loop {
+			let notification = receiver
+				.recv_timeout(Duration::from_secs(5))
+				.unwrap();
+			status
+				.update_async(AsyncNotification::App(notification))
+				.unwrap();
+			if notification == AsyncAppNotification::StatusFilePreview
+			{
+				break;
+			}
+		}
 		assert_ne!(status.preview.hash, hash);
 		assert!(status.git_diff.last().unwrap().is_none());
 		assert!(!status.git_diff.is_pending());
@@ -2419,7 +2783,9 @@ impl Component for Status {
 					self.focus == Focus::Diff || force_all,
 				));
 				out.push(CommandInfo::new(
-					strings::commands::find_file(&self.key_config),
+					strings::commands::search_content(
+						&self.key_config,
+					),
 					self.preview.key.is_some(),
 					self.focus == Focus::Diff || force_all,
 				));
@@ -2443,7 +2809,10 @@ impl Component for Status {
 								"toggle fullscreen diff zoom",
 								"切换全屏差异预览",
 							),
-							crate::i18n::tr("-- Diff --", "-- 差异 --"),
+							crate::i18n::tr(
+								"-- Diff --",
+								"-- 差异 --",
+							),
 						),
 						true,
 						true,
@@ -2457,7 +2826,14 @@ impl Component for Status {
 							"switch previous/next file while in diff",
 							"-- Diff --",
 						),
-						true,
+						match self.diff_target {
+							DiffTarget::WorkingDir => {
+								self.index_wd.file_count() > 1
+							}
+							DiffTarget::Stage => {
+								self.index.file_count() > 1
+							}
+						},
 						true,
 					)
 					.order(strings::order::NAV),
@@ -2486,20 +2862,20 @@ impl Component for Status {
 
 			out.push(CommandInfo::new(
 				strings::commands::status_push(&self.key_config),
-				self.can_push(),
+				self.can_push(false),
 				!focus_on_diff,
 			));
 			out.push(CommandInfo::new(
 				strings::commands::status_force_push(
 					&self.key_config,
 				),
-				true,
-				self.can_push() && !focus_on_diff,
+				self.can_push(true),
+				!focus_on_diff,
 			));
 
 			out.push(CommandInfo::new(
 				strings::commands::status_fetch(&self.key_config),
-				self.can_fetch(),
+				self.show_fetch(),
 				!focus_on_diff,
 			));
 			out.push(CommandInfo::new(
@@ -2508,21 +2884,9 @@ impl Component for Status {
 				!focus_on_diff,
 			));
 
-			out.push(CommandInfo::new(
-				strings::commands::undo_commit(&self.key_config),
-				true,
-				(!self.pending_rebase() && !focus_on_diff)
-					|| force_all,
-			));
-
 			out.push(
 				CommandInfo::new(
-					crate::components::CommandText::with_key(
-						crate::i18n::tr("Resolve conflicts", "解决冲突"),
-						"R",
-						"open interactive merge/rebase conflict resolver",
-						"-- Changes --",
-					),
+					strings::commands::resolve_conflicts(),
 					self.has_conflicted_files(),
 					self.has_conflicted_files() || force_all,
 				)
@@ -2551,12 +2915,6 @@ impl Component for Status {
 				strings::commands::abort_revert(&self.key_config),
 				true,
 				self.pending_revert() || force_all,
-			));
-
-			out.push(CommandInfo::new(
-				strings::commands::view_submodules(&self.key_config),
-				true,
-				true,
 			));
 
 			out.push(
@@ -2594,19 +2952,31 @@ impl Component for Status {
 			}
 
 			if let Event::Mouse(mouse) = ev {
-				let pos =
-					ratatui::layout::Position::new(mouse.column, mouse.row);
+				let pos = ratatui::layout::Position::new(
+					mouse.column,
+					mouse.row,
+				);
 				let right_area = self.split.right_area();
 				let split_visible = !(self.focus == Focus::Diff
 					&& self.split.is_zoomed());
 				if self
 					.split
-					.handle_mouse(*mouse, &self.options, split_visible)
+					.handle_mouse(
+						*mouse,
+						&self.options,
+						split_visible,
+					)
 					.is_consumed()
 				{
 					return Ok(EventState::Consumed);
 				}
 				match mouse.kind {
+					MouseEventKind::Down(MouseButton::Right)
+						if self.split.is_zoomed() =>
+					{
+						self.split.set_zoomed(false);
+						return Ok(EventState::Consumed);
+					}
 					MouseEventKind::Down(MouseButton::Left) => {
 						if split_visible
 							&& self.filter_area.get().contains(pos)
@@ -2619,22 +2989,26 @@ impl Component for Status {
 							&& self.wd_area.get().contains(pos)
 						{
 							self.switch_focus(Focus::WorkDir)?;
-							if self.index_wd.select_at_row(mouse.row) {
-								self.update_diff()?;
+							if self.index_wd.click(*mouse) {
+								self.toggle_diff_zoom()?;
 							}
 							return Ok(EventState::Consumed);
 						} else if split_visible
 							&& self.stage_area.get().contains(pos)
 						{
 							self.switch_focus(Focus::Stage)?;
-							if self.index.select_at_row(mouse.row) {
-								self.update_diff()?;
+							if self.index.click(*mouse) {
+								self.toggle_diff_zoom()?;
 							}
 							return Ok(EventState::Consumed);
 						} else if right_area.contains(pos)
-							&& self.can_focus_diff()
+							&& (self.can_focus_diff()
+								|| self.is_focus_on_diff())
 						{
 							self.switch_focus(Focus::Diff)?;
+							if self.right_pane == RightPane::Diff {
+								self.diff.click(right_area, *mouse);
+							}
 							return Ok(EventState::Consumed);
 						}
 					}
@@ -2703,15 +3077,13 @@ impl Component for Status {
 				}
 				if self.focus == Focus::Diff
 					&& k.modifiers.is_empty()
-					&& matches!(
-						k.code,
-						KeyCode::Char('[' | ']')
-					) {
+					&& matches!(k.code, KeyCode::Char('[' | ']'))
+				{
 					let forward = k.code == KeyCode::Char(']');
 					let moved = match self.diff_target {
-						DiffTarget::WorkingDir => {
-							self.index_wd.select_adjacent_file(forward)
-						}
+						DiffTarget::WorkingDir => self
+							.index_wd
+							.select_adjacent_file(forward),
 						DiffTarget::Stage => {
 							self.index.select_adjacent_file(forward)
 						}
@@ -2821,12 +3193,13 @@ impl Component for Status {
 					k,
 					self.key_config.keys.force_push,
 				) && !self.is_focus_on_diff()
-					&& self.can_push()
+					&& self.can_push(true)
 				{
 					self.push(true);
 					Ok(EventState::Consumed)
 				} else if key_match(k, self.key_config.keys.push)
 					&& !self.is_focus_on_diff()
+					&& self.can_push(false)
 				{
 					self.push(false);
 					Ok(EventState::Consumed)
@@ -2841,16 +3214,6 @@ impl Component for Status {
 					&& self.can_pull()
 				{
 					self.pull();
-					Ok(EventState::Consumed)
-				} else if key_match(
-					k,
-					self.key_config.keys.undo_commit,
-				) && !self.is_focus_on_diff()
-				{
-					self.undo_last_commit();
-					self.queue.push(InternalEvent::Update(
-						NeedsUpdate::ALL,
-					));
 					Ok(EventState::Consumed)
 				} else if key_match(
 					k,
@@ -2886,12 +3249,6 @@ impl Component for Status {
 					self.queue.push(InternalEvent::Update(
 						NeedsUpdate::ALL,
 					));
-					Ok(EventState::Consumed)
-				} else if key_match(
-					k,
-					self.key_config.keys.view_submodules,
-				) {
-					self.queue.push(InternalEvent::ViewSubmodules);
 					Ok(EventState::Consumed)
 				} else if self.right_pane == RightPane::File
 					&& self.focus == Focus::Diff
@@ -2951,8 +3308,8 @@ impl Component for Status {
 			self.apply_status_snapshot(&status)?;
 		}
 
-		self.check_remotes();
 		self.update()?;
+		self.refresh_wd_empty_hint();
 
 		Ok(())
 	}

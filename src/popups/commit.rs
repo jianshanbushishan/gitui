@@ -22,7 +22,7 @@ use asyncgit::{
 	},
 	StatusItem, StatusItemType,
 };
-use crossbeam_channel::Sender;
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use ratatui::{
 	layout::{Alignment, Rect},
@@ -47,7 +47,10 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use super::ExternalEditorPopup;
+use super::{
+	choice::{ChoiceEvent, ChoiceLayout},
+	ExternalEditorPopup,
+};
 
 #[derive(Clone, Copy)]
 enum Mode {
@@ -74,6 +77,8 @@ enum AiOutcome {
 }
 
 type AiGenerationResult = Result<AiOutcome>;
+type PrepareResult =
+	std::result::Result<(String, HookResult), String>;
 
 fn run_ai_generation_worker(
 	repo: &asyncgit::sync::RepoPath,
@@ -83,8 +88,10 @@ fn run_ai_generation_worker(
 ) -> AiGenerationResult {
 	let diff = asyncgit::sync::diff::get_staged_diff_for_ai(repo)?;
 	let workdir = asyncgit::sync::utils::repo_work_dir(repo)?;
-	let recent_messages =
-		sync::get_recent_commit_messages(repo, AI_COMMIT_HISTORY_LENGTH)?;
+	let recent_messages = sync::get_recent_commit_messages(
+		repo,
+		AI_COMMIT_HISTORY_LENGTH,
+	)?;
 	let input = ai_commit::build_input(&diff, &recent_messages);
 	let message = ai_commit::run(
 		command,
@@ -94,13 +101,13 @@ fn run_ai_generation_worker(
 	)?;
 	// Verify staged diff freshness on the worker thread so the UI thread
 	// never blocks running a full-index libgit2 diff.
-	let outcome = match asyncgit::sync::diff::get_staged_diff_for_ai(repo)
-	{
-		std::result::Result::Ok(current) if current == diff => {
-			AiOutcome::Ready(message)
-		}
-		_ => AiOutcome::StagedDiffChanged,
-	};
+	let outcome =
+		match asyncgit::sync::diff::get_staged_diff_for_ai(repo) {
+			std::result::Result::Ok(current) if current == diff => {
+				AiOutcome::Ready(message)
+			}
+			_ => AiOutcome::StagedDiffChanged,
+		};
 	Ok(outcome)
 }
 
@@ -134,11 +141,13 @@ pub struct CommitPopup {
 	ai_overwrite_armed: Option<Instant>,
 	ai_previous_draft: Option<String>,
 	ai_generated_text: Option<String>,
+	prepare_result: Option<Receiver<PrepareResult>>,
 	commit_pending: bool,
 	commit_result: Arc<Mutex<Option<CommitJobOutcome>>>,
 	has_head: bool,
 	conventional_picker_open: bool,
 	conventional_selection: usize,
+	picker_layout: std::cell::Cell<Option<ChoiceLayout>>,
 }
 
 const FIRST_LINE_LIMIT: usize = 50;
@@ -196,16 +205,20 @@ impl CommitPopup {
 			ai_overwrite_armed: None,
 			ai_previous_draft: None,
 			ai_generated_text: None,
+			prepare_result: None,
 			commit_pending: false,
 			commit_result: Arc::new(Mutex::new(None)),
 			has_head: false,
 			conventional_picker_open: false,
 			conventional_selection: 0,
+			picker_layout: std::cell::Cell::default(),
 		}
 	}
 
 	pub const fn any_work_pending(&self) -> bool {
-		self.ai_pending || self.commit_pending
+		self.ai_pending
+			|| self.commit_pending
+			|| self.prepare_result.is_some()
 	}
 
 	pub fn set_staged_summary(&mut self, summary: Option<String>) {
@@ -282,9 +295,9 @@ impl CommitPopup {
 			&& self.commit_template.as_deref()
 				!= Some(initial_input.as_str());
 		if has_user_draft {
-			let armed = self.ai_overwrite_armed.is_some_and(|t| {
-				t.elapsed() <= AI_OVERWRITE_WINDOW
-			});
+			let armed = self
+				.ai_overwrite_armed
+				.is_some_and(|t| t.elapsed() <= AI_OVERWRITE_WINDOW);
 			if !armed {
 				self.ai_overwrite_armed = Some(Instant::now());
 				let hint = self.key_config.get_hint(
@@ -342,8 +355,16 @@ impl CommitPopup {
 
 	pub fn update_async(&mut self, ev: AsyncNotification) {
 		if ev
-			== AsyncNotification::App(AsyncAppNotification::CommitDone)
-		{
+			== AsyncNotification::App(
+				AsyncAppNotification::CommitPrepared,
+			) {
+			self.finish_prepare();
+			return;
+		}
+		if ev
+			== AsyncNotification::App(
+				AsyncAppNotification::CommitDone,
+			) {
 			self.finish_async_commit();
 			return;
 		}
@@ -397,13 +418,14 @@ impl CommitPopup {
 				let gen_hint = self.key_config.get_hint(
 					self.key_config.keys.generate_commit_message,
 				);
-				let toast = if self.ai_previous_draft.is_some() {
-					format!(
+				let toast =
+					if self.ai_previous_draft.is_some() {
+						format!(
 						"AI draft ready · [^z] undo · [{gen_hint}] regen"
 					)
-				} else {
-					format!("AI draft ready · [{gen_hint}] regenerate")
-				};
+					} else {
+						format!("AI draft ready · [{gen_hint}] regenerate")
+					};
 				self.queue.push(InternalEvent::ShowToast(toast));
 			}
 			std::result::Result::Ok(AiOutcome::StagedDiffChanged) => {
@@ -418,6 +440,99 @@ impl CommitPopup {
 			Err(error) => {
 				self.queue.push(InternalEvent::ShowErrorMsg(
 					format!("AI commit message error:\n{error:#}"),
+				));
+			}
+		}
+	}
+
+	fn start_prepare(
+		&mut self,
+		source: PrepareCommitMsgSource,
+	) -> Result<()> {
+		let repo = self.repo.borrow().clone();
+		if !sync::has_prepare_commit_msg_hook(&repo)? {
+			return Ok(());
+		}
+		let mut message = self.input.get_text().to_owned();
+		let sender = self.ai_sender.clone();
+		let (send, result) = bounded(1);
+		thread::Builder::new()
+			.name("gitui-prepare-commit-msg".to_owned())
+			.spawn(move || {
+				let outcome = std::panic::catch_unwind(move || {
+					sync::hooks_prepare_commit_msg(
+						&repo,
+						source,
+						&mut message,
+					)
+					.map(|status| (message, status))
+					.map_err(|error| error.to_string())
+				})
+				.unwrap_or_else(|_| {
+					Err("Hook worker stopped unexpectedly".into())
+				});
+				let _ = send.send(outcome);
+				let _ =
+					sender.send(AsyncAppNotification::CommitPrepared);
+			})?;
+		self.prepare_result = Some(result);
+		let close =
+			self.key_config.get_hint(self.key_config.keys.exit_popup);
+		self.input.set_title(format!(
+			"{} · [{close}] {}",
+			crate::i18n::tr(
+				"Preparing commit message…",
+				"正在准备提交说明…"
+			),
+			crate::i18n::tr("Close", "关闭"),
+		));
+		Ok(())
+	}
+
+	fn finish_prepare(&mut self) {
+		let Some(receiver) = self.prepare_result.take() else {
+			return;
+		};
+		let outcome = match receiver.try_recv() {
+			std::result::Result::Ok(result) => result,
+			Err(TryRecvError::Empty) => {
+				self.prepare_result = Some(receiver);
+				return;
+			}
+			Err(TryRecvError::Disconnected) => {
+				Err("Hook worker disconnected".into())
+			}
+		};
+		if !self.is_visible() {
+			return;
+		}
+		self.restore_mode_title();
+		match outcome {
+			std::result::Result::Ok((message, status)) => {
+				if let HookResult::NotOk(error) = status {
+					log::error!(
+						"prepare-commit-msg hook rejection: {error}"
+					);
+					self.queue.push(InternalEvent::ShowWarningToast(
+						format!(
+							"prepare-commit-msg hook failed: {error}"
+						),
+					));
+				}
+				if message != self.input.get_text() {
+					let cursor = self.input.cursor();
+					self.input.set_text(message);
+					if let Some((row, col)) = cursor {
+						self.input.set_cursor(row, col);
+					}
+				}
+			}
+			Err(error) => {
+				self.hide();
+				self.queue.push(InternalEvent::ShowErrorMsg(
+					format!(
+						"prepare-commit-msg hook error:\n{error}"
+					),
 				));
 			}
 		}
@@ -469,9 +584,9 @@ impl CommitPopup {
 			}
 			CommitJobOutcome::Error(err) => {
 				self.restore_mode_title();
-				self.queue.push(InternalEvent::ShowErrorMsg(format!(
-					"commit error:\n{err}"
-				)));
+				self.queue.push(InternalEvent::ShowErrorMsg(
+					format!("commit error:\n{err}"),
+				));
 			}
 		}
 	}
@@ -531,7 +646,10 @@ impl CommitPopup {
 		let left_reserved = u16::try_from(title_width)
 			.unwrap_or(u16::MAX)
 			.saturating_add(3);
-		let available = area.width.saturating_sub(left_reserved).saturating_sub(1);
+		let available = area
+			.width
+			.saturating_sub(left_reserved)
+			.saturating_sub(1);
 		if available < 4 {
 			return;
 		}
@@ -539,11 +657,13 @@ impl CommitPopup {
 		let display = if label.width() <= usize::from(available) {
 			label
 		} else {
-			let inner_budget = usize::from(available.saturating_sub(2));
+			let inner_budget =
+				usize::from(available.saturating_sub(2));
 			let mut trimmed = String::new();
 			let mut used = 0;
 			for ch in name.chars() {
-				let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+				let w = unicode_width::UnicodeWidthChar::width(ch)
+					.unwrap_or(0);
 				if used + w + 1 > inner_budget {
 					break;
 				}
@@ -552,7 +672,8 @@ impl CommitPopup {
 			}
 			format!("{{{trimmed}…}}")
 		};
-		let disp_w = u16::try_from(display.width()).unwrap_or(available);
+		let disp_w =
+			u16::try_from(display.width()).unwrap_or(available);
 		let rect = Rect::new(
 			area.x + area.width.saturating_sub(disp_w + 1),
 			area.y,
@@ -571,7 +692,8 @@ impl CommitPopup {
 		let y = area.y + area.height.saturating_sub(1);
 		let inner_x = area.x + 1;
 		let inner_w = area.width.saturating_sub(2);
-		let right_u16 = self.draw_bottom_right(f, inner_x, y, inner_w);
+		let right_u16 =
+			self.draw_bottom_right(f, inner_x, y, inner_w);
 		self.draw_bottom_left(f, inner_x, y, inner_w, right_u16);
 	}
 
@@ -600,7 +722,8 @@ impl CommitPopup {
 			String::new()
 		};
 
-		let mut right_spans: Vec<ratatui::text::Span<'_>> = Vec::new();
+		let mut right_spans: Vec<ratatui::text::Span<'_>> =
+			Vec::new();
 		if !warning_str.is_empty() {
 			right_spans.push(ratatui::text::Span::styled(
 				warning_str,
@@ -626,8 +749,10 @@ impl CommitPopup {
 				1,
 			);
 			f.render_widget(
-				Paragraph::new(ratatui::text::Line::from(right_spans))
-					.alignment(Alignment::Right),
+				Paragraph::new(ratatui::text::Line::from(
+					right_spans,
+				))
+				.alignment(Alignment::Right),
 				right_rect,
 			);
 		}
@@ -662,26 +787,28 @@ impl CommitPopup {
 		}
 		if let Some(summary) = &self.staged_summary {
 			let sep = if used > 0 { " " } else { "" };
-			let remaining = left_budget.saturating_sub(used + sep.len());
+			let remaining =
+				left_budget.saturating_sub(used + sep.len());
 			if remaining >= 5 {
 				let full = format!("[{summary}]");
-				let display = if full.width() <= remaining {
-					full
-				} else {
-					let mut out = String::new();
-					let mut w = 0;
-					let budget = remaining.saturating_sub(3);
-					for ch in summary.chars() {
-						let cw = unicode_width::UnicodeWidthChar::width(ch)
+				let display =
+					if full.width() <= remaining {
+						full
+					} else {
+						let mut out = String::new();
+						let mut w = 0;
+						let budget = remaining.saturating_sub(3);
+						for ch in summary.chars() {
+							let cw = unicode_width::UnicodeWidthChar::width(ch)
 							.unwrap_or(0);
-						if w + cw > budget {
-							break;
+							if w + cw > budget {
+								break;
+							}
+							out.push(ch);
+							w += cw;
 						}
-						out.push(ch);
-						w += cw;
-					}
-					format!("[{out}…]")
-				};
+						format!("[{out}…]")
+					};
 				if !sep.is_empty() {
 					left_spans.push(ratatui::text::Span::raw(sep));
 				}
@@ -726,6 +853,9 @@ impl CommitPopup {
 		&mut self,
 		changes: Vec<StatusItem>,
 	) -> Result<()> {
+		if self.prepare_result.is_some() {
+			bail!("prepare-commit-msg is still running");
+		}
 		let file_path = sync::repo_dir(&self.repo.borrow())?
 			.join("COMMIT_EDITMSG");
 
@@ -773,7 +903,7 @@ impl CommitPopup {
 	}
 
 	fn commit(&mut self) -> Result<()> {
-		if self.commit_pending {
+		if self.commit_pending || self.prepare_result.is_some() {
 			return Ok(());
 		}
 		let raw_msg = self.input.get_text().to_string();
@@ -798,11 +928,7 @@ impl CommitPopup {
 			.name("gitui-commit".to_owned())
 			.spawn(move || {
 				let outcome = Self::run_commit_job(
-					&repo,
-					mode,
-					&merge_ids,
-					verify,
-					raw_msg,
+					&repo, mode, &merge_ids, verify, raw_msg,
 				);
 				if let std::result::Result::Ok(mut slot) =
 					result_slot.lock()
@@ -837,10 +963,13 @@ impl CommitPopup {
 			}
 		}
 
-		let mut msg = match commit_message_prettify(repo, raw_msg.clone()) {
-			std::result::Result::Ok(m) => m,
-			Err(e) => return CommitJobOutcome::Error(e.to_string()),
-		};
+		let mut msg =
+			match commit_message_prettify(repo, raw_msg.clone()) {
+				std::result::Result::Ok(m) => m,
+				Err(e) => {
+					return CommitJobOutcome::Error(e.to_string())
+				}
+			};
 
 		if verify {
 			match sync::hooks_commit_msg(repo, &mut msg) {
@@ -862,9 +991,8 @@ impl CommitPopup {
 			Mode::Amend(amend) => {
 				sync::amend(repo, amend, &msg).map(|_| false)
 			}
-			Mode::Merge => {
-				sync::merge_commit(repo, &msg, merge_ids).map(|_| false)
-			}
+			Mode::Merge => sync::merge_commit(repo, &msg, merge_ids)
+				.map(|_| false),
 			Mode::Revert => {
 				sync::commit_revert(repo, &msg).map(|_| false)
 			}
@@ -895,11 +1023,15 @@ impl CommitPopup {
 	}
 
 	fn can_commit(&self) -> bool {
-		!self.commit_pending && !self.is_empty() && self.is_changed()
+		self.prepare_result.is_none()
+			&& !self.commit_pending
+			&& !self.is_empty()
+			&& self.is_changed()
 	}
 
 	fn can_amend(&self) -> bool {
-		matches!(self.mode, Mode::Normal)
+		self.prepare_result.is_none()
+			&& matches!(self.mode, Mode::Normal)
 			&& self.has_head
 			&& (self.is_empty() || !self.is_changed())
 	}
@@ -964,6 +1096,18 @@ impl CommitPopup {
 
 	#[allow(clippy::too_many_lines)]
 	pub fn open(&mut self, reword: Option<CommitId>) -> Result<()> {
+		// Closing the popup cannot stop an arbitrary hook. Keep its
+		// COMMIT_EDITMSG exclusive until the worker finishes.
+		if self.prepare_result.is_some() {
+			self.queue.push(InternalEvent::ShowWarningToast(
+				crate::i18n::tr(
+					"prepare-commit-msg is still running",
+					"prepare-commit-msg 仍在运行",
+				)
+				.to_owned(),
+			));
+			return Ok(());
+		}
 		self.invalidate_ai_generation();
 		self.ai_previous_draft = None;
 		self.ai_generated_text = None;
@@ -1089,18 +1233,7 @@ impl CommitPopup {
 
 		self.mode = mode;
 
-		let mut msg = self.input.get_text().to_string();
-		if let HookResult::NotOk(e) = sync::hooks_prepare_commit_msg(
-			&self.repo.borrow(),
-			msg_source,
-			&mut msg,
-		)? {
-			log::error!("prepare-commit-msg hook rejection: {e}");
-			self.queue.push(InternalEvent::ShowWarningToast(
-				format!("prepare-commit-msg hook failed: {e}"),
-			));
-		}
-		self.input.set_text(msg);
+		self.start_prepare(msg_source)?;
 
 		self.commit_msg_history_idx = 0;
 		self.input.show()?;
@@ -1270,10 +1403,19 @@ impl CommitPopup {
 			.border_type(BorderType::Rounded)
 			.border_style(self.theme.block(true));
 
-		f.render_widget(Paragraph::new(lines).block(block), area);
+		self.picker_layout.set(Some(ChoiceLayout::draw(
+			f,
+			area,
+			block,
+			&lines,
+			0,
+			self.conventional_selection,
+			None,
+		)));
 	}
 
 	fn open_conventional_picker(&mut self) {
+		self.picker_layout.set(None);
 		let first_line = self
 			.input
 			.get_text()
@@ -1316,7 +1458,8 @@ impl CommitPopup {
 				self.conventional_selection += 1;
 			}
 		} else if key_match(e, self.key_config.keys.enter) {
-			let kind = CONVENTIONAL_TYPES[self.conventional_selection].0;
+			let kind =
+				CONVENTIONAL_TYPES[self.conventional_selection].0;
 			self.apply_conventional_type(kind);
 			self.conventional_picker_open = false;
 		} else if let KeyCode::Char(c @ '1'..='9') = e.code {
@@ -1336,9 +1479,15 @@ impl CommitPopup {
 			self.input.get_text(),
 			commit_type,
 		);
+		if self.ai_pending && updated != self.input.get_text() {
+			self.invalidate_ai_generation();
+			self.input.set_title(strings::commit_title());
+		}
 		self.input.set_text(updated);
-		self.input
-			.set_cursor(0, u16::try_from(cursor_col).unwrap_or(u16::MAX));
+		self.input.set_cursor(
+			0,
+			u16::try_from(cursor_col).unwrap_or(u16::MAX),
+		);
 	}
 }
 
@@ -1373,23 +1522,25 @@ fn apply_conventional_prefix(
 	current: &str,
 	commit_type: &str,
 ) -> (String, usize) {
-	let (first_line, rest) =
-		current.split_once('\n').map_or((current, None), |(f, r)| {
-			(f, Some(r))
-		});
+	let (first_line, rest) = current
+		.split_once('\n')
+		.map_or((current, None), |(f, r)| (f, Some(r)));
 
 	let (prefix, remainder) =
-		if let Some((before_colon, after_colon)) = first_line.split_once(':') {
+		if let Some((before_colon, after_colon)) =
+			first_line.split_once(':')
+		{
 			let (base, bang) = before_colon
 				.strip_suffix('!')
 				.map_or((before_colon, ""), |s| (s, "!"));
-			let (kind, scope) = base.find('(').map_or((base, ""), |idx| {
-				if base.ends_with(')') {
-					(&base[..idx], &base[idx..])
-				} else {
-					("", "")
-				}
-			});
+			let (kind, scope) =
+				base.find('(').map_or((base, ""), |idx| {
+					if base.ends_with(')') {
+						(&base[..idx], &base[idx..])
+					} else {
+						("", "")
+					}
+				});
 			if !kind.is_empty()
 				&& CONVENTIONAL_TYPES
 					.iter()
@@ -1397,7 +1548,9 @@ fn apply_conventional_prefix(
 			{
 				(
 					format!("{commit_type}{scope}{bang}: "),
-					after_colon.strip_prefix(' ').unwrap_or(after_colon),
+					after_colon
+						.strip_prefix(' ')
+						.unwrap_or(after_colon),
 				)
 			} else {
 				(format!("{commit_type}: "), first_line)
@@ -1439,6 +1592,9 @@ impl Component for CommitPopup {
 		force_all: bool,
 	) -> CommandBlocking {
 		self.input.commands(out, force_all);
+		if self.prepare_result.is_some() && self.is_visible() {
+			return visibility_blocking(self);
+		}
 
 		if self.is_visible() || force_all {
 			out.push(CommandInfo::new(
@@ -1528,19 +1684,42 @@ impl Component for CommitPopup {
 	#[allow(clippy::too_many_lines)]
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if self.prepare_result.is_some() {
+				if matches!(ev, Event::Key(key) if key_match(key, self.key_config.keys.exit_popup))
+				{
+					self.persist_draft();
+					self.hide();
+				}
+				return Ok(EventState::Consumed);
+			}
+			if self.conventional_picker_open {
+				if let Event::Mouse(mouse) = ev {
+					let hit =
+						self.picker_layout.get().and_then(|layout| {
+							layout.hit(
+								*mouse,
+								self.conventional_selection,
+							)
+						});
+					match hit {
+						Some(ChoiceEvent::Select(index)) => {
+							self.conventional_selection = index;
+							if matches!(mouse.kind, crossterm::event::MouseEventKind::Down(_)) {
+								self.apply_conventional_type(CONVENTIONAL_TYPES[index].0);
+								self.conventional_picker_open = false;
+							}
+						}
+						Some(ChoiceEvent::Cancel) => {
+							self.conventional_picker_open = false;
+						}
+						_ => return Ok(EventState::NotConsumed),
+					}
+					return Ok(EventState::Consumed);
+				}
+			}
 			if let Event::Key(e) = ev {
 				if self.conventional_picker_open {
-					let input_before = self
-						.ai_pending
-						.then(|| self.input.get_text().to_owned());
 					self.handle_conventional_picker_key(e);
-					if self.ai_pending
-						&& input_before.as_deref().is_some_and(|before| {
-							before != self.input.get_text()
-						}) {
-						self.invalidate_ai_generation();
-						self.input.set_title(strings::commit_title());
-					}
 					return Ok(EventState::Consumed);
 				}
 
@@ -1573,10 +1752,7 @@ impl Component for CommitPopup {
 						e,
 						self.key_config.keys.generate_commit_message,
 					) && !self.commit_pending
-						&& self
-							.options
-							.borrow()
-							.ai_commit_backend()
+						&& self.options.borrow().ai_commit_backend()
 							!= AiCommitBackend::Disabled
 					{
 						try_or_popup!(
@@ -1657,15 +1833,11 @@ impl Component for CommitPopup {
 				// stop key event propagation
 				return Ok(EventState::Consumed);
 			} else if matches!(ev, Event::Paste(_)) {
-				if !self.commit_pending && !self.conventional_picker_open
+				if !self.commit_pending
+					&& !self.conventional_picker_open
 				{
 					self.input.event(ev)?;
 				}
-				return Ok(EventState::Consumed);
-			}
-			// Swallow mouse events while commit modal is visible so background
-			// tabs cannot receive clicks through the modal.
-			if matches!(ev, Event::Mouse(_)) {
 				return Ok(EventState::Consumed);
 			}
 		}
@@ -1701,7 +1873,8 @@ mod ai_tests {
 	use std::path::Path;
 
 	fn staged_popup(
-	) -> (tempfile::TempDir, git2::Repository, CommitPopup, String) {
+	) -> (tempfile::TempDir, git2::Repository, CommitPopup, String)
+	{
 		let dir = tempfile::tempdir().unwrap();
 		let repo = git2::Repository::init(dir.path()).unwrap();
 		std::fs::write(dir.path().join("change.txt"), "first\n")
@@ -1733,6 +1906,111 @@ mod ai_tests {
 		popup.update_async(AsyncNotification::App(
 			AsyncAppNotification::AiCommitMessage,
 		));
+	}
+
+	#[test]
+	fn prepare_hook_respects_custom_path_and_preserves_draft_cursor()
+	{
+		let (dir, repo, mut popup, _diff) = staged_popup();
+		let hooks = dir.path().join("project-hooks");
+		std::fs::create_dir(&hooks).unwrap();
+		repo.config()
+			.unwrap()
+			.set_str("core.hooksPath", "project-hooks")
+			.unwrap();
+		let (sender, notifications) = crossbeam_channel::unbounded();
+		popup.ai_sender = sender;
+		popup.hide();
+		popup.options.borrow_mut().set_commit_draft_with_cursor(
+			Some("draft".to_owned()),
+			Some((0, 3)),
+		);
+		popup.show().unwrap();
+		assert!(!popup.any_work_pending());
+		assert!(popup.can_commit());
+		assert_eq!(popup.cursor(), Some((0, 3)));
+		popup.hide();
+
+		let hook = hooks.join("prepare-commit-msg");
+		std::fs::write(
+			&hook,
+			b"#!/bin/sh\nprintf ' %s' \"$2\" >> \"$1\"\n",
+		)
+		.unwrap();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(
+				&hook,
+				std::fs::Permissions::from_mode(0o755),
+			)
+			.unwrap();
+		}
+		popup.show().unwrap();
+		assert!(popup.any_work_pending());
+		assert!(!popup.can_commit());
+		for ev in [
+			Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Char('a'),
+				KeyModifiers::NONE,
+			)),
+			Event::Paste("paste".into()),
+			Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Char('d'),
+				KeyModifiers::CONTROL,
+			)),
+		] {
+			assert!(popup.event(&ev).unwrap().is_consumed());
+		}
+		assert!(!popup.commit_pending);
+		assert_eq!(popup.get_text(), "draft");
+		let note = notifications
+			.recv_timeout(Duration::from_secs(10))
+			.unwrap();
+		assert_eq!(note, AsyncAppNotification::CommitPrepared);
+		popup.update_async(AsyncNotification::App(note));
+		assert!(!popup.any_work_pending());
+		assert!(popup.can_commit());
+		assert_eq!(popup.get_text(), "draft message");
+		assert_eq!(popup.cursor(), Some((0, 3)));
+	}
+
+	#[test]
+	fn closed_prepare_hook_cannot_overwrite_draft_or_overlap_a_reopen(
+	) {
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
+		popup.input.set_text("original".to_owned());
+		popup.input.set_cursor(0, 4);
+		let (sender, receiver) = bounded(1);
+		popup.prepare_result = Some(receiver);
+		let notification = AsyncNotification::App(
+			AsyncAppNotification::CommitPrepared,
+		);
+		popup.update_async(notification);
+		assert!(popup.any_work_pending());
+		popup
+			.event(&Event::Key(crossterm::event::KeyEvent::new(
+				KeyCode::Esc,
+				KeyModifiers::NONE,
+			)))
+			.unwrap();
+		assert!(!popup.is_visible());
+		popup.show().unwrap();
+		assert!(!popup.is_visible());
+		sender
+			.send(std::result::Result::Ok((
+				"stale".into(),
+				HookResult::Ok,
+			)))
+			.unwrap();
+		popup.update_async(notification);
+		assert!(!popup.any_work_pending());
+		assert_eq!(popup.get_text(), "original");
+		assert_eq!(popup.cursor(), Some((0, 4)));
+		assert_eq!(
+			popup.options.borrow().commit_draft_cursor(),
+			Some((0, 4))
+		);
 	}
 
 	#[test]
@@ -1802,7 +2080,48 @@ mod ai_tests {
 	}
 
 	#[test]
-	fn conventional_commit_picker_inserts_and_preserves_scope_and_body() {
+	fn mouse_picker_scrolls_without_editing_then_applies_clicked_type(
+	) {
+		use crossterm::event::{MouseButton, MouseEventKind};
+		let (_dir, _repo, mut popup, _diff) = staged_popup();
+		popup.input.set_text("feat(ui): change".to_string());
+		popup.open_conventional_picker();
+		let mut term = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(80, 24),
+		)
+		.unwrap();
+		term.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let row = u16::try_from(
+			term.backend()
+				.to_string()
+				.lines()
+				.position(|line| line.contains("2 fix"))
+				.unwrap(),
+		)
+		.unwrap();
+		popup
+			.event(&crate::ui::mouse_event(
+				MouseEventKind::ScrollDown,
+				19,
+				row,
+			))
+			.unwrap();
+		assert_eq!(popup.conventional_selection, 1);
+		assert_eq!(popup.input.get_text(), "feat(ui): change");
+		popup
+			.event(&crate::ui::mouse_event(
+				MouseEventKind::Down(MouseButton::Left),
+				19,
+				row,
+			))
+			.unwrap();
+		assert_eq!(popup.input.get_text(), "fix(ui): change");
+		assert!(!popup.conventional_picker_open);
+	}
+
+	#[test]
+	fn conventional_commit_picker_inserts_and_preserves_scope_and_body(
+	) {
 		let (_dir, _repo, mut popup, _diff) = staged_popup();
 
 		// Open picker via Ctrl+t and select '2' (fix)
@@ -1854,7 +2173,9 @@ mod ai_tests {
 	#[test]
 	fn commit_column_guides_draw_at_50_and_72() {
 		let (_dir, _repo, mut popup, _diff) = staged_popup();
-		popup.input.set_text("short subject\n\nbody line".to_owned());
+		popup
+			.input
+			.set_text("short subject\n\nbody line".to_owned());
 
 		let backend = ratatui::backend::TestBackend::new(140, 20);
 		let mut terminal = ratatui::Terminal::new(backend).unwrap();

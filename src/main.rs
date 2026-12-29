@@ -84,12 +84,8 @@ mod tabs;
 mod ui;
 mod watcher;
 
-use crate::{
-	app::App,
-	args::{process_cmdline, CliArgs},
-};
+use crate::{app::App, args::process_cmdline};
 use anyhow::{anyhow, bail, Result};
-use app::QuitState;
 use asyncgit::{sync::RepoPath, AsyncGitNotification};
 use backtrace::Backtrace;
 use crossbeam_channel::{Receiver, Select};
@@ -136,6 +132,28 @@ pub enum SyntaxHighlightProgress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncAppNotification {
+	/// A diff snapshot or its visible token styles are ready.
+	DiffReady,
+	/// An updated repository state and remote summary is ready.
+	RepoContext,
+	/// A visible window of commit rows has been read.
+	CommitRows,
+	/// Author and message for a selection or comparison.
+	CommitDetails,
+	/// A revision entered in history search has been resolved.
+	RevisionResolved,
+	/// Added-file preview bytes and content hash.
+	CommitPreview,
+	/// An explicitly requested copy has read the file.
+	CopyFileContent,
+	/// The local stash list has been loaded.
+	StashesLoaded,
+	/// A prepare-commit-msg hook finished.
+	CommitPrepared,
+	/// An explicitly requested remote operation finished looking up its login.
+	RemoteLogin,
+	/// The interactive rebase plan has been read.
+	RebasePrepared,
 	/// An external AI commit-message command finished.
 	AiCommitMessage,
 	/// A background commit (including git hooks) finished.
@@ -228,52 +246,11 @@ fn main() -> Result<()> {
 		Updater::Ticker
 	};
 
-	let mut args = cliargs;
-
-	loop {
-		let quit_state = run_app(
-			app_start,
-			args.clone(),
-			theme.clone(),
-			&key_config,
-			&input,
-			updater,
-			&mut terminal,
-		)?;
-
-		match quit_state {
-			QuitState::OpenSubmodule(p) => {
-				args = CliArgs {
-					repo_path: p,
-					select_file: None,
-					theme: args.theme,
-					notify_watcher: args.notify_watcher,
-					key_bindings_path: args.key_bindings_path,
-					key_symbols_path: args.key_symbols_path,
-				}
-			}
-			_ => break,
-		}
-	}
-
-	Ok(())
-}
-
-fn run_app(
-	app_start: Instant,
-	cliargs: CliArgs,
-	theme: Theme,
-	key_config: &KeyConfig,
-	input: &Input,
-	updater: Updater,
-	terminal: &mut Terminal,
-) -> Result<QuitState, anyhow::Error> {
 	let mut gitui =
-		Gitui::new(cliargs, theme, key_config, input, updater)?;
-
+		Gitui::new(cliargs, theme, &key_config, &input, updater)?;
 	log::trace!("app start: {} ms", app_start.elapsed().as_millis());
 
-	gitui.run_main_loop(terminal)
+	gitui.run_main_loop(&mut terminal)
 }
 
 fn setup_terminal() -> Result<()> {

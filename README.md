@@ -58,7 +58,6 @@
 - Browse / **Search** commit log, diff committed changes
 - Responsive terminal UI
 - Async git API for fluid control
-- Submodule support
 - gpg commit signing with shortcomings (see [#97](https://github.com/gitui-org/gitui/issues/97)))
 
 ### <a name="fork-enhancements"></a> Fork Enhancements <small><sup>[Top ▲](#table-of-contents)</sup></small>
@@ -103,6 +102,15 @@ Everything in this section is added or changed on top of upstream gitui (the for
 - Press `z` to **toggle full-pane zoom** on the right/preview pane across **Status**, **Logs**, **Stashes**, and **Files** views (including commit-inspect/compare/file-history popups).
 - Resize split panes with `<` / `>` (`5%` steps, clamped to `15%–75%`) or drag the divider with the mouse; when mouse support is enabled (or while hovering/dragging), a visible split drag handle (`┃`/`╋`) marks the seam, and adjusted ratios save globally to `config.ron`.
 - Non-blocking bottom-right **toast notifications** confirm actions like copy or warn on missing signoff metadata (auto-dismissing or click-to-dismiss), alongside dimmed backdrops behind modal popups, styled command-bar keycaps, and higher-contrast light/dark theme colors.
+
+#### Mouse controls
+
+Press `o` to open **Options** and enable **Mouse support**. Hold `Shift` to select terminal text in terminals that support this override.
+
+- Click a file to update its preview. Click the directory arrow or double-click the directory name to expand or collapse it. Double-click a changed file to enlarge its preview.
+- In commit details, comparisons and file history, scroll over the pane you want to read. Click a diff line to focus it. Right-click to leave the enlarged preview, then right-click again to go back.
+- Double-click a commit, stash, file history entry or blame line to inspect its commit. Double-click a file in inline commit details to open the inspector on that file.
+- Click search and stash checkboxes, a conventional commit type or a copy option directly. In checkout and reset dialogs, select a mode and use the separate confirmation button. In the commit actions menu, checkout and revert require a double-click.
 
 #### Revlog & commit details
 
@@ -266,6 +274,9 @@ pre-push hook.
 Checkout uses locally cached objects. Press `Ctrl+L` to open Git LFS and
 download objects for the current commit or restore existing pointers from cache
 with a live progress modal (transfer gauge, object count, and downloaded bytes).
+GitUI scans the full LFS inventory and local cache only when the LFS tab is
+visible. Returning to the tab reuses the last scan in this session until an
+input changes. Press `R` there to force a new scan.
 A fast-forward pull downloads LFS content for added or changed files, respecting
 the repository's LFS path filters and skip-smudge settings. If a download fails
 after the branch advances, use the Git LFS menu to retry the affected files.

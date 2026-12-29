@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::Result;
 use asyncgit::sync::ShowUntrackedFilesConfig;
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, MouseButton, MouseEventKind};
 use ratatui::{
 	layout::Rect,
 	style::Modifier,
@@ -125,6 +125,7 @@ pub struct OptionsPopup {
 	theme: SharedTheme,
 	scroll: VerticalScroll,
 	last_area: Cell<Rect>,
+	rows: std::cell::RefCell<Vec<(usize, AppOption)>>,
 }
 
 impl OptionsPopup {
@@ -139,6 +140,7 @@ impl OptionsPopup {
 			theme: env.theme.clone(),
 			scroll: VerticalScroll::new(),
 			last_area: Cell::new(Rect::default()),
+			rows: std::cell::RefCell::default(),
 		}
 	}
 
@@ -172,6 +174,7 @@ impl OptionsPopup {
 	fn get_text(&self, width: u16) -> Vec<Line<'_>> {
 		let mut txt: Vec<Line> = Vec::with_capacity(22);
 
+		self.rows.borrow_mut().clear();
 		self.add_status(&mut txt, width);
 
 		txt
@@ -192,7 +195,7 @@ impl OptionsPopup {
 				}
 				Some(ShowUntrackedFilesConfig::All) => tr("All", "全部"),
 			},
-			self.is_select(AppOption::StatusShowUntracked),
+			AppOption::StatusShowUntracked,
 		);
 		txt.push(Line::default());
 
@@ -208,7 +211,7 @@ impl OptionsPopup {
 					tr("Side by side", "双栏并排")
 				}
 			},
-			self.is_select(AppOption::DiffMode),
+			AppOption::DiffMode,
 		);
 		self.add_entry(
 			txt,
@@ -219,28 +222,28 @@ impl OptionsPopup {
 			} else {
 				tr("Off", "关闭")
 			},
-			self.is_select(AppOption::DiffIgnoreWhitespaces),
+			AppOption::DiffIgnoreWhitespaces,
 		);
 		self.add_entry(
 			txt,
 			width,
 			tr("Context lines", "上下文行数"),
 			&diff.context.to_string(),
-			self.is_select(AppOption::DiffContextLines),
+			AppOption::DiffContextLines,
 		);
 		self.add_entry(
 			txt,
 			width,
 			tr("Inter hunk lines", "合并块间距"),
 			&diff.interhunk_lines.to_string(),
-			self.is_select(AppOption::DiffInterhunkLines),
+			AppOption::DiffInterhunkLines,
 		);
 		self.add_entry(
 			txt,
 			width,
 			tr("External diff tool", "外部对比工具"),
 			self.options.borrow().external_diff_tool().label(),
-			self.is_select(AppOption::ExternalDiffTool),
+			AppOption::ExternalDiffTool,
 		);
 		txt.push(Line::default());
 
@@ -250,7 +253,7 @@ impl OptionsPopup {
 			width,
 			tr("AI Backend", "AI 后端"),
 			self.options.borrow().ai_commit_backend().label(),
-			self.is_select(AppOption::AiCommitBackend),
+			AppOption::AiCommitBackend,
 		);
 		txt.push(Line::default());
 
@@ -260,14 +263,14 @@ impl OptionsPopup {
 			width,
 			tr("Theme", "界面主题"),
 			self.options.borrow().theme_preset().label(),
-			self.is_select(AppOption::ThemePreset),
+			AppOption::ThemePreset,
 		);
 		self.add_entry(
 			txt,
 			width,
 			tr("Language", "界面语言"),
 			self.options.borrow().ui_language().label(),
-			self.is_select(AppOption::UiLanguage),
+			AppOption::UiLanguage,
 		);
 		self.add_entry(
 			txt,
@@ -278,7 +281,7 @@ impl OptionsPopup {
 			} else {
 				tr("Off", "关闭")
 			},
-			self.is_select(AppOption::MouseSupport),
+			AppOption::MouseSupport,
 		);
 		let status_ratio =
 			format!("{}%", self.options.borrow().status_left_ratio());
@@ -287,7 +290,7 @@ impl OptionsPopup {
 			width,
 			tr("Status split", "变更页分栏"),
 			&status_ratio,
-			self.is_select(AppOption::StatusLeftRatio),
+			AppOption::StatusLeftRatio,
 		);
 		let log_ratio =
 			format!("{}%", self.options.borrow().log_left_ratio());
@@ -296,7 +299,7 @@ impl OptionsPopup {
 			width,
 			tr("Log split", "历史页分栏"),
 			&log_ratio,
-			self.is_select(AppOption::LogLeftRatio),
+			AppOption::LogLeftRatio,
 		);
 		let detail_ratio =
 			format!("{}%", self.options.borrow().detail_left_ratio());
@@ -305,7 +308,7 @@ impl OptionsPopup {
 			width,
 			tr("Detail split", "详情页分栏"),
 			&detail_ratio,
-			self.is_select(AppOption::DetailLeftRatio),
+			AppOption::DetailLeftRatio,
 		);
 
 		txt.push(Line::default());
@@ -320,27 +323,10 @@ impl OptionsPopup {
 		txt.push(self.tool_status_line());
 	}
 
-	fn is_select(&self, kind: AppOption) -> bool {
-		self.selection == kind
-	}
-
-	fn selected_line_index(lines: &[Line<'_>]) -> usize {
-		lines
-			.iter()
-			.position(|line| {
-				line.spans
-					.first()
-					.is_some_and(|s| s.content.starts_with("> "))
-			})
-			.unwrap_or(0)
-	}
-
 	fn add_header(&self, txt: &mut Vec<Line>, header: &'static str) {
 		txt.push(Line::from(vec![Span::styled(
 			header,
-			self.theme
-				.title(true)
-				.add_modifier(Modifier::UNDERLINED),
+			self.theme.title(true).add_modifier(Modifier::UNDERLINED),
 		)]));
 	}
 
@@ -350,8 +336,10 @@ impl OptionsPopup {
 		width: u16,
 		entry: &'static str,
 		value: &str,
-		selected: bool,
+		option: AppOption,
 	) {
+		self.rows.borrow_mut().push((txt.len(), option));
+		let selected = self.selection == option;
 		let half = usize::from(width / 2);
 		let right_width = usize::from(width).saturating_sub(half);
 		let formatted_value = if selected {
@@ -377,6 +365,24 @@ impl OptionsPopup {
 				self.theme.text(true, selected),
 			),
 		]));
+	}
+
+	fn click_entry(&mut self, index: usize, x: u16, width: u16) {
+		let rows = self.rows.borrow();
+		let Some(&(_, option)) =
+			rows.iter().find(|(row, _)| *row == index)
+		else {
+			return;
+		};
+		self.selection = option;
+		// Clicking the label only selects. The two halves of the
+		// value column step backward and forward respectively.
+		let value_start = width / 2;
+		if x >= value_start {
+			self.switch_option(
+				x - value_start >= (width - value_start) / 2,
+			);
+		}
 	}
 
 	fn move_selection(&mut self, up: bool) {
@@ -522,7 +528,12 @@ impl DrawableComponent for OptionsPopup {
 			self.last_area.set(popup_area);
 
 			let inner_height = usize::from(height.saturating_sub(2));
-			let selected_line = Self::selected_line_index(&lines);
+			let selected_line = self
+				.rows
+				.borrow()
+				.iter()
+				.find(|(_, option)| *option == self.selection)
+				.map_or(0, |(row, _)| *row);
 			self.scroll.update(
 				selected_line,
 				lines.len(),
@@ -621,21 +632,39 @@ impl Component for OptionsPopup {
 				);
 				let area = self.last_area.get();
 				match mouse.kind {
-					crossterm::event::MouseEventKind::Down(
-						crossterm::event::MouseButton::Left,
-					) => {
-						if !area.contains(pos) {
-							self.hide();
-							return Ok(EventState::Consumed);
+					MouseEventKind::Down(MouseButton::Right) => {
+						self.hide();
+					}
+					MouseEventKind::Down(MouseButton::Left)
+						if !area.contains(pos) =>
+					{
+						self.hide();
+					}
+					MouseEventKind::Down(MouseButton::Left) => {
+						let inner = area.inner(
+							ratatui::layout::Margin::new(2, 1),
+						);
+						if inner.contains(pos) {
+							let index = self.scroll.get_top()
+								+ usize::from(pos.y - inner.y);
+							self.click_entry(
+								index,
+								pos.x - inner.x,
+								inner.width,
+							);
 						}
 					}
-					crossterm::event::MouseEventKind::ScrollUp => {
+					MouseEventKind::ScrollUp
+						if area.contains(pos) =>
+					{
 						self.move_selection(true);
 					}
-					crossterm::event::MouseEventKind::ScrollDown => {
+					MouseEventKind::ScrollDown
+						if area.contains(pos) =>
+					{
 						self.move_selection(false);
 					}
-					_ => {}
+					_ => return Ok(EventState::NotConsumed),
 				}
 				return Ok(EventState::Consumed);
 			}
@@ -694,6 +723,36 @@ impl Component for OptionsPopup {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mouse_hits_visible_option_labels_and_both_sides_of_values() {
+		let env = Environment::test_env();
+		let mut popup = OptionsPopup::new(&env);
+		popup.show().unwrap();
+		popup.selection = AppOption::DetailLeftRatio;
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(80, 10),
+		)
+		.unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let area = popup.last_area.get();
+		let row = area.bottom() - 3;
+		let ratio = env.options.borrow().log_left_ratio();
+		let click = |x| {
+			crate::ui::mouse_event(
+				MouseEventKind::Down(MouseButton::Left),
+				x,
+				row,
+			)
+		};
+		popup.event(&click(area.x + 4)).unwrap();
+		assert_eq!(popup.selection, AppOption::LogLeftRatio);
+		assert_eq!(env.options.borrow().log_left_ratio(), ratio);
+		popup.event(&click(area.right() - 5)).unwrap();
+		assert_eq!(env.options.borrow().log_left_ratio(), ratio + 5);
+		popup.event(&click(area.x + area.width / 2 + 1)).unwrap();
+		assert_eq!(env.options.borrow().log_left_ratio(), ratio);
+	}
 
 	#[test]
 	fn external_diff_tool_cycles_with_left_right_and_enter() {

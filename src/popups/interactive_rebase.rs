@@ -17,13 +17,15 @@ use crate::{
 		self, calc_scroll_top, draw_scrollbar, style::SharedTheme,
 		Orientation,
 	},
+	AsyncAppNotification, AsyncNotification,
 };
 use anyhow::Result;
 use asyncgit::{
+	asyncjob::{AsyncJob, AsyncSingleJob, RunParams},
 	sync::{
 		self, CommitId, InteractiveRebasePlan, PlanValidationError,
-		RebaseAction, RebaseStep, RepoPathRef,
-		MAX_INTERACTIVE_REBASE_COMMITS,
+		PreparedInteractiveRebase, RebaseAction, RebaseStep,
+		RepoPath, RepoPathRef, MAX_INTERACTIVE_REBASE_COMMITS,
 	},
 	DiffLineType,
 };
@@ -38,6 +40,34 @@ use ratatui::{
 	Frame,
 };
 use std::cell::Cell;
+
+#[derive(Clone)]
+struct PrepareRebaseJob {
+	repo: RepoPath,
+	generation: u64,
+	oldest: CommitId,
+	result: Option<Result<PreparedInteractiveRebase, String>>,
+}
+
+impl AsyncJob for PrepareRebaseJob {
+	type Notification = AsyncAppNotification;
+	type Progress = ();
+
+	fn run(
+		&mut self,
+		_: RunParams<Self::Notification, ()>,
+	) -> asyncgit::Result<Self::Notification> {
+		self.result = Some(
+			sync::prepare_interactive_rebase(
+				&self.repo,
+				self.oldest,
+				MAX_INTERACTIVE_REBASE_COMMITS,
+			)
+			.map_err(|err| err.to_string()),
+		);
+		Ok(AsyncAppNotification::RebasePrepared)
+	}
+}
 
 struct RebaseRow {
 	id: CommitId,
@@ -71,6 +101,9 @@ pub struct InteractiveRebasePopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	visible: bool,
+	prepare_job: AsyncSingleJob<PrepareRebaseJob>,
+	generation: u64,
+	preparing: bool,
 	base: Option<CommitId>,
 	expected_head: CommitId,
 	rows: Vec<RebaseRow>,
@@ -103,6 +136,9 @@ impl InteractiveRebasePopup {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			visible: false,
+			prepare_job: AsyncSingleJob::new(env.sender_app.clone()),
+			generation: 0,
+			preparing: false,
 			base: None,
 			expected_head: CommitId::default(),
 			rows: Vec::new(),
@@ -118,12 +154,60 @@ impl InteractiveRebasePopup {
 
 	/// Opens the interactive rebase editor for `oldest_inclusive..=HEAD`.
 	pub fn open(&mut self, oldest_inclusive: CommitId) -> Result<()> {
-		let prepared = sync::prepare_interactive_rebase(
-			&self.repo.borrow(),
-			oldest_inclusive,
-			MAX_INTERACTIVE_REBASE_COMMITS,
-		)?;
+		self.release_buffers();
+		self.show()?;
+		self.generation = self.generation.wrapping_add(1);
+		self.preparing = true;
+		self.prepare_job.spawn_io(PrepareRebaseJob {
+			repo: self.repo.borrow().clone(),
+			generation: self.generation,
+			oldest: oldest_inclusive,
+			result: None,
+		});
+		Ok(())
+	}
 
+	pub const fn any_work_pending(&self) -> bool {
+		self.preparing
+	}
+
+	pub fn update_async(&mut self, ev: AsyncNotification) {
+		if ev
+			!= AsyncNotification::App(
+				AsyncAppNotification::RebasePrepared,
+			) {
+			return;
+		}
+		let Some(job) = self.prepare_job.take_last() else {
+			return;
+		};
+		if !self.preparing || job.generation != self.generation {
+			return;
+		}
+		if job.repo != *self.repo.borrow() {
+			self.hide();
+			return;
+		}
+		self.preparing = false;
+		match job.result {
+			Some(Ok(prepared)) => self.set_plan(prepared),
+			Some(Err(err)) => {
+				self.hide();
+				self.queue.push(InternalEvent::ShowErrorMsg(
+					format!(
+						"{}:\n{err}",
+						tr(
+							"Cannot start interactive rebase",
+							"无法启动交互式变基"
+						)
+					),
+				));
+			}
+			None => self.hide(),
+		}
+	}
+
+	fn set_plan(&mut self, prepared: PreparedInteractiveRebase) {
 		self.base = prepared.base;
 		self.expected_head = prepared.head;
 		self.rows = prepared
@@ -139,12 +223,6 @@ impl InteractiveRebasePopup {
 				action: RebaseAction::Pick,
 			})
 			.collect();
-		self.selection = 0;
-		self.scroll_top.set(0);
-		self.editing_reword = false;
-		self.reword_input.hide();
-		self.visible = true;
-		Ok(())
 	}
 
 	fn release_buffers(&mut self) {
@@ -677,6 +755,18 @@ impl DrawableComponent for InteractiveRebasePopup {
 		}
 
 		f.render_widget(Clear, rect);
+		if self.preparing {
+			f.render_widget(
+				Paragraph::new(tr(
+					"Preparing interactive rebase…",
+					"正在准备交互式变基…",
+				))
+				.style(self.theme.text(true, false))
+				.block(Block::default().borders(Borders::ALL)),
+				rect,
+			);
+			return Ok(());
+		}
 		let chunks = Layout::default()
 			.direction(Direction::Vertical)
 			.constraints([
@@ -725,17 +815,7 @@ impl Component for InteractiveRebasePopup {
 					)
 					.order(1),
 				);
-				out.push(
-					CommandInfo::new(
-						strings::commands::close_popup(
-							&self.key_config,
-						),
-						true,
-						true,
-					)
-					.order(2),
-				);
-			} else {
+			} else if !self.preparing {
 				out.push(
 					CommandInfo::new(
 						CommandText::with_key(
@@ -789,17 +869,19 @@ impl Component for InteractiveRebasePopup {
 					)
 					.order(3),
 				);
-				out.push(
-					CommandInfo::new(
-						strings::commands::close_popup(
-							&self.key_config,
-						),
-						true,
-						true,
-					)
-					.order(4),
-				);
 			}
+			out.push(
+				CommandInfo::new(
+					strings::commands::close_popup(&self.key_config),
+					true,
+					true,
+				)
+				.order(if self.editing_reword {
+					2
+				} else {
+					4
+				}),
+			);
 		}
 		visibility_blocking(self)
 	}
@@ -807,6 +889,14 @@ impl Component for InteractiveRebasePopup {
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if !self.visible {
 			return Ok(EventState::NotConsumed);
+		}
+
+		if self.preparing {
+			if matches!(ev, Event::Key(k) if key_match(k, self.key_config.keys.exit_popup))
+			{
+				self.hide();
+			}
+			return Ok(EventState::Consumed);
 		}
 
 		if self.editing_reword {
@@ -850,6 +940,8 @@ impl Component for InteractiveRebasePopup {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		self.preparing = false;
+		self.prepare_job.cancel();
 		self.release_buffers();
 	}
 
@@ -863,7 +955,7 @@ impl Component for InteractiveRebasePopup {
 mod tests {
 	use super::*;
 	use crossterm::event::KeyEvent;
-	use std::path::Path;
+	use std::{path::Path, time::Duration};
 
 	fn write_and_commit(
 		repo: &git2::Repository,
@@ -880,6 +972,62 @@ mod tests {
 
 	fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
 		Event::Key(KeyEvent::new(code, modifiers))
+	}
+
+	fn open_planner(
+		env: &mut Environment,
+		oldest: CommitId,
+	) -> InteractiveRebasePopup {
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = InteractiveRebasePopup::new(env);
+		popup.open(oldest).unwrap();
+		assert!(popup.any_work_pending());
+		assert!(popup.rows.is_empty());
+		let event =
+			receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+		popup.update_async(AsyncNotification::App(event));
+		assert!(!popup.any_work_pending());
+		popup
+	}
+
+	#[test]
+	fn closing_while_preparing_discards_a_late_result() {
+		let (dir, repo) = git2_testing::repo_init();
+		let c1 = write_and_commit(&repo, "a.txt", "1\n", "first");
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = InteractiveRebasePopup::new(&env);
+		popup.open(c1).unwrap();
+		let event =
+			receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+		popup
+			.event(&key(KeyCode::Enter, KeyModifiers::NONE))
+			.unwrap();
+		assert!(popup.any_work_pending());
+		popup.event(&key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+		popup.update_async(AsyncNotification::App(event));
+		assert!(!popup.is_visible());
+		assert!(!popup.any_work_pending());
+		assert!(popup.rows.is_empty());
+		assert!(env.queue.pop().is_none());
+	}
+
+	#[test]
+	fn preparation_reports_a_dirty_worktree() {
+		let (dir, repo) = git2_testing::repo_init();
+		let c1 = write_and_commit(&repo, "a.txt", "1\n", "first");
+		std::fs::write(dir.path().join("a.txt"), "dirty\n").unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let popup = open_planner(&mut env, c1);
+		assert!(!popup.is_visible());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowErrorMsg(_))
+		));
 	}
 
 	#[test]
@@ -908,10 +1056,9 @@ mod tests {
 		let c2 = write_and_commit(&repo, "b.txt", "2\n", "second");
 		let c3 = write_and_commit(&repo, "drop.txt", "x\n", "drop me");
 
-		let env = Environment::test_env();
-		*env.repo.borrow_mut() = dir.path().to_path_buf().into();
-		let mut popup = InteractiveRebasePopup::new(&env);
-		popup.open(c1).unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let mut popup = open_planner(&mut env, c1);
 		assert!(popup.is_visible());
 		assert_eq!(popup.rows.len(), 3);
 		assert_eq!(popup.rows[0].id, c1);
@@ -984,10 +1131,9 @@ mod tests {
 		let c1 = write_and_commit(&repo, "a.txt", "1\n", "first");
 		let _c2 = write_and_commit(&repo, "b.txt", "2\n", "second");
 
-		let env = Environment::test_env();
-		*env.repo.borrow_mut() = dir.path().to_path_buf().into();
-		let mut popup = InteractiveRebasePopup::new(&env);
-		popup.open(c1).unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let mut popup = open_planner(&mut env, c1);
 
 		popup
 			.event(&key(KeyCode::Char('s'), KeyModifiers::NONE))
@@ -1012,10 +1158,9 @@ mod tests {
 		let (dir, repo) = git2_testing::repo_init();
 		let c1 = write_and_commit(&repo, "a.txt", "1\n", "first");
 
-		let env = Environment::test_env();
-		*env.repo.borrow_mut() = dir.path().to_path_buf().into();
-		let mut popup = InteractiveRebasePopup::new(&env);
-		popup.open(c1).unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let mut popup = open_planner(&mut env, c1);
 
 		popup
 			.event(&key(KeyCode::Char('r'), KeyModifiers::NONE))

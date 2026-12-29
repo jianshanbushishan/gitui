@@ -10,15 +10,21 @@ use crate::{
 	accessors,
 	app::Environment,
 	keys::{key_match, SharedKeyConfig},
-	strings,
+	strings, AsyncAppNotification,
 };
 use anyhow::Result;
 use asyncgit::{
-	sync::{commit_files::OldNew, CommitTags},
+	asyncjob::{AsyncJob, AsyncSingleJob, RunParams},
+	sync::{
+		self, commit_files::OldNew, CommitDetails, CommitTags,
+		RepoPath, RepoPathRef,
+	},
 	AsyncCommitFiles, CommitFilesParams,
 };
 use compare_details::CompareDetailsComponent;
-use crossterm::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+	Event, MouseButton, MouseEvent, MouseEventKind,
+};
 use details::{DetailsComponent, DetailsFocus};
 use ratatui::{
 	layout::{Constraint, Direction, Layout, Position, Rect},
@@ -34,7 +40,35 @@ enum Focus {
 	Files,
 }
 
+#[derive(Clone)]
+struct ReadDetails {
+	repo: RepoPath,
+	params: CommitFilesParams,
+	selected: Option<CommitDetails>,
+	other: Option<CommitDetails>,
+}
+
+impl AsyncJob for ReadDetails {
+	type Notification = AsyncAppNotification;
+	type Progress = ();
+
+	fn run(
+		&mut self,
+		_: RunParams<Self::Notification, ()>,
+	) -> asyncgit::Result<Self::Notification> {
+		self.selected =
+			sync::get_commit_details(&self.repo, self.params.id).ok();
+		self.other = self.params.other.and_then(|id| {
+			sync::get_commit_details(&self.repo, id).ok()
+		});
+		Ok(AsyncAppNotification::CommitDetails)
+	}
+}
+
 pub struct CommitDetailsComponent {
+	repo: RepoPathRef,
+	loader: AsyncSingleJob<ReadDetails>,
+	details_request: Option<CommitFilesParams>,
 	commit: Option<CommitFilesParams>,
 	single_details: DetailsComponent,
 	compare_details: CompareDetailsComponent,
@@ -52,10 +86,12 @@ impl CommitDetailsComponent {
 
 	///
 	pub fn new(env: &Environment) -> Self {
-		let mut file_tree =
-			StatusTreeComponent::new(env, "", false);
+		let mut file_tree = StatusTreeComponent::new(env, "", false);
 		file_tree.set_empty_hint("No changed files");
 		Self {
+			repo: env.repo.clone(),
+			loader: AsyncSingleJob::new(env.sender_app.clone()),
+			details_request: None,
 			single_details: DetailsComponent::new(env, false),
 			compare_details: CompareDetailsComponent::new(env, false),
 			git_commit_files: AsyncCommitFiles::new(
@@ -88,27 +124,35 @@ impl CommitDetailsComponent {
 		params: Option<CommitFilesParams>,
 		tags: Option<&CommitTags>,
 	) -> Result<()> {
-		if params.is_none() {
-			self.single_details.set_commit(None, None);
-			self.compare_details.set_commits(None);
-			self.file_tree.set_commit(None);
-			self.file_tree.clear()?;
+		// Tags may arrive after the message. Never reset the viewport or
+		// issue another read just because the same selection was notified.
+		self.single_details.set_tags(tags);
+		if self.details_request != params {
+			self.details_request = params;
+			self.single_details.set_data(None);
+			self.compare_details.set_data(None);
+			if let Some(params) = params {
+				self.loader.spawn(ReadDetails {
+					repo: self.repo.borrow().clone(),
+					params,
+					selected: None,
+					other: None,
+				});
+			} else {
+				self.loader.cancel();
+			}
 		}
 
+		let unchanged = self.commit == params;
 		self.commit = params;
-
 		if let Some(id) = params {
-			self.file_tree.set_commit(Some(id.id));
-
-			if let Some(other) = id.other {
-				self.compare_details.set_commits(Some(OldNew {
-					new: id.id,
-					old: other,
-				}));
-			} else {
-				self.single_details
-					.set_commit(Some(id.id), tags.cloned());
+			if unchanged
+				&& (!self.file_tree.is_pending()
+					|| self.git_commit_files.is_pending())
+			{
+				return Ok(());
 			}
+			self.file_tree.set_commit(Some(id.id));
 
 			if let Some((fetched_id, res)) =
 				self.git_commit_files.current_arc()?
@@ -123,6 +167,9 @@ impl CommitDetailsComponent {
 
 			self.file_tree.clear()?;
 			self.git_commit_files.fetch(id)?;
+		} else if !unchanged {
+			self.file_tree.set_commit(None);
+			self.file_tree.clear()?;
 		}
 
 		self.file_tree.set_title(self.get_files_title());
@@ -130,14 +177,40 @@ impl CommitDetailsComponent {
 		Ok(())
 	}
 
+	pub fn finish_loading(&mut self) {
+		let Some(job) = self.loader.take_last() else {
+			return;
+		};
+		if self.details_request != Some(job.params)
+			|| job.repo != *self.repo.borrow()
+		{
+			return;
+		}
+		match (job.selected, job.other, job.params.other) {
+			(Some(new), Some(old), Some(_)) => {
+				self.compare_details
+					.set_data(Some(OldNew { old, new }));
+			}
+			(Some(selected), _, None) => {
+				self.single_details.set_data(Some(selected));
+			}
+			// Retry a transient read failure on the next refresh.
+			_ => self.details_request = None,
+		}
+	}
+
 	///
 	pub fn any_work_pending(&self) -> bool {
-		self.git_commit_files.is_pending()
+		self.loader.is_pending() || self.git_commit_files.is_pending()
 	}
 
 	///
 	pub const fn files(&self) -> &StatusTreeComponent {
 		&self.file_tree
+	}
+
+	pub fn select_file(&mut self, path: &str) {
+		self.file_tree.select_file(path);
 	}
 
 	fn set_focus(&mut self, focus: Focus) {
@@ -188,42 +261,50 @@ impl CommitDetailsComponent {
 		self.commit.is_some_and(|p| p.other.is_some())
 	}
 
-	/// Handle mouse clicks and scroll wheels directed at the commit
-	/// details / changed files sub-panes. Returns `true` if handled.
+	/// The caller has already hit-tested the visible details pane.
+	/// Return true only on a double-click on a file.
 	pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
-		if !self.visible {
-			return false;
-		}
 		let pos = Position::new(mouse.column, mouse.row);
 		let in_files = self.files_area.get().contains(pos);
-		let in_details = self.details_area.get().contains(pos);
-		if !in_files && !in_details {
+		if !self.visible
+			|| (!in_files && !self.details_area.get().contains(pos))
+		{
 			return false;
 		}
 		match mouse.kind {
 			MouseEventKind::Down(MouseButton::Left) => {
 				if in_files {
-					self.set_focus(Focus::Files);
-					self.file_tree.select_at_row(mouse.row);
-				} else {
-					self.set_focus(Focus::Message);
+					if self.focus != Focus::Files {
+						self.set_focus(Focus::Files);
+					}
+					return self.file_tree.click(mouse);
 				}
-				true
+				if !self.is_compare() {
+					self.file_tree.focus(false);
+					let info = self.single_details.is_info_at(pos);
+					self.focus = if info {
+						Focus::Info
+					} else {
+						Focus::Message
+					};
+					self.single_details.click(if info {
+						DetailsFocus::Info
+					} else {
+						DetailsFocus::Message
+					});
+				}
 			}
 			MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-				let down = matches!(
-					mouse.kind,
-					MouseEventKind::ScrollDown
-				);
+				let down = mouse.kind == MouseEventKind::ScrollDown;
 				if in_files {
 					self.file_tree.scroll_mouse(down);
 				} else if !self.is_compare() {
-					self.single_details.scroll_mouse(down);
+					self.single_details.scroll_mouse(pos, down);
 				}
-				true
 			}
-			_ => false,
+			_ => {}
 		}
+		false
 	}
 }
 
@@ -354,5 +435,81 @@ impl Component for CommitDetailsComponent {
 		} else {
 			self.set_focus(Focus::None);
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn selection_change_rejects_completed_metadata_for_an_old_commit()
+	{
+		let (dir, repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (tx, rx) = crossbeam_channel::unbounded();
+		env.sender_app = tx;
+		let mut details = CommitDetailsComponent::new(&env);
+		let id: sync::CommitId =
+			repo.head().unwrap().target().unwrap().into();
+		let current = CommitFilesParams::from(id);
+		details.set_commits(Some(current), None).unwrap();
+		let wait = || {
+			assert_eq!(
+				rx.recv_timeout(std::time::Duration::from_secs(5))
+					.unwrap(),
+				AsyncAppNotification::CommitDetails
+			);
+		};
+		wait();
+		details.set_commits(None, None).unwrap();
+		details.finish_loading();
+		assert!(details.details_request.is_none());
+		assert!(details.single_details.loaded_hash().is_none());
+
+		details.set_commits(Some(current), None).unwrap();
+		wait();
+		details.finish_loading();
+		assert_eq!(
+			details.single_details.loaded_hash(),
+			Some(id.to_string().as_str())
+		);
+		details.set_commits(Some(current), None).unwrap();
+		assert!(!details.loader.is_pending());
+	}
+
+	#[test]
+	fn mouse_distinguishes_info_and_message_after_layout_changes() {
+		let mut details =
+			CommitDetailsComponent::new(&Environment::test_env());
+		details.show().unwrap();
+		details.focus(true);
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(100, 60),
+		)
+		.unwrap();
+		let click = |details: &mut CommitDetailsComponent, row| {
+			details.handle_mouse(MouseEvent {
+				kind: MouseEventKind::Down(MouseButton::Left),
+				column: 10,
+				row,
+				modifiers: crossterm::event::KeyModifiers::NONE,
+			});
+		};
+		terminal
+			.draw(|f| details.draw(f, f.area()).unwrap())
+			.unwrap();
+		click(&mut details, 2);
+		assert!(details.single_details.is_info_focused());
+		terminal
+			.draw(|f| details.draw(f, f.area()).unwrap())
+			.unwrap();
+		click(&mut details, 10);
+		assert!(details.single_details.is_info_focused());
+		click(&mut details, 15);
+		assert!(details.single_details.is_message_focused());
+		click(&mut details, 40);
+		assert!(details.files().focused());
 	}
 }

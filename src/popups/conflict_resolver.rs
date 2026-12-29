@@ -21,7 +21,9 @@ use asyncgit::{
 	sync::{self, utils::repo_work_dir, RepoPathRef},
 	DiffLineType,
 };
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+	Event, KeyCode, KeyModifiers, MouseEventKind,
+};
 use ratatui::{
 	layout::{Constraint, Direction, Layout, Rect},
 	style::{Modifier, Style},
@@ -58,6 +60,7 @@ pub struct ConflictResolverPopup {
 	undo_bytes: usize,
 	scroll_y: Cell<usize>,
 	viewport_height: Cell<usize>,
+	body: Cell<Rect>,
 }
 
 impl ConflictResolverPopup {
@@ -79,6 +82,7 @@ impl ConflictResolverPopup {
 			undo_bytes: 0,
 			scroll_y: Cell::new(0),
 			viewport_height: Cell::new(10),
+			body: Cell::default(),
 		}
 	}
 
@@ -690,6 +694,7 @@ impl DrawableComponent for ConflictResolverPopup {
 		self.render_header(f, top_layout[0]);
 
 		let body = top_layout[1];
+		self.body.set(body);
 		if let Some(block) = self.blocks.get(self.active_idx) {
 			self.render_active_conflict(f, body, block);
 		} else {
@@ -773,6 +778,21 @@ impl Component for ConflictResolverPopup {
 	fn event(&mut self, event: &Event) -> Result<EventState> {
 		if !self.is_visible() {
 			return Ok(EventState::NotConsumed);
+		}
+
+		if let Event::Mouse(mouse) = event {
+			if self
+				.body
+				.get()
+				.contains((mouse.column, mouse.row).into())
+			{
+				match mouse.kind {
+					MouseEventKind::ScrollUp => self.scroll_by(-3),
+					MouseEventKind::ScrollDown => self.scroll_by(3),
+					_ => return Ok(EventState::NotConsumed),
+				}
+				return Ok(EventState::Consumed);
+			}
 		}
 
 		if let Event::Key(key) = event {

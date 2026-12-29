@@ -9,7 +9,7 @@ use scopetime::scope_time;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 use crate::{
-	app::{App, QuitState},
+	app::App,
 	args::CliArgs,
 	draw,
 	input::{Input, InputEvent, InputState},
@@ -92,23 +92,19 @@ impl Gitui {
 	pub(crate) fn run_main_loop<B: ratatui::backend::Backend>(
 		&mut self,
 		terminal: &mut ratatui::Terminal<B>,
-	) -> Result<QuitState, anyhow::Error>
+	) -> Result<()>
 	where
 		<B as ratatui::backend::Backend>::Error:
 			'static + Send + Sync,
 	{
 		let spinner_ticker = tick(SPINNER_INTERVAL);
 		let never_ticker: Receiver<Instant> = never();
-		let mut first_update = true;
+		self.app.prepare_first_frame();
+		self.draw(terminal)?;
 
 		loop {
-			let event = if first_update {
-				first_update = false;
-				QueueEvent::Notify
-			} else {
-				let active_spinner_ticker = if self
-					.app
-					.is_spinner_active()
+			let active_spinner_ticker =
+				if self.app.is_spinner_active()
 					|| self.app.has_active_timers()
 					|| self.app.is_push_in_progress()
 				{
@@ -116,22 +112,25 @@ impl Gitui {
 				} else {
 					&never_ticker
 				};
-				select_event(
-					&self.rx_input,
-					&self.rx_git,
-					&self.rx_app,
-					&self.rx_ticker,
-					&self.rx_watcher,
-					active_spinner_ticker,
-				)?
-			};
+			let event = select_event(
+				&self.rx_input,
+				&self.rx_git,
+				&self.rx_app,
+				&self.rx_ticker,
+				&self.rx_watcher,
+				active_spinner_ticker,
+			)?;
 
 			{
 				if matches!(event, QueueEvent::SpinnerUpdate) {
-					let spinner_active =
-						self.app.is_spinner_active();
+					let spinner_active = self.app.is_spinner_active();
 					if spinner_active {
-						self.app.advance_spinner();
+						if self.app.any_work_pending() {
+							self.app.advance_spinner();
+						} else {
+							// Clear even if a background job sent no redraw event.
+							self.app.set_spinner_active(false);
+						}
 					}
 					let timers_changed =
 						self.app.update_timers(Instant::now());
@@ -178,17 +177,14 @@ impl Gitui {
 						self.app.update()?;
 					}
 					QueueEvent::AsyncEvent(ev) => {
-						if matches!(
-							ev,
-							AsyncNotification::Git(
-								AsyncGitNotification::FinishUnchanged
-									| AsyncGitNotification::StatusPairUnchanged
-							)
-						) {
-							redraw = false;
-						} else {
-							self.app.update_async(ev)?;
-						}
+						// A file can remain Modified while its line counts change.
+						// Consume the status even when it needs no immediate draw.
+						redraw = match ev {
+							AsyncNotification::Git(AsyncGitNotification::FinishUnchanged) => false,
+							_ => self.app.update_async(ev)? && ev != AsyncNotification::Git(
+								AsyncGitNotification::StatusPairUnchanged,
+							),
+						};
 					}
 					QueueEvent::SpinnerUpdate => unreachable!(),
 				}
@@ -210,7 +206,7 @@ impl Gitui {
 			}
 		}
 
-		Ok(self.app.quit_state())
+		Ok(())
 	}
 
 	fn draw<B: ratatui::backend::Backend>(
@@ -247,7 +243,7 @@ impl Gitui {
 		loop {
 			let actual = self
 				.rx_git
-				.recv_timeout(std::time::Duration::from_millis(100))
+				.recv_timeout(std::time::Duration::from_secs(5))
 				.unwrap();
 
 			if actual == expected {
@@ -335,6 +331,9 @@ mod tests {
 
 		assert_snapshot!("app_loading", terminal.backend());
 
+		gitui.wait_for_async_git_notification(
+			AsyncGitNotification::StatusPairChanged,
+		);
 		let event = AsyncNotification::Git(
 			AsyncGitNotification::StatusPairChanged,
 		);
@@ -343,6 +342,20 @@ mod tests {
 		gitui.draw(&mut terminal).unwrap();
 
 		assert_snapshot!("app_loading_finished", terminal.backend());
+
+		gitui.input_event(
+			key_config.keys.inline_filter.code,
+			key_config.keys.inline_filter.modifiers,
+		);
+		gitui.draw(&mut terminal).unwrap();
+		let input_view = terminal.backend().to_string();
+		assert!(input_view.contains("Confirm ["));
+		assert!(input_view.contains("Close ["));
+		assert!(!input_view.contains("To stage ["));
+		gitui.input_event(
+			key_config.keys.exit_popup.code,
+			key_config.keys.exit_popup.modifiers,
+		);
 
 		// Ctrl+L opens the dynamic LFS [6] tab with onboarding on non-LFS repos.
 		gitui.input_event(
@@ -378,6 +391,9 @@ mod tests {
 		gitui.wait_for_async_git_notification(
 			AsyncGitNotification::Log,
 		);
+		gitui.update_async(AsyncNotification::Git(
+			AsyncGitNotification::Log,
+		));
 		// Drain follow-up notifications (e.g. AsyncLog completion + AsyncTags)
 		// so the bottom command bar renders deterministically.
 		let log_deadline = std::time::Instant::now()
@@ -385,11 +401,10 @@ mod tests {
 		while gitui.app.any_work_pending()
 			&& std::time::Instant::now() < log_deadline
 		{
-			if let Ok(note) = gitui
-				.rx_git
-				.recv_timeout(std::time::Duration::from_millis(50))
-			{
-				gitui.update_async(AsyncNotification::Git(note));
+			crossbeam_channel::select! {
+				recv(gitui.rx_git) -> note => gitui.update_async(AsyncNotification::Git(note.unwrap())),
+				recv(gitui.rx_app) -> note => gitui.update_async(AsyncNotification::App(note.unwrap())),
+				default(std::time::Duration::from_millis(50)) => (),
 			}
 		}
 
@@ -413,6 +428,10 @@ mod tests {
 		assert!(actions_view.contains("Commit Actions"));
 		assert!(actions_view.contains("Tag this commit"));
 		assert!(actions_view.contains("Interactive rebase"));
+		assert!(!actions_view.contains("Undo last commit"));
+		assert!(!actions_view.contains("Revert commit"));
+		assert!(!actions_view.contains("Reset branch here"));
+		assert!(!actions_view.contains("Copy commit hash"));
 		gitui.input_event(
 			key_config.keys.exit_popup.code,
 			key_config.keys.exit_popup.modifiers,
@@ -430,7 +449,7 @@ mod tests {
 		let cliargs = CliArgs {
 			theme: PathBuf::from("theme.ron"),
 			select_file: None,
-			repo_path: path,
+			repo_path: path.clone(),
 			notify_watcher: false,
 			key_bindings_path: None,
 			key_symbols_path: None,
@@ -451,17 +470,40 @@ mod tests {
 		let mut terminal =
 			Terminal::new(TestBackend::new(96, 14)).unwrap();
 
+		let wait_for_stashes = |ui: &mut Gitui| loop {
+			let note = ui
+				.rx_app
+				.recv_timeout(std::time::Duration::from_secs(5))
+				.unwrap();
+			ui.update_async(AsyncNotification::App(note));
+			if note == AsyncAppNotification::StashesLoaded {
+				break;
+			}
+		};
+
 		// Key [5] routes to unified Stashes [5] workspace.
 		gitui.input_event(
 			key_config.keys.tab_stashes.code,
 			key_config.keys.tab_stashes.modifiers,
 		);
+		wait_for_stashes(&mut gitui);
 		gitui.draw(&mut terminal).unwrap();
 		let en_view = terminal.backend().to_string();
 		assert!(en_view.contains("Refs [3]"));
 		assert!(en_view.contains("Files [4]"));
 		assert!(en_view.contains("Stashes [5]"));
 		assert!(en_view.contains("No stashes"));
+
+		// A populated stash list must not add a count to the tab.
+		std::fs::write(temp_dir.path().join("file.txt"), "change")
+			.unwrap();
+		asyncgit::sync::stash_save(&path, None, true, false).unwrap();
+		gitui.update();
+		wait_for_stashes(&mut gitui);
+		gitui.draw(&mut terminal).unwrap();
+		let populated = terminal.backend().to_string();
+		assert!(!populated.contains("No stashes"));
+		assert!(!populated.contains("Stashes [5] ("));
 
 		// Key [3] routes to dedicated Refs workspace.
 		gitui.input_event(
@@ -479,9 +521,10 @@ mod tests {
 		let zh_view = terminal.backend().to_string();
 		assert!(zh_view.contains("变更 [1]"));
 		assert!(zh_view.contains("历史 [2]"));
-		assert!(zh_view.contains("分支标签 [3]"));
+		assert!(zh_view.contains("分支 [3]"));
 		assert!(zh_view.contains("文件 [4]"));
 		assert!(zh_view.contains("储藏 [5]"));
+		assert!(!zh_view.contains("储藏 [5] ("));
 
 		// Restore English default for subsequent tests.
 		crate::i18n::set_current_language(crate::i18n::UiLanguage::En);

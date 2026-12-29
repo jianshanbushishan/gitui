@@ -9,7 +9,7 @@ use crate::{
 	app::Environment,
 	components::{CommandInfo, Component, EventState},
 	keys::{key_match, SharedKeyConfig},
-	popups::{BlameFileOpen, CopyPathPopup, FileRevOpen},
+	popups::{BlameFileOpen, CopyPathPopup, CopySource, FileRevOpen},
 	queue::{InternalEvent, NeedsUpdate, Queue, StackablePopupOpen},
 	strings::{self, order},
 	ui::{self, draw_scrollbar, style::SharedTheme, Orientation},
@@ -20,7 +20,7 @@ use asyncgit::{
 	sync::{utils::repo_work_dir, CommitId, RepoPathRef},
 	StatusItem, StatusItemType,
 };
-use crossterm::event::Event;
+use crossterm::event::{Event, MouseEvent};
 use ratatui::{layout::Rect, text::Span, Frame};
 use std::{
 	borrow::Cow,
@@ -56,6 +56,7 @@ pub struct StatusTreeComponent {
 	/// Flattened/folded rows, invalidated only when tree layout changes.
 	draw_cache: RefCell<Option<Vec<TextDrawInfo>>>,
 	area: Cell<Rect>,
+	clicks: ui::DoubleClick,
 }
 
 impl StatusTreeComponent {
@@ -78,14 +79,11 @@ impl StatusTreeComponent {
 			revision: None,
 			lfs_paths: Rc::default(),
 			repo: env.repo.clone(),
-			copy_path_popup: CopyPathPopup::new(
-				env.queue.clone(),
-				env.theme.clone(),
-				env.key_config.clone(),
-			),
+			copy_path_popup: CopyPathPopup::new(env),
 			empty_hint: None,
 			draw_cache: RefCell::new(None),
 			area: Cell::new(Rect::default()),
+			clicks: ui::DoubleClick::default(),
 		}
 	}
 
@@ -161,6 +159,7 @@ impl StatusTreeComponent {
 	}
 
 	pub fn scroll_mouse(&mut self, down: bool) -> bool {
+		self.clicks.reset();
 		self.move_selection(if down {
 			MoveSelection::Down
 		} else {
@@ -168,40 +167,55 @@ impl StatusTreeComponent {
 		})
 	}
 
-	/// Select the tree item rendered at terminal `row` (for mouse clicks).
-	/// Returns `true` when the selection changed.
-	pub fn select_at_row(&mut self, row: u16) -> bool {
-		let area = self.area.get();
-		if area.height <= 2 {
+	pub fn has_popup(&self) -> bool {
+		self.copy_path_popup.is_visible()
+	}
+
+	/// Select the rendered row. Double-clicking a file opens its preview.
+	pub fn click(&mut self, mouse: MouseEvent) -> bool {
+		let area =
+			self.area.get().inner(ratatui::layout::Margin::new(1, 1));
+		if self.pending
+			|| !area.contains((mouse.column, mouse.row).into())
+		{
+			self.clicks.reset();
 			return false;
-		}
-		let inner_top = area.y.saturating_add(1);
-		let inner_bottom = area.bottom().saturating_sub(1);
-		if row < inner_top || row >= inner_bottom {
-			return false;
-		}
-		if self.draw_cache.borrow().is_none() {
-			*self.draw_cache.borrow_mut() =
-				Some(self.build_vec_text_draw_info_for_drawing());
 		}
 		let visual_idx =
-			self.scroll_top.get() + usize::from(row - inner_top);
-		let target_source = self
-			.draw_cache
-			.borrow()
-			.as_ref()
-			.and_then(|rows| rows.get(visual_idx))
-			.map(|entry| entry.source_index);
-		let Some(source_index) = target_source else {
+			self.scroll_top.get() + usize::from(mouse.row - area.y);
+		let cache = self.draw_cache.borrow();
+		let Some(row) =
+			cache.as_ref().and_then(|rows| rows.get(visual_idx))
+		else {
+			self.clicks.reset();
 			return false;
 		};
-		let changed = self.tree.selection != Some(source_index);
-		self.tree.selection = Some(source_index);
-		if changed {
-			self.queue
-				.push(InternalEvent::Update(NeedsUpdate::DIFF));
+		let changed = self.tree.selection != Some(row.source_index);
+		self.tree.selection = Some(row.source_index);
+		let double = self.clicks.click(mouse) && !changed;
+		if let FileTreeItemKind::Path(collapsed) = row.item_kind {
+			let arrow = 2 + u16::from(row.indent) * 2;
+			if double != (mouse.column - area.x == arrow) {
+				let expand = collapsed.0;
+				drop(cache);
+				self.move_selection(if expand {
+					MoveSelection::Right
+				} else {
+					MoveSelection::Left
+				});
+				return false;
+			}
 		}
-		changed
+		if changed {
+			self.queue.push(InternalEvent::Update(NeedsUpdate::DIFF));
+		}
+		double && matches!(row.item_kind, FileTreeItemKind::File(_))
+	}
+
+	pub fn select_file(&mut self, path: &str) {
+		if self.tree.select_file(path) {
+			self.draw_cache.borrow_mut().take();
+		}
 	}
 
 	pub const fn set_commit(&mut self, revision: Option<CommitId>) {
@@ -212,7 +226,6 @@ impl StatusTreeComponent {
 		self.lfs_paths = paths;
 	}
 
-	#[cfg(test)]
 	pub(crate) const fn is_pending(&self) -> bool {
 		self.pending
 	}
@@ -223,6 +236,7 @@ impl StatusTreeComponent {
 
 		let new_hash = hash(list);
 		if self.current_hash != new_hash {
+			self.clicks.reset();
 			self.all_items = list.to_vec();
 			self.current_hash = new_hash;
 			self.rebuild_filtered_tree()?;
@@ -330,6 +344,7 @@ impl StatusTreeComponent {
 
 	///
 	pub fn clear(&mut self) -> Result<()> {
+		self.clicks.reset();
 		self.current_hash = 0;
 		self.pending = true;
 		self.all_items.clear();
@@ -511,11 +526,9 @@ impl StatusTreeComponent {
 					},
 				);
 
-			let content = if self.selection_file().is_some() {
-				std::fs::read_to_string(&absolute_path).ok()
-			} else {
-				None
-			};
+			let content = self.selection_file_ref().map(|_| {
+				CopySource::Worktree((&absolute_path).into())
+			});
 
 			if self
 				.copy_path_popup
@@ -920,6 +933,48 @@ mod tests {
 				status: StatusItemType::Modified,
 			})
 			.collect::<Vec<_>>()
+	}
+
+	#[test]
+	fn arrow_clicks_and_label_double_clicks_toggle_folded_paths_once()
+	{
+		let env = Environment::test_env();
+		let mut tree = StatusTreeComponent::new(&env, "files", true);
+		tree.show().unwrap();
+		tree.update(&string_vec_to_status(&["a/b/file"])).unwrap();
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(36, 7),
+		)
+		.unwrap();
+		let mut click =
+			|tree: &mut StatusTreeComponent, column, row| {
+				terminal
+					.draw(|f| tree.draw(f, f.area()).unwrap())
+					.unwrap();
+				tree.click(MouseEvent {
+					kind: crossterm::event::MouseEventKind::Down(
+						crossterm::event::MouseButton::Left,
+					),
+					column,
+					row,
+					modifiers: crossterm::event::KeyModifiers::NONE,
+				})
+			};
+		assert!(!click(&mut tree, 3, 1));
+		assert!(!click(&mut tree, 3, 1));
+		assert!(!click(&mut tree, 6, 2));
+		assert!(!tree.is_file_selected());
+		assert!(!click(&mut tree, 6, 1));
+		assert!(!click(&mut tree, 6, 1));
+		assert!(!click(&mut tree, 6, 2));
+		assert!(tree.is_file_selected());
+		assert!(click(&mut tree, 6, 2));
+		assert!(!click(&mut tree, 6, 4));
+		assert!(!click(&mut tree, 6, 4));
+		assert!(!click(&mut tree, 3, 1));
+		tree.select_file("a/b/file");
+		assert!(tree.is_file_selected());
+		assert!(tree.selection_ref().unwrap().info.visible);
 	}
 
 	#[test]

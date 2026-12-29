@@ -103,6 +103,31 @@ impl StatusTree {
 		idx
 	}
 
+	/// Reveal a file selected in another tree. Return whether the
+	/// visible rows changed, so the caller can invalidate its layout.
+	pub fn select_file(&mut self, path: &str) -> bool {
+		let Some(index) = self.tree.items().iter().position(|item| {
+			matches!(&item.kind, FileTreeItemKind::File(file) if file.path == path)
+		}) else {
+			return false;
+		};
+		self.selection = Some(index);
+		if self.tree[index].info.visible {
+			return false;
+		}
+		let mut parent = index;
+		while self.tree[parent].info.indent > 0 {
+			parent = self.tree.find_parent_index(parent);
+			if let FileTreeItemKind::Path(state) =
+				&mut self.tree[parent].kind
+			{
+				state.0 = false;
+			}
+		}
+		self.update_visibility(None, 0, true);
+		true
+	}
+
 	///
 	pub fn move_selection(&mut self, dir: MoveSelection) -> bool {
 		self.selection.is_some_and(|selection| {

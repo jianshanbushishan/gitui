@@ -8,15 +8,12 @@ use crate::{
 };
 use asyncgit::{
 	sync::{
-		diff::DiffLinePosition, BranchType, CommitId,
-		LogFilterSearchOptions,
+		BranchType, CommitId, LogFilterSearchOptions, PairedEdit,
 	},
 	PushType,
 };
 use bitflags::bitflags;
-use std::{
-	cell::RefCell, collections::VecDeque, path::PathBuf, rc::Rc,
-};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 bitflags! {
 	/// flags defining what part of the app need to update
@@ -45,7 +42,7 @@ pub enum Action {
 	Reset(ResetItem),
 	ResetAll,
 	ResetHunk(String, u64),
-	ResetLines(String, Vec<DiffLinePosition>),
+	ResetLines(String, PairedEdit),
 	StashDrop(Vec<CommitId>),
 	StashPop(CommitId),
 	StashApply(CommitId),
@@ -61,7 +58,7 @@ pub enum Action {
 	AbortMerge,
 	AbortRebase,
 	AbortRevert,
-	UndoCommit,
+	UndoCommit(CommitId),
 	PushTags,
 	LfsUntrack(String),
 	LfsPrune,
@@ -106,6 +103,8 @@ pub enum InternalEvent {
 	/// body. Used for copy-success popups so the "Copied Text:" label
 	/// stands out from the copied content.
 	ShowInfoLabeledMsg(String, String),
+	/// Read and copy the file only after the user chooses Content.
+	CopyFileContent(crate::popups::CopyFileContent),
 	/// Non-blocking transient notification (auto-dismisses after ~2.5s).
 	ShowToast(String),
 	/// Non-blocking informational toast notification.
@@ -171,6 +170,7 @@ pub enum InternalEvent {
 	OpenFileHistorySearchPopup,
 	///
 	OpenContentSearch(Vec<String>),
+	OpenDiffSearch(std::sync::Arc<crate::components::DiffModel>),
 	///
 	ContentSearchSelected(String, usize, Vec<usize>),
 	///
@@ -184,13 +184,7 @@ pub enum InternalEvent {
 	///
 	PopupStackPush(StackablePopupOpen),
 	///
-	ViewSubmodules,
-	///
 	CreateRemote,
-	///
-	OpenRepo {
-		path: PathBuf,
-	},
 	///
 	OpenResetPopup(CommitId),
 	///

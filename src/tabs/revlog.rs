@@ -1,3 +1,4 @@
+use super::log_mouse::LogMouse;
 use crate::{
 	app::Environment,
 	components::{
@@ -25,12 +26,10 @@ use asyncgit::{
 	ProgressPercent,
 };
 use crossbeam_channel::Sender;
-use crossterm::event::{
-	Event, MouseButton, MouseEventKind,
-};
+use crossterm::event::Event;
 use indexmap::IndexSet;
 use ratatui::{
-	layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
+	layout::{Alignment, Constraint, Direction, Layout, Rect},
 	text::Span,
 	widgets::{Block, BorderType, Borders, Paragraph},
 	Frame,
@@ -124,21 +123,30 @@ impl Revlog {
 
 	pub fn refresh_locale(&mut self) {
 		if self.viewing_branch.is_none() {
-			self.list
-				.set_title(strings::log_title(&self.key_config));
+			self.list.set_title(strings::log_title(&self.key_config));
 		}
-		self.list.set_empty_hint(
-			crate::i18n::tr("No commits", "暂无提交"),
-		);
+		self.list.set_empty_hint(crate::i18n::tr(
+			"No commits",
+			"暂无提交",
+		));
 	}
 
 	pub const fn marked_count(&self) -> usize {
 		self.list.marked_count()
 	}
 
+	pub fn finish_details(&mut self) {
+		self.commit_details.finish_loading();
+	}
+
+	pub fn finish_loading_rows(&mut self) {
+		self.list.finish_loading_rows();
+	}
+
 	///
 	pub fn any_work_pending(&self) -> bool {
 		self.git_log.is_pending()
+			|| self.list.loading_rows()
 			|| self.is_search_pending()
 			|| self.git_tags.is_pending()
 			|| self.git_local_branches.is_pending()
@@ -167,23 +175,29 @@ impl Revlog {
 				Err(error) => return Err(error.into()),
 			}
 
-			self.list
-				.refresh_extend_data(self.git_log.extract_items()?);
-
-			if let Some(target) = self.pending_select_commit {
-				if self.list.select_commit(target).is_ok()
-					|| !self.git_log.is_pending()
-				{
-					self.pending_select_commit = None;
-				}
-			}
-
 			self.git_tags.request(Duration::from_secs(3), false)?;
-
-			self.update_selection()?;
+			self.consume_log()?;
 		}
-
 		Ok(())
+	}
+
+	// A worker notification is not a repository refresh. In particular,
+	// finishing a file diff must not re-open HEAD or start another tag poll.
+	fn consume_log(&mut self) -> Result<()> {
+		self.list.refresh_extend_data(self.git_log.extract_items()?);
+		if let Some(target) = self.pending_select_commit {
+			if self.list.select_commit(target).is_ok()
+				|| !self.git_log.is_pending()
+			{
+				self.pending_select_commit = None;
+			}
+		}
+		self.update_selection()
+	}
+
+	pub fn has_popup(&self) -> bool {
+		self.commit_details.is_visible()
+			&& self.commit_details.files().has_popup()
 	}
 
 	/// Lightweight selection refresh used on list/mouse navigation so scrolling
@@ -256,19 +270,21 @@ impl Revlog {
 	) -> Result<()> {
 		if self.visible {
 			match ev {
-				AsyncGitNotification::CommitFiles
-				| AsyncGitNotification::Log => self.update()?,
+				AsyncGitNotification::CommitFiles => {
+					self.update_selection()?;
+				}
+				AsyncGitNotification::Log => self.consume_log()?,
 				AsyncGitNotification::CommitFilter => {
 					let was_pending = self.is_search_pending();
 					self.update_search_state();
 					if was_pending && !self.is_search_pending() {
-						self.update()?;
+						self.update_selection()?;
 					}
 				}
 				AsyncGitNotification::Tags => {
 					if let Some(tags) = self.git_tags.last()? {
 						self.list.set_tags(tags);
-						self.update()?;
+						self.update_selection()?;
 					}
 				}
 				AsyncGitNotification::Branches => {
@@ -280,7 +296,6 @@ impl Revlog {
 						{
 							self.list
 								.set_local_branches(local_branches);
-							self.update()?;
 						}
 					}
 
@@ -292,7 +307,6 @@ impl Revlog {
 						{
 							self.list
 								.set_remote_branches(remote_branches);
-							self.update()?;
 						}
 					}
 				}
@@ -334,20 +348,34 @@ impl Revlog {
 
 	fn revert_commit(&self) -> Result<()> {
 		if let Some(c) = self.selected_commit() {
-			sync::revert_commit(&self.repo.borrow(), c)?;
-			self.queue.push(InternalEvent::TabSwitchStatus);
+			if sync::utils::commit_correction(&self.repo.borrow(), c)?
+				== Some(sync::utils::CommitCorrection::Revert)
+			{
+				self.queue.push(InternalEvent::RepoOperation(
+					crate::repo_operation::RepoOperation::Revert(c),
+				));
+			}
 		}
 
 		Ok(())
 	}
 
 	fn inspect_commit(&self) {
+		self.inspect_commit_file(None);
+	}
+
+	fn inspect_commit_file(&self, file: Option<String>) {
 		if let Some(commit_id) = self.selected_commit() {
 			let tags =
 				self.selected_commit_tags(Some(commit_id).as_ref());
 			self.queue.push(InternalEvent::OpenPopup(
 				StackablePopupOpen::InspectCommit(
-					InspectCommitOpen::new_with_tags(commit_id, tags),
+					InspectCommitOpen {
+						file,
+						..InspectCommitOpen::new_with_tags(
+							commit_id, tags,
+						)
+					},
 				),
 			));
 		}
@@ -611,57 +639,26 @@ impl Component for Revlog {
 	#[allow(clippy::too_many_lines)]
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.visible {
-			// CommitList handles checkout directly; intercept it before routing.
+			if self.has_popup() {
+				return self.commit_details.event(ev);
+			}
 			if let Event::Mouse(mouse) = ev {
-				let pos = Position::new(mouse.column, mouse.row);
-				let list_area = self.split.left_area();
-				let details_area = self.split.right_area();
-				let split_visible = self.commit_details.is_visible()
-					&& !self.split.is_zoomed();
-				if self
-					.split
-					.handle_mouse(*mouse, &self.options, split_visible)
-					.is_consumed()
-				{
-					return Ok(EventState::Consumed);
-				}
-				match mouse.kind {
-					MouseEventKind::Down(MouseButton::Left) => {
-						if self.commit_details.is_visible()
-							&& details_area.contains(pos)
-							&& self.commit_details.handle_mouse(*mouse)
-						{
-							return Ok(EventState::Consumed);
-						}
-						if list_area.contains(pos) {
-							if self.commit_details.is_visible() {
-								self.commit_details.focus_details();
-							}
-							if self.list.select_at_row(mouse.row) {
-								self.update_selection()?;
-							}
-							return Ok(EventState::Consumed);
-						}
+				match LogMouse::route(
+					*mouse,
+					&mut self.split,
+					&self.options,
+					&mut self.list,
+					&mut self.commit_details,
+				)? {
+					LogMouse::Done(state) => return Ok(state),
+					LogMouse::SelectionChanged => {
+						self.update_selection()?;
 					}
-					MouseEventKind::ScrollDown
-					| MouseEventKind::ScrollUp => {
-						if self.commit_details.is_visible()
-							&& details_area.contains(pos)
-							&& self.commit_details.handle_mouse(*mouse)
-						{
-							return Ok(EventState::Consumed);
-						}
-						let down = matches!(
-							mouse.kind,
-							MouseEventKind::ScrollDown
-						);
-						if self.list.scroll_mouse(down)? {
-							self.update_selection()?;
-						}
-						return Ok(EventState::Consumed);
+					LogMouse::Inspect(file) => {
+						self.inspect_commit_file(file);
 					}
-					_ => {}
 				}
+				return Ok(EventState::Consumed);
 			}
 
 			if let Event::Key(k) = ev {
@@ -716,14 +713,17 @@ impl Component for Revlog {
 					}
 					return Ok(EventState::Consumed);
 				}
-				if key_match(k, self.key_config.keys.enter) {
+				if key_match(k, self.key_config.keys.enter)
+					&& (self.selected_commit().is_some()
+						|| self.commit_details.is_visible())
+				{
 					self.commit_details.toggle_visible()?;
 					if self.commit_details.is_visible() {
 						self.commit_details.focus_details();
 					} else {
 						self.split.set_zoomed(false);
 					}
-					self.update()?;
+					self.update_selection()?;
 					return Ok(EventState::Consumed);
 				} else if key_match(
 					k,
@@ -735,7 +735,7 @@ impl Component for Revlog {
 						self.list.set_highlighting(None);
 						self.list.set_filter(None);
 						self.search = LogSearch::Off;
-						self.update()?;
+						self.update_selection()?;
 					} else if self.viewing_branch.is_some() {
 						self.return_to_head()?;
 						self.update()?;
@@ -899,6 +899,7 @@ impl Component for Revlog {
 									commit_id: marked[0],
 									compare_id: Some(marked[1]),
 									tags: None,
+									file: None,
 								},
 							),
 						));
@@ -925,7 +926,8 @@ impl Component for Revlog {
 
 		out.push(CommandInfo::new(
 			strings::commands::log_details_toggle(&self.key_config),
-			true,
+			self.selected_commit().is_some()
+				|| self.commit_details.is_visible(),
 			self.visible,
 		));
 
@@ -1182,6 +1184,19 @@ mod tests {
 	}
 
 	#[test]
+	fn direct_revert_skips_unpublished_head() {
+		let (_dir, env, _receiver, head, _branch) = fixture();
+		let mut log = Revlog::new(&env);
+		log.show().unwrap();
+		finish_loading(&mut log);
+		assert_eq!(log.selected_commit(), Some(head));
+		env.queue.clear();
+		press(&mut log, env.key_config.keys.status_reset_item);
+		assert!(env.queue.pop().is_none());
+		assert!(sync::revert_head(&env.repo.borrow()).is_err());
+	}
+
+	#[test]
 	fn search_filter_shows_matches_and_restores_full_history() {
 		let (_dir, env, _receiver, head, _branch) = fixture();
 		let mut log = Revlog::new(&env);
@@ -1302,7 +1317,9 @@ mod tests {
 			strings::commands::log_checkout_commit(&env.key_config),
 			strings::commands::log_reset_commit(&env.key_config),
 			strings::commands::log_reword_commit(&env.key_config),
-			strings::commands::log_interactive_rebase(&env.key_config),
+			strings::commands::log_interactive_rebase(
+				&env.key_config,
+			),
 			strings::commands::revert_commit(&env.key_config),
 			strings::commands::log_tag_commit(&env.key_config),
 			strings::commands::log_commit_actions(&env.key_config),

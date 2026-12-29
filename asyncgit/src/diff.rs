@@ -35,16 +35,18 @@ pub struct DiffParams {
 
 #[derive(Clone)]
 struct LastResult {
-	params: DiffParams,
+	params: Arc<DiffParams>,
 	result: Arc<FileDiff>,
 }
 
 #[derive(Default)]
 struct DiffState {
-	current: Option<DiffParams>,
+	// Each new selection gets a distinct identity, even for A -> B -> A.
+	// Polls of the same selection share it so slow diffs cannot starve.
+	current: Option<Arc<DiffParams>>,
 	result: Option<Arc<FileDiff>>,
 	last: Option<LastResult>,
-	queued: Option<DiffParams>,
+	queued: Option<Arc<DiffParams>>,
 	running: bool,
 }
 
@@ -73,21 +75,28 @@ impl AsyncDiff {
 		Ok(self.last_arc()?.map(|(p, r)| (p, (*r).clone())))
 	}
 
-	/// Zero-copy shared access to the latest completed diff.
+	/// Zero-copy access to the last completed diff for this selection.
 	pub fn last_arc(
 		&self,
 	) -> Result<Option<(DiffParams, Arc<FileDiff>)>> {
-		Ok(self
-			.state
-			.lock()?
-			.last
-			.as_ref()
-			.map(|res| (res.params.clone(), Arc::clone(&res.result))))
+		let state = self.state.lock()?;
+		Ok(state.current.as_deref().zip(state.result.as_ref()).map(
+			|(params, result)| (params.clone(), Arc::clone(result)),
+		))
+	}
+
+	/// Discard pending work when the selection no longer shows a diff.
+	pub fn cancel(&self) -> Result<()> {
+		let mut state = self.state.lock()?;
+		state.current = None;
+		state.result = None;
+		state.queued = None;
+		Ok(())
 	}
 
 	/// Refresh the current selection, coalescing changes during a running diff.
 	pub fn refresh(&self) -> Result<()> {
-		self.enqueue(None, true, Self::get_diff)?;
+		self.enqueue(None, Self::get_diff)?;
 		Ok(())
 	}
 
@@ -101,9 +110,7 @@ impl AsyncDiff {
 		&self,
 		params: DiffParams,
 	) -> Result<Option<FileDiff>> {
-		Ok(self
-			.request_arc(params)?
-			.map(|diff| (*diff).clone()))
+		Ok(self.request_arc(params)?.map(|diff| (*diff).clone()))
 	}
 
 	/// Zero-copy shared variant of [`Self::request`].
@@ -111,30 +118,29 @@ impl AsyncDiff {
 		&self,
 		params: DiffParams,
 	) -> Result<Option<Arc<FileDiff>>> {
-		self.enqueue(Some(params), false, Self::get_diff)
+		self.enqueue(Some(params), Self::get_diff)
 	}
 
 	fn enqueue(
 		&self,
 		params: Option<DiffParams>,
-		refresh: bool,
 		mut compute: impl FnMut(&RepoPath, &DiffParams) -> Result<FileDiff>
 			+ Send
 			+ 'static,
 	) -> Result<Option<Arc<FileDiff>>> {
 		{
 			let mut state = self.state.lock()?;
-			let Some(params) =
-				params.or_else(|| state.current.clone())
-			else {
+			if let Some(params) = params {
+				if state.current.as_deref() == Some(&params) {
+					return Ok(state.result.clone());
+				}
+				state.current = Some(Arc::new(params));
+				state.result = None;
+			}
+			let Some(current) = &state.current else {
 				return Ok(None);
 			};
-			if !refresh && state.current.as_ref() == Some(&params) {
-				return Ok(state.result.clone());
-			}
-			state.current = Some(params.clone());
-			state.result = None;
-			state.queued = Some(params);
+			state.queued = Some(Arc::clone(current));
 			if state.running {
 				return Ok(None);
 			}
@@ -169,33 +175,47 @@ impl AsyncDiff {
 		) -> Result<FileDiff>,
 	) -> Result<()> {
 		loop {
-			let params = {
+			let (params, previous) = {
 				let mut state = state.lock()?;
 				let Some(params) = state.queued.take() else {
 					state.running = false;
 					return Ok(());
 				};
-				params
+				(params, state.last.clone())
 			};
-			let result = compute(repo, &params).map(Arc::new);
+			// Only this worker writes last. Compare and release large diffs
+			// outside the mutex shared with the UI.
+			let result = compute(repo, &params).map(|diff| {
+				let unchanged = previous.as_ref().filter(|prev| {
+					prev.params == params && *prev.result == diff
+				});
+				// A re-selected file needs a notification even if its
+				// cached data is identical: the UI cleared the old view.
+				unchanged.map_or_else(
+					|| (Arc::new(diff), true),
+					|prev| {
+						(
+							Arc::clone(&prev.result),
+							!Arc::ptr_eq(&prev.params, &params),
+						)
+					},
+				)
+			});
 			let (notify, done) = {
 				let mut state = state.lock()?;
 				let is_current =
-					state.current.as_ref() == Some(&params);
+					state.current.as_ref().is_some_and(|current| {
+						Arc::ptr_eq(current, &params)
+					});
 				let mut notify = false;
-				match result {
-					Ok(result) if is_current => {
-						let unchanged = state
-							.last
-							.as_ref()
-							.is_some_and(|prev| {
-								prev.params == params
-									&& prev.result == result
-							});
-						state.result = Some(Arc::clone(&result));
-						state.last =
-							Some(LastResult { params, result });
-						notify = !unchanged;
+				match &result {
+					Ok((result, changed)) if is_current => {
+						state.result = Some(Arc::clone(result));
+						state.last = Some(LastResult {
+							params,
+							result: Arc::clone(result),
+						});
+						notify = *changed;
 					}
 					Err(error) => {
 						log::error!("get_diff error: {error}");
@@ -275,17 +295,11 @@ mod tests {
 		let (started_tx, started_rx) = unbounded();
 		let (release_tx, release_rx) = unbounded();
 		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
-		diff.enqueue(
-			Some(params("first")),
-			false,
-			move |_, params| {
-				started_tx.send(params.path.clone()).unwrap();
-				release_rx
-					.recv_timeout(Duration::from_secs(5))
-					.unwrap();
-				Ok(FileDiff::default())
-			},
-		)
+		diff.enqueue(Some(params("first")), move |_, params| {
+			started_tx.send(params.path.clone()).unwrap();
+			release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			Ok(FileDiff::default())
+		})
 		.unwrap();
 		assert!(diff.is_pending());
 		assert_eq!(
@@ -321,21 +335,15 @@ mod tests {
 		let (release_tx, release_rx) = unbounded();
 		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
 		let mut count = 0;
-		diff.enqueue(
-			Some(params("file")),
-			false,
-			move |_, params| {
-				started_tx.send(params.path.clone()).unwrap();
-				release_rx
-					.recv_timeout(Duration::from_secs(5))
-					.unwrap();
-				count += 1;
-				Ok(FileDiff {
-					lines: count,
-					..FileDiff::default()
-				})
-			},
-		)
+		diff.enqueue(Some(params("file")), move |_, params| {
+			started_tx.send(params.path.clone()).unwrap();
+			release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+			count += 1;
+			Ok(FileDiff {
+				lines: count,
+				..FileDiff::default()
+			})
+		})
 		.unwrap();
 		started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 		// No completed result exists yet. Refresh must still retain this target.
@@ -355,16 +363,113 @@ mod tests {
 	}
 
 	#[test]
+	fn unchanged_refresh_reuses_shared_result() {
+		let (sender, receiver) = unbounded();
+		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
+		let compute =
+			|_: &RepoPath, _: &DiffParams| Ok(FileDiff::default());
+		diff.enqueue(Some(params("file")), compute).unwrap();
+		assert_eq!(
+			receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+			AsyncGitNotification::Diff
+		);
+		let first = diff.last_arc().unwrap().unwrap().1;
+		diff.enqueue(None, compute).unwrap();
+		assert_eq!(
+			receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+			AsyncGitNotification::FinishUnchanged
+		);
+		let last = diff.last_arc().unwrap().unwrap().1;
+		let current =
+			diff.request_arc(params("file")).unwrap().unwrap();
+		assert!(Arc::ptr_eq(&first, &last));
+		assert!(Arc::ptr_eq(&first, &current));
+	}
+
+	#[test]
+	fn reselect_discards_old_work_and_notifies_even_if_equal() {
+		let (sender, receiver) = unbounded();
+		let (started_tx, started_rx) = unbounded();
+		let (release_tx, release_rx) = unbounded();
+		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
+		let timeout = Duration::from_secs(5);
+		diff.enqueue(Some(params("a")), |_, _| {
+			Ok(FileDiff::default())
+		})
+		.unwrap();
+		assert_eq!(
+			receiver.recv_timeout(timeout).unwrap(),
+			AsyncGitNotification::Diff
+		);
+		let initial = diff.last_arc().unwrap().unwrap().1;
+		diff.enqueue(None, move |_, params| {
+			started_tx.send(params.path.clone()).unwrap();
+			let lines = release_rx.recv_timeout(timeout).unwrap();
+			Ok(FileDiff {
+				lines,
+				..FileDiff::default()
+			})
+		})
+		.unwrap();
+		assert_eq!(started_rx.recv_timeout(timeout).unwrap(), "a");
+		diff.request_arc(params("b")).unwrap();
+		diff.request_arc(params("a")).unwrap();
+		release_tx.send(1).unwrap();
+		assert_eq!(
+			receiver.recv_timeout(timeout).unwrap(),
+			AsyncGitNotification::FinishUnchanged
+		);
+		assert_eq!(started_rx.recv_timeout(timeout).unwrap(), "a");
+		assert!(diff.request_arc(params("a")).unwrap().is_none());
+		assert!(diff.last_arc().unwrap().is_none());
+		release_tx.send(0).unwrap();
+		assert_eq!(
+			receiver.recv_timeout(timeout).unwrap(),
+			AsyncGitNotification::Diff
+		);
+		assert!(Arc::ptr_eq(
+			&initial,
+			&diff.request_arc(params("a")).unwrap().unwrap()
+		));
+	}
+
+	#[test]
+	fn cancel_invalidates_running_and_queued_requests() {
+		let (sender, receiver) = unbounded();
+		let (started_tx, started_rx) = unbounded();
+		let (release_tx, release_rx) = unbounded();
+		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
+		let timeout = Duration::from_secs(5);
+		diff.enqueue(Some(params("a")), move |_, _| {
+			started_tx.send(()).unwrap();
+			release_rx.recv_timeout(timeout).unwrap();
+			Ok(FileDiff::default())
+		})
+		.unwrap();
+		started_rx.recv_timeout(timeout).unwrap();
+		diff.request_arc(params("b")).unwrap();
+		diff.cancel().unwrap();
+		diff.refresh().unwrap();
+		release_tx.send(()).unwrap();
+		assert_eq!(
+			receiver.recv_timeout(timeout).unwrap(),
+			AsyncGitNotification::FinishUnchanged
+		);
+		assert!(!diff.is_pending());
+		assert!(diff.last_arc().unwrap().is_none());
+	}
+
+	#[test]
 	fn failed_diff_does_not_block_following_request() {
 		let (sender, receiver) = unbounded();
 		let diff = AsyncDiff::new(RepoPath::from("."), &sender);
-		diff.enqueue(Some(params("bad")), false, |_, _| {
+		diff.enqueue(Some(params("bad")), |_, _| {
 			Err(crate::Error::Generic("test failure".into()))
 		})
 		.unwrap();
 		receiver.recv_timeout(Duration::from_secs(5)).unwrap();
 		assert!(!diff.is_pending());
-		diff.enqueue(Some(params("good")), false, |_, _| {
+		diff.enqueue(Some(params("good")), |_, _| {
 			Ok(FileDiff::default())
 		})
 		.unwrap();

@@ -16,10 +16,29 @@ use unicode_width::UnicodeWidthStr;
 
 /// Elevated primary call-to-action pill rendered at the left edge of the
 /// bottom command bar to highlight the single highest-value next step.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PrimaryCta {
-	pub label: String,
-	pub is_danger: bool,
+	command: CommandText,
+	label: String,
+	is_danger: bool,
+}
+
+impl PrimaryCta {
+	pub fn new(
+		command: CommandText,
+		mut label: String,
+		is_danger: bool,
+	) -> Self {
+		if let Some(key) = command.split_label_key().1 {
+			label.push(' ');
+			label.push_str(key);
+		}
+		Self {
+			command,
+			label,
+			is_danger,
+		}
+	}
 }
 
 enum DrawListEntry {
@@ -108,13 +127,6 @@ impl CommandBar {
 
 	fn cta_display_text(cta: &PrimaryCta) -> String {
 		format!(" {} ", cta.label)
-	}
-
-	pub fn set_primary_cta(&mut self, cta: Option<PrimaryCta>) {
-		if self.primary_cta != cta {
-			self.primary_cta = cta;
-			self.refresh_list(self.width);
-		}
 	}
 
 	pub fn set_loading_hint(&mut self, hint: Option<String>) {
@@ -266,7 +278,18 @@ impl CommandBar {
 		}
 	}
 
-	pub fn set_cmds(&mut self, cmds: Vec<CommandInfo>) {
+	pub fn set_cmds(
+		&mut self,
+		cmds: Vec<CommandInfo>,
+		cta: Option<PrimaryCta>,
+	) {
+		// Promote only commands enabled in the current view, even if their
+		// ordinary shortcut is hidden (e.g. compare marked commits).
+		let cta = cta.filter(|primary| {
+			cmds.iter().any(|c| {
+				c.text == primary.command && c.enabled && c.available
+			})
+		});
 		let mut filtered = cmds
 			.into_iter()
 			.filter(CommandInfo::show_in_quickbar)
@@ -277,9 +300,13 @@ impl CommandBar {
 		// same shortcut twice (e.g. two "Close [esc]").
 		let mut seen: std::collections::HashSet<String> =
 			std::collections::HashSet::with_capacity(filtered.len());
-		filtered.retain(|e| seen.insert(e.text.name.clone()));
+		filtered.retain(|e| {
+			cta.as_ref().is_none_or(|p| p.command != e.text)
+				&& seen.insert(e.text.name.clone())
+		});
 
-		let unchanged = self.cmd_infos.len() == filtered.len()
+		let unchanged = self.primary_cta == cta
+			&& self.cmd_infos.len() == filtered.len()
 			&& self
 				.cmd_infos
 				.iter()
@@ -288,6 +315,7 @@ impl CommandBar {
 		if unchanged {
 			return;
 		}
+		self.primary_cta = cta;
 		self.cmd_infos = filtered;
 		self.refresh_list(self.width);
 	}
@@ -370,6 +398,48 @@ impl CommandBar {
 			);
 		} else {
 			self.more_rect.set(None);
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::app::Environment;
+
+	#[test]
+	fn promote_only_enabled_commands_without_duplicating_them() {
+		let env = Environment::test_env();
+		let mut bar =
+			CommandBar::new(env.theme, env.key_config.clone());
+		bar.refresh_width(100);
+		let push = strings::commands::status_push(&env.key_config);
+		let force =
+			strings::commands::status_force_push(&env.key_config);
+		for (enabled, available) in
+			[(true, true), (false, true), (true, false)]
+		{
+			bar.set_cmds(
+				vec![
+					CommandInfo::new(
+						push.clone(),
+						enabled,
+						available,
+					),
+					CommandInfo::new(force.clone(), true, true),
+				],
+				Some(PrimaryCta::new(
+					push.clone(),
+					"Push 3".into(),
+					false,
+				)),
+			);
+			assert_eq!(
+				bar.primary_cta.is_some(),
+				enabled && available
+			);
+			assert_eq!(bar.cmd_infos.len(), 1);
+			assert!(bar.cmd_infos[0].text == force);
 		}
 	}
 }

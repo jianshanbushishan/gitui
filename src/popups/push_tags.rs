@@ -1,3 +1,4 @@
+use super::remote_login::RemoteLogin;
 use crate::{
 	app::Environment,
 	components::{
@@ -40,6 +41,7 @@ pub struct PushTagsPopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	input_cred: CredComponent,
+	login: RemoteLogin,
 }
 
 impl PushTagsPopup {
@@ -56,6 +58,7 @@ impl PushTagsPopup {
 			),
 			progress: None,
 			input_cred: CredComponent::new(env),
+			login: RemoteLogin::new(env),
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 		}
@@ -63,21 +66,33 @@ impl PushTagsPopup {
 
 	///
 	pub fn push_tags(&mut self) -> Result<()> {
+		if self.any_work_pending() || self.input_cred.is_visible() {
+			return Ok(());
+		}
+		let needs_login =
+			need_username_password(&self.repo.borrow())?;
 		self.show()?;
-		if need_username_password(&self.repo.borrow())? {
-			let cred = extract_username_password(&self.repo.borrow())
-				.unwrap_or_else(|_| {
-					BasicAuthCredential::new(None, None)
-				});
-			if cred.is_complete() {
-				self.push_to_remote(Some(cred))
-			} else {
-				self.input_cred.set_cred(cred);
-				self.input_cred.show()
-			}
+		self.progress = None;
+		if needs_login {
+			self.login.start(
+				self.repo.borrow().clone(),
+				extract_username_password,
+			);
+			Ok(())
 		} else {
 			self.push_to_remote(None)
 		}
+	}
+
+	pub fn update_login(&mut self) -> Result<()> {
+		if let Some(cred) = self.login.finish(&mut self.input_cred)? {
+			if let Err(error) = self.push_to_remote(Some(cred)) {
+				self.pending = false;
+				self.hide();
+				return Err(error);
+			}
+		}
+		Ok(())
 	}
 
 	fn push_to_remote(
@@ -100,7 +115,10 @@ impl PushTagsPopup {
 		&mut self,
 		ev: AsyncGitNotification,
 	) -> Result<()> {
-		if self.is_visible() && ev == AsyncGitNotification::PushTags {
+		if self.pending
+			&& self.is_visible()
+			&& ev == AsyncGitNotification::PushTags
+		{
 			self.update()?;
 		}
 
@@ -126,7 +144,7 @@ impl PushTagsPopup {
 
 	///
 	pub const fn any_work_pending(&self) -> bool {
-		self.pending
+		self.pending || self.login.pending()
 	}
 
 	///
@@ -152,7 +170,9 @@ impl PushTagsPopup {
 			PushTagsProgress::Push { .. } => {
 				strings::push_tags_states_pushing()
 			}
-			PushTagsProgress::Done => strings::push_tags_states_done(),
+			PushTagsProgress::Done => {
+				strings::push_tags_states_done()
+			}
 		}
 		.to_string()
 	}
@@ -161,11 +181,14 @@ impl PushTagsPopup {
 impl DrawableComponent for PushTagsPopup {
 	fn draw(&self, f: &mut Frame, rect: Rect) -> Result<()> {
 		if self.visible {
-			let (state, progress) =
+			let (state, progress) = if self.login.pending() {
+				(RemoteLogin::label().to_owned(), 0)
+			} else {
 				self.git_push.hook_progress()?.map_or_else(
 					|| Self::get_progress(self.progress.as_ref()),
 					|message| (format!("Pre-push: {message}"), 0),
-				);
+				)
+			};
 
 			let area = ui::responsive_popup_rect(
 				60,
@@ -260,6 +283,7 @@ impl Component for PushTagsPopup {
 	}
 
 	fn hide(&mut self) {
+		self.login.cancel();
 		self.visible = false;
 	}
 

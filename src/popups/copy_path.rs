@@ -1,22 +1,29 @@
+mod content;
+
+use super::choice::{ChoiceEvent, ChoiceLayout};
 use crate::components::{
 	visibility_blocking, CommandBlocking, CommandInfo, Component,
 	DrawableComponent, EventState,
 };
 use crate::{
+	app::Environment,
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, Queue},
 	strings,
 	ui::{self, style::SharedTheme},
+	AsyncAppNotification,
 };
 use anyhow::Result;
-use crossterm::event::Event;
+pub use content::{CopyFileContent, CopySource};
+use crossbeam_channel::Sender;
+use crossterm::event::{Event, MouseEventKind};
 use ratatui::{
 	layout::Rect,
 	text::{Line, Span},
 	widgets::{Block, Borders},
 	Frame,
 };
-use std::path::Path;
+use std::{cell::Cell, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CopyPathType {
@@ -48,48 +55,47 @@ impl CopyPathType {
 	}
 }
 
-const BASE_TYPES: [CopyPathType; 5] = [
+const TYPES: [CopyPathType; 6] = [
 	CopyPathType::Relative,
 	CopyPathType::Absolute,
 	CopyPathType::Filename,
 	CopyPathType::Basename,
 	CopyPathType::Extension,
+	CopyPathType::Content,
 ];
 
 pub struct CopyPathPopup {
 	visible: bool,
 	kind: CopyPathType,
+	layout: Cell<Option<ChoiceLayout>>,
 	relative_path: String,
 	absolute_path: String,
 	filename: String,
 	basename: String,
 	extension: String,
-	content: Option<String>,
-	content_line_count: usize,
+	content: Option<CopySource>,
+	sender: Sender<AsyncAppNotification>,
 	queue: Queue,
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 }
 
 impl CopyPathPopup {
-	pub const fn new(
-		queue: Queue,
-		theme: SharedTheme,
-		key_config: SharedKeyConfig,
-	) -> Self {
+	pub fn new(env: &Environment) -> Self {
 		Self {
 			visible: false,
 			kind: CopyPathType::Relative,
+			layout: Cell::new(None),
 			relative_path: String::new(),
 			absolute_path: String::new(),
 			filename: String::new(),
 			basename: String::new(),
 			extension: String::new(),
 			content: None,
-			content_line_count: 0,
-			queue,
-			theme,
-			key_config,
+			sender: env.sender_app.clone(),
+			queue: env.queue.clone(),
+			theme: env.theme.clone(),
+			key_config: env.key_config.clone(),
 		}
 	}
 
@@ -97,12 +103,10 @@ impl CopyPathPopup {
 		&mut self,
 		relative_path: String,
 		absolute_path: String,
-		content: Option<String>,
+		content: Option<CopySource>,
 	) -> Result<()> {
 		self.relative_path = relative_path;
 		self.absolute_path = absolute_path;
-		self.content_line_count =
-			content.as_deref().map_or(0, |c| c.lines().count());
 		self.content = content;
 
 		let p = Path::new(&self.relative_path);
@@ -120,6 +124,7 @@ impl CopyPathPopup {
 			.unwrap_or_default();
 
 		self.kind = CopyPathType::Relative;
+		self.layout.set(None);
 		self.show()
 	}
 
@@ -131,38 +136,51 @@ impl CopyPathPopup {
 			CopyPathType::Basename => &self.basename,
 			CopyPathType::Extension => &self.extension,
 			CopyPathType::Content => {
-				self.content.as_deref().unwrap_or("")
+				crate::i18n::tr("(read on copy)", "（复制时读取）")
 			}
 		}
 	}
 
-	fn available_types(&self) -> Vec<CopyPathType> {
-		let mut types: Vec<CopyPathType> = BASE_TYPES.to_vec();
+	fn available_types(&self) -> &'static [CopyPathType] {
 		if self.content.is_some() {
-			types.push(CopyPathType::Content);
+			&TYPES
+		} else {
+			&TYPES[..TYPES.len() - 1]
 		}
-		types
+	}
+
+	fn selected(&self) -> usize {
+		self.available_types()
+			.iter()
+			.position(|kind| *kind == self.kind)
+			.unwrap_or_default()
 	}
 
 	fn next_kind(&mut self) {
 		let types = self.available_types();
-		if let Some(idx) = types.iter().position(|t| *t == self.kind)
-		{
-			let next = (idx + 1) % types.len();
-			self.kind = types[next];
-		}
+		self.kind = types[(self.selected() + 1) % types.len()];
 	}
 
 	fn previous_kind(&mut self) {
 		let types = self.available_types();
-		if let Some(idx) = types.iter().position(|t| *t == self.kind)
-		{
-			let prev = (idx + types.len() - 1) % types.len();
-			self.kind = types[prev];
-		}
+		self.kind =
+			types[(self.selected() + types.len() - 1) % types.len()];
 	}
 
 	fn copy_selected(&mut self) {
+		if self.kind == CopyPathType::Content {
+			if let Some(source) = self.content.take() {
+				self.queue.push(InternalEvent::CopyFileContent(
+					CopyFileContent::new(
+						source,
+						self.filename.clone(),
+						self.sender.clone(),
+					),
+				));
+			}
+			self.hide();
+			return;
+		}
 		let copy_res =
 			crate::clipboard::copy_string(self.value(self.kind));
 		if copy_res.is_err() {
@@ -170,14 +188,9 @@ impl CopyPathPopup {
 				strings::popup_fail_copy().to_string(),
 			));
 		} else {
-			let label = if self.kind == CopyPathType::Content {
-				self.filename.as_str()
-			} else {
-				self.value(self.kind)
-			};
 			self.queue.push(InternalEvent::ShowInfoLabeledMsg(
 				strings::popup_success_copy().to_string(),
-				strings::copy_success(label),
+				strings::copy_success(self.value(self.kind)),
 			));
 		}
 		self.hide();
@@ -187,7 +200,7 @@ impl CopyPathPopup {
 		let types = self.available_types();
 		let mut lines = Vec::with_capacity(types.len());
 
-		for kind in types {
+		for &kind in types {
 			let selected = self.kind == kind;
 			let style = if selected {
 				self.theme.text(true, true)
@@ -196,20 +209,10 @@ impl CopyPathPopup {
 			};
 			let prefix = if selected { "> " } else { "  " };
 
-			let value: std::borrow::Cow<'_, str> =
-				if kind == CopyPathType::Content {
-					std::borrow::Cow::Owned(format!(
-						"({} lines)",
-						self.content_line_count
-					))
-				} else {
-					std::borrow::Cow::Borrowed(self.value(kind))
-				};
-
 			lines.push(Line::from(vec![
 				Span::styled(prefix, style),
 				Span::styled(kind.label(), style),
-				Span::styled(value, style),
+				Span::styled(self.value(kind), style),
 			]));
 		}
 
@@ -237,12 +240,15 @@ impl DrawableComponent for CopyPathPopup {
 					self.theme.title(true),
 				))
 				.border_style(self.theme.block(true));
-			ui::render_block_text(
-				f.buffer_mut(),
+			self.layout.set(Some(ChoiceLayout::draw(
+				f,
 				area,
 				block,
 				&self.get_text(),
-			);
+				0,
+				self.selected(),
+				None,
+			)));
 		}
 
 		Ok(())
@@ -291,6 +297,26 @@ impl Component for CopyPathPopup {
 
 	fn event(&mut self, event: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if matches!(event, Event::Resize(..)) {
+				self.layout.set(None);
+			}
+			if let Event::Mouse(mouse) = event {
+				match self.layout.get().and_then(|layout| {
+					layout.hit(*mouse, self.selected())
+				}) {
+					Some(ChoiceEvent::Select(index)) => {
+						self.kind = self.available_types()[index];
+						if matches!(
+							mouse.kind,
+							MouseEventKind::Down(_)
+						) {
+							self.copy_selected();
+						}
+					}
+					Some(ChoiceEvent::Cancel) => self.hide(),
+					_ => {}
+				}
+			}
 			if let Event::Key(key) = &event {
 				if key_match(key, self.key_config.keys.exit_popup) {
 					self.hide();
@@ -323,10 +349,91 @@ impl Component for CopyPathPopup {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		self.content = None;
 	}
 
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{app::Environment, ui::mouse_event as mouse};
+	use crossterm::event::MouseButton;
+	use ratatui::{backend::TestBackend, Terminal};
+
+	#[test]
+	fn only_confirming_content_schedules_a_file_read() {
+		let mut env = Environment::test_env();
+		let (sender, events) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = CopyPathPopup::new(&env);
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("missing.txt");
+		popup
+			.open(
+				"missing.txt".into(),
+				path.to_string_lossy().into_owned(),
+				Some(CopySource::Worktree(path)),
+			)
+			.unwrap();
+		popup.previous_kind();
+		assert!(popup.kind == CopyPathType::Content);
+		assert!(env.queue.pop().is_none());
+		assert!(events.is_empty());
+		popup.copy_selected();
+		assert!(!popup.is_visible());
+		let Some(InternalEvent::CopyFileContent(request)) =
+			env.queue.pop()
+		else {
+			panic!("expected a deferred content read");
+		};
+		assert!(!request.finish(&env.queue));
+		request.start();
+		assert_eq!(
+			events
+				.recv_timeout(std::time::Duration::from_secs(10))
+				.unwrap(),
+			AsyncAppNotification::CopyFileContent,
+		);
+		assert!(request.finish(&env.queue));
+		assert!(!request.finish(&env.queue));
+		assert!(
+			matches!(env.queue.pop(), Some(InternalEvent::ShowErrorMsg(message)) if message.contains("missing.txt"))
+		);
+	}
+
+	#[test]
+	fn only_available_copy_rows_are_interactive() {
+		let env = Environment::test_env();
+		let mut popup = CopyPathPopup::new(&env);
+		popup
+			.open("file.rs".into(), "/test/file.rs".into(), None)
+			.unwrap();
+		let mut terminal =
+			Terminal::new(TestBackend::new(80, 10)).unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let click = MouseEventKind::Down(MouseButton::Left);
+		popup.event(&mouse(click, 15, 7)).unwrap();
+		assert!(popup.is_visible());
+		popup
+			.event(&mouse(MouseEventKind::ScrollDown, 15, 2))
+			.unwrap();
+		assert!(popup.kind == CopyPathType::Absolute);
+		// Check the mapping without writing the machine's clipboard.
+		let layout = popup.layout.get().unwrap();
+		let Event::Mouse(press) = mouse(click, 15, 4) else {
+			unreachable!()
+		};
+		assert!(matches!(
+			layout.hit(press, 1),
+			Some(ChoiceEvent::Select(2))
+		));
+		popup.event(&mouse(click, 0, 0)).unwrap();
+		assert!(!popup.is_visible());
+		assert!(env.queue.pop().is_none());
 	}
 }

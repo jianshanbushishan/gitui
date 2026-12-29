@@ -6,7 +6,8 @@ use crate::{
 	app::Environment,
 	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
-	queue::{AppTabs, InternalEvent, Queue},
+	queue::{InternalEvent, Queue},
+	repo_operation::RepoOperation,
 	strings,
 	ui::style::SharedTheme,
 };
@@ -17,22 +18,22 @@ pub struct StashingOptions {
 	pub keep_index: bool,
 }
 use anyhow::Result;
-use asyncgit::sync::{self, RepoPathRef};
-use crossterm::event::{Event, KeyCode, KeyModifiers};
+use crossterm::event::{
+	Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
-	layout::{Alignment, Rect},
+	layout::Rect,
 	text::{Line, Span},
-	widgets::Paragraph,
 	Frame,
 };
 
 pub struct StashMsgPopup {
-	repo: RepoPathRef,
 	options: StashingOptions,
 	input: TextInputComponent,
 	queue: Queue,
 	key_config: SharedKeyConfig,
 	theme: SharedTheme,
+	option_areas: std::cell::Cell<[Rect; 2]>,
 }
 
 impl DrawableComponent for StashMsgPopup {
@@ -42,41 +43,44 @@ impl DrawableComponent for StashMsgPopup {
 		}
 		self.input.draw(f, rect)?;
 		let area = self.input.get_area();
+		self.option_areas.set([Rect::ZERO; 2]);
 		if area.width >= 20 && area.height >= 3 {
 			let y = area.y + area.height.saturating_sub(1);
 			let inner_x = area.x + 1;
 			let inner_w = area.width.saturating_sub(2);
-			let untracked = if self.options.stash_untracked {
-				"x"
-			} else {
-				" "
-			};
-			let keep = if self.options.keep_index { "x" } else { " " };
-			let spans = vec![
-				Span::raw("["),
-				Span::styled(
-					untracked,
-					self.theme.option(self.options.stash_untracked),
+			let mut x = inner_x;
+			let bar = Rect::new(inner_x, y, inner_w, 1);
+			let options = [
+				(
+					self.options.stash_untracked,
+					tr("untracked", "含未追踪"),
+					"^u",
 				),
-				Span::raw(format!(
-					"] {} [^u]  [",
-					tr("untracked", "含未追踪")
-				)),
-				Span::styled(
-					keep,
-					self.theme.option(self.options.keep_index),
+				(
+					self.options.keep_index,
+					tr("keep index", "保留暂存"),
+					"^k",
 				),
-				Span::raw(format!(
-					"] {} [^k]",
-					tr("keep index", "保留暂存")
-				)),
 			];
-			let bar_rect = Rect::new(inner_x, y, inner_w, 1);
-			f.render_widget(
-				Paragraph::new(Line::from(spans))
-					.alignment(Alignment::Left),
-				bar_rect,
-			);
+			self.option_areas.set(options.map(
+				|(checked, label, shortcut)| {
+					let line = Line::from(vec![
+						Span::raw("["),
+						Span::styled(
+							if checked { "x" } else { " " },
+							self.theme.option(checked),
+						),
+						Span::raw(format!("] {label} [{shortcut}]")),
+					]);
+					let width = u16::try_from(line.width())
+						.unwrap_or_default();
+					let hit =
+						Rect::new(x, y, width, 1).intersection(bar);
+					f.render_widget(line, hit);
+					x = x.saturating_add(width + 2);
+					hit
+				},
+			));
 		}
 		Ok(())
 	}
@@ -105,6 +109,25 @@ impl Component for StashMsgPopup {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
+			if let Event::Mouse(mouse) = ev {
+				if mouse.kind
+					== MouseEventKind::Down(MouseButton::Left)
+				{
+					let pos = (mouse.column, mouse.row).into();
+					let [untracked, keep] = self.option_areas.get();
+					if untracked.contains(pos) {
+						self.options.stash_untracked =
+							!self.options.stash_untracked;
+						return Ok(EventState::Consumed);
+					}
+					if keep.contains(pos) {
+						self.options.keep_index =
+							!self.options.keep_index;
+						return Ok(EventState::Consumed);
+					}
+				}
+				return Ok(EventState::NotConsumed);
+			}
 			if let Event::Key(e) = ev {
 				if e.modifiers == KeyModifiers::CONTROL {
 					match e.code {
@@ -129,45 +152,16 @@ impl Component for StashMsgPopup {
 
 			if let Event::Key(e) = ev {
 				if key_match(e, self.key_config.keys.enter) {
-					let result = sync::stash_save(
-						&self.repo.borrow(),
-						if self.input.get_text().is_empty() {
-							None
-						} else {
-							Some(self.input.get_text())
+					let text = self.input.get_text();
+					let message = (!text.is_empty()).then(|| text.to_owned());
+					self.queue.push(InternalEvent::RepoOperation(
+						RepoOperation::StashSave {
+							message,
+							include_untracked: self.options.stash_untracked,
+							keep_index: self.options.keep_index,
 						},
-						self.options.stash_untracked,
-						self.options.keep_index,
-					);
-					match result {
-						Ok(_) => {
-							self.input.clear();
-							self.hide();
-							self.queue.push(InternalEvent::ShowToast(
-								tr("Stash created", "已创建储藏")
-									.to_owned(),
-							));
-							self.queue.push(
-								InternalEvent::TabSwitch(
-									AppTabs::Stashlist,
-								),
-							);
-						}
-						Err(e) => {
-							self.hide();
-							log::error!(
-								"e: {} (options: {:?})",
-								e,
-								self.options
-							);
-							self.queue.push(
-								InternalEvent::ShowErrorMsg(format!(
-									"stash error:\n{}\noptions:\n{:?}",
-									e, self.options
-								)),
-							);
-						}
-					}
+					));
+					self.hide();
 				}
 
 				// stop key event propagation
@@ -200,6 +194,10 @@ impl Component for StashMsgPopup {
 }
 
 impl StashMsgPopup {
+	pub fn clear_message(&mut self) {
+		self.input.clear();
+	}
+
 	///
 	pub fn new(env: &Environment) -> Self {
 		Self {
@@ -217,12 +215,46 @@ impl StashMsgPopup {
 			.with_input_type(InputType::Singleline),
 			key_config: env.key_config.clone(),
 			theme: env.theme.clone(),
-			repo: env.repo.clone(),
+			option_areas: std::cell::Cell::default(),
 		}
 	}
 
 	///
 	pub const fn options(&mut self, options: StashingOptions) {
 		self.options = options;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn clicking_stash_options_only_changes_the_clicked_flag() {
+		let mut popup = StashMsgPopup::new(&Environment::test_env());
+		popup.show().unwrap();
+		let mut term = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(100, 24),
+		)
+		.unwrap();
+		term.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let [first, second] = popup.option_areas.get();
+		let click = |area: Rect| {
+			crate::ui::mouse_event(
+				MouseEventKind::Down(MouseButton::Left),
+				area.x + 1,
+				area.y,
+			)
+		};
+		popup.event(&click(second)).unwrap();
+		assert!(
+			popup.options.keep_index && popup.options.stash_untracked
+		);
+		popup.event(&click(first)).unwrap();
+		assert!(
+			popup.options.keep_index
+				&& !popup.options.stash_untracked
+		);
+		assert!(popup.is_visible());
 	}
 }

@@ -55,8 +55,9 @@ pub use commit_details::CommitDetailsComponent;
 pub use commitlist::CommitList;
 pub use cred::CredComponent;
 pub use diff::{DiffComponent, DiffMode};
+pub use diff_model::DiffModel;
 pub use revision_files::RevisionFilesComponent;
-pub use syntax_text::SyntaxTextComponent;
+pub use syntax_text::{case_insensitive_ranges, SyntaxTextComponent};
 pub use textinput::{InputType, TextInputComponent};
 pub use utils::{
 	filetree::FileTreeItemKind, logitems::ItemBatch,

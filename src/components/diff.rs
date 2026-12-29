@@ -1,8 +1,13 @@
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod regression;
 use super::{
-	diff_model::DiffModel,
+	diff_model::{write_lines, DiffModel, ModelSlot},
 	utils::scroll_horizontal::HorizontalScroll,
-	utils::scroll_vertical::VerticalScroll, CommandBlocking,
-	Direction, DrawableComponent, HorizontalScrollType, ScrollType,
+	utils::scroll_vertical::VerticalScroll,
+	CommandBlocking, Direction, DrawableComponent,
+	HorizontalScrollType, ScrollType,
 };
 use crate::{
 	app::Environment,
@@ -10,16 +15,15 @@ use crate::{
 	i18n::tr,
 	keys::{key_match, GituiKeyEvent, SharedKeyConfig},
 	options::SharedOptions,
-	queue::{Action, InternalEvent, NeedsUpdate, Queue, ResetItem},
-	repo_operation::RepoOperation,
-	strings, try_or_popup,
+	queue::{Action, InternalEvent, Queue, ResetItem},
+	repo_operation::{PatchEdit, RepoOperation},
+	strings,
 	ui::{self, style::SharedTheme},
 };
 use anyhow::Result;
 use asyncgit::{
-	hash,
-	sync::{self, diff::DiffLinePosition, RepoPathRef},
-	DiffLineType, DiffType, FileDiff,
+	sync::diff::DiffLinePosition, sync::PairedEdit, DiffLineType,
+	DiffType, FileDiff,
 };
 use bytesize::ByteSize;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -47,10 +51,16 @@ pub enum DiffMode {
 	SideBySide,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+	Old,
+	New,
+}
+
 struct Current {
 	path: String,
 	is_stage: bool,
-	hash: u64,
+
 	diff_type: DiffType,
 }
 
@@ -59,7 +69,7 @@ impl Default for Current {
 		Self {
 			path: String::new(),
 			is_stage: false,
-			hash: 0,
+
 			diff_type: DiffType::WorkDir,
 		}
 	}
@@ -126,15 +136,25 @@ impl Selection {
 	}
 }
 
+// Do not accept queued keystrokes for an unseen revision or reuse a
+// selection after its underlying lines changed.
+#[derive(Default)]
+struct EditGuard {
+	painted: Cell<bool>,
+	reselect: bool,
+}
+
 /// Native in-process diff viewer supporting Unified and Side-by-Side modes
 /// with syntax highlighting, cached word-diff, and exact line/hunk staging.
 pub struct DiffComponent {
-	repo: RepoPathRef,
 	diff: Option<Arc<FileDiff>>,
-	model: Option<DiffModel>,
+	model: ModelSlot,
 	pending: bool,
+	edit_guard: EditGuard,
 	selection: Selection,
-	selected_hunk: Option<usize>,
+	selection_layout: DiffMode,
+	copy_side: Side,
+	search_open: Cell<bool>,
 	current_size: Cell<(u16, u16)>,
 	focused: bool,
 	current: Current,
@@ -167,9 +187,12 @@ impl DiffComponent {
 			queue: env.queue.clone(),
 			current: Current::default(),
 			pending: false,
-			selected_hunk: None,
+			edit_guard: EditGuard::default(),
+			selection_layout: diff_mode,
+			copy_side: Side::New,
+			search_open: Cell::new(false),
 			diff: None,
-			model: None,
+			model: ModelSlot::new(env.sender_app.clone()),
 			current_size: Cell::new((0, 0)),
 			selection: Selection::Single(0),
 			vertical_scroll: VerticalScroll::new(),
@@ -177,7 +200,6 @@ impl DiffComponent {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			is_immutable,
-			repo: env.repo.clone(),
 			options: env.options.clone(),
 			diff_mode,
 			file_position: None,
@@ -191,20 +213,16 @@ impl DiffComponent {
 		}
 	}
 
-	/// Rebuild cached syntax-highlighted model (used after live theme switches).
-	pub fn rebuild_model(&mut self) {
-		if let Some(diff) = &self.diff {
-			self.model = Some(self.theme.with(|theme| {
-				DiffModel::build(&self.current.path, diff, theme)
-			}));
-		}
+	/// Only the token colors depend on the syntax theme.
+	pub fn rebuild_model(&self) {
+		self.model.retheme();
 	}
 
 	/// Highest 1-based line number present in the current diff (O(1) lookup).
 	pub fn max_line_number(&self) -> usize {
-		self.model
-			.as_ref()
-			.map_or(0, |m| usize::try_from(m.max_lineno).unwrap_or(usize::MAX))
+		self.model.as_ref().map_or(0, |m| {
+			usize::try_from(m.max_lineno).unwrap_or(usize::MAX)
+		})
 	}
 
 	/// Trigger the global `GotoLine` popup for the current diff.
@@ -226,13 +244,44 @@ impl DiffComponent {
 		self.file_position = pos;
 	}
 
+	pub fn click(
+		&mut self,
+		area: Rect,
+		mouse: crossterm::event::MouseEvent,
+	) {
+		let inner = area.inner(ratatui::layout::Margin::new(1, 1));
+		if inner.contains((mouse.column, mouse.row).into()) {
+			let row = self.vertical_scroll.get_top()
+				+ usize::from(mouse.row - inner.y);
+			if row < self.lines_count() {
+				self.sync_layout_transition();
+				self.update_selection(row);
+				self.copy_side = if self.effective_sbs()
+					&& mouse.column - inner.x
+						< inner.width.saturating_sub(1) / 2
+				{
+					Side::Old
+				} else {
+					Side::New
+				};
+			}
+		}
+	}
+
 	pub fn scroll_mouse(&mut self, down: bool) {
+		self.sync_layout_transition();
+		let direction = if down {
+			ScrollType::Down
+		} else {
+			ScrollType::Up
+		};
+		// An unfocused preview has no visible cursor. Scroll its viewport
+		// immediately instead of waiting for the cursor to reach an edge.
 		for _ in 0..3 {
-			self.move_selection(if down {
-				ScrollType::Down
-			} else {
-				ScrollType::Up
-			});
+			if !self.focused() {
+				self.vertical_scroll.move_top(direction);
+			}
+			self.move_selection(direction);
 		}
 	}
 
@@ -243,30 +292,80 @@ impl DiffComponent {
 		self.search_cursor = 0;
 	}
 
-	/// Remap selection, selected hunk, and search state if terminal resizing
-	/// flipped `effective_sbs()` across `AUTO_UNIFIED_WIDTH_THRESHOLD`.
-	fn sync_layout_transition(&mut self) {
-		let now_sbs = self.effective_sbs();
-		let was_sbs = self.last_effective_sbs.replace(now_sbs);
-		if was_sbs == now_sbs {
-			return;
-		}
-		let prev_line = self.model.as_ref().and_then(|model| {
-			let sel = self.selection.get_end();
-			if was_sbs {
-				model.sbs_preferred_lineno(sel)
-			} else {
-				let row = model.unified.get(sel)?;
-				row.position.new_lineno.or(row.position.old_lineno)
-			}
-		});
-		self.reset_search();
-		self.horizontal_scroll.reset();
-		if let Some(ln) = prev_line {
-			self.goto_line(ln);
+	// Keep the selection in its originating layout. One split row may map
+	// to two non-contiguous source lines, so converting a range loses data.
+	fn source_at(&self, index: usize) -> Option<usize> {
+		let m = self.model.as_ref()?;
+		if self.paired_selection() {
+			m.sbs
+				.get(index.min(m.sbs.len().saturating_sub(1)))?
+				.primary(self.copy_side == Side::Old)
 		} else {
-			let cur = self.selection.get_start();
-			self.update_selection(cur);
+			(!m.unified.is_empty())
+				.then(|| index.min(m.unified.len() - 1))
+		}
+	}
+	fn projected(&self, sbs: bool) -> Selection {
+		let map = |index| {
+			self.source_at(index).map_or(0, |u| {
+				if sbs {
+					self.model
+						.as_ref()
+						.map_or(0, |m| m.unified[u].split)
+				} else {
+					u
+				}
+			})
+		};
+		match self.selection {
+			Selection::Single(i) => Selection::Single(map(i)),
+			Selection::Multiple(a, b) => {
+				Selection::Multiple(map(a), map(b))
+			}
+		}
+	}
+	fn selected_hunk(&self) -> Option<usize> {
+		let u = self.source_at(self.selection.get_end())?;
+		Some(self.model.as_ref()?.unified[u].hunk_idx)
+	}
+	fn selected_cells(
+		&self,
+		model: &DiffModel,
+		index: usize,
+		sbs: bool,
+	) -> (bool, bool) {
+		if !self.focused() || self.edit_guard.reselect {
+			return (false, false);
+		}
+		if sbs == self.paired_selection() {
+			let selected = self.selection.contains(index);
+			return (selected, selected);
+		}
+		if sbs {
+			let (l, r) = model.sbs[index].cells();
+			(
+				l.is_some_and(|u| self.selection.contains(u)),
+				r.is_some_and(|u| self.selection.contains(u)),
+			)
+		} else {
+			let selected =
+				self.selection.contains(model.unified[index].split);
+			(selected, selected)
+		}
+	}
+	fn sync_layout_transition(&self) {
+		let now = self.effective_sbs();
+		let was = self.last_effective_sbs.replace(now);
+		if now != was {
+			let offset = self
+				.projected(was)
+				.get_end()
+				.saturating_sub(self.vertical_scroll.get_top());
+			self.vertical_scroll.set_top(
+				self.projected(now).get_end().saturating_sub(offset),
+			);
+			self.horizontal_scroll.reset();
+			self.reveal_match();
 		}
 	}
 
@@ -276,100 +375,152 @@ impl DiffComponent {
 		let inner_w = self.current_size.get().0;
 		self.diff_mode == DiffMode::SideBySide
 			&& inner_w > 0
-			&& inner_w.saturating_add(2) < AUTO_UNIFIED_WIDTH_THRESHOLD
+			&& inner_w.saturating_add(2)
+				< AUTO_UNIFIED_WIDTH_THRESHOLD
 	}
 
+	fn layout(&self) -> DiffMode {
+		if self.effective_sbs() {
+			DiffMode::SideBySide
+		} else {
+			DiffMode::Unified
+		}
+	}
+	fn paired_selection(&self) -> bool {
+		self.selection_layout == DiffMode::SideBySide
+	}
 	fn effective_sbs(&self) -> bool {
 		self.diff_mode == DiffMode::SideBySide
 			&& !self.is_auto_unified()
 	}
 
-	fn searchable_lines(&self) -> Vec<String> {
-		let Some(model) = &self.model else {
-			return Vec::new();
-		};
-		if self.effective_sbs() {
-			(0..model.sbs.len())
-				.map(|idx| model.sbs_searchable_text(idx))
-				.collect()
-		} else {
-			model.unified.iter().map(|r| r.plain.clone()).collect()
-		}
-	}
-
 	pub fn start_search(&self) {
-		let lines = self.searchable_lines();
-		if !lines.is_empty() {
-			self.queue.push(InternalEvent::OpenContentSearch(lines));
+		if let Some(model) = self.model.shared() {
+			if !model.unified.is_empty() {
+				self.search_open.set(true);
+				self.queue.push(InternalEvent::OpenDiffSearch(model));
+			}
 		}
 	}
-
 	pub fn content_search_selected(
 		&mut self,
 		query: &str,
 		line: usize,
 		matching_lines: &[usize],
 	) {
-		self.sync_layout_transition();
-		self.search_query.clear();
-		self.search_query.push_str(query);
-		self.search_needle_lower = query.to_lowercase();
-		self.search_matches = matching_lines.to_vec();
-		self.search_matches.sort_unstable();
-		self.search_cursor = self
-			.search_matches
-			.iter()
-			.position(|&m| m >= line)
-			.unwrap_or(0);
-		self.update_selection(line);
-	}
-
-	fn move_search_match(&mut self, forward: bool) {
-		if self.search_matches.is_empty() {
+		if !self.search_open.replace(false) {
 			return;
 		}
+		let Some(model) = self.model.as_ref() else {
+			return;
+		};
+		query.clone_into(&mut self.search_query);
+		self.search_needle_lower = query.to_lowercase();
+		self.search_matches = matching_lines
+			.iter()
+			.copied()
+			.filter(|&i| i < model.unified.len())
+			.collect();
+		self.search_matches.sort_unstable();
+		self.search_cursor =
+			self.search_matches.binary_search(&line).unwrap_or(0);
+		self.select_match();
+	}
+	fn move_search_match(&mut self, forward: bool) {
 		let len = self.search_matches.len();
+		if len == 0 {
+			return;
+		}
 		self.search_cursor = if forward {
 			(self.search_cursor + 1) % len
 		} else {
 			(self.search_cursor + len - 1) % len
 		};
-		let target = self.search_matches[self.search_cursor];
-		self.update_selection(target);
+		self.select_match();
 	}
-
-	/// Jump directly to the row closest to 1-based file line number `target_line`
-	/// (works seamlessly in both Unified and Side-by-Side modes).
-	pub fn goto_line(&mut self, target_line: u32) {
-		self.last_effective_sbs.set(self.effective_sbs());
-		let Some(model) = &self.model else {
+	fn select_source(&mut self, source: usize) {
+		let Some(row) =
+			self.model.as_ref().and_then(|m| m.unified.get(source))
+		else {
 			return;
 		};
-		let target_row = if self.effective_sbs() {
-			(0..model.sbs.len())
-				.filter_map(|idx| {
-					model.sbs_preferred_lineno(idx).map(|ln| {
-						(ln.abs_diff(target_line), idx)
-					})
-				})
-				.min_by_key(|&(dist, idx)| (dist, idx))
-				.map(|(_, idx)| idx)
+		let left = row.line_type == DiffLineType::Delete;
+		self.update_selection(if self.effective_sbs() {
+			row.split
 		} else {
-			model
-				.unified
-				.iter()
-				.enumerate()
-				.filter_map(|(idx, row)| {
-					row.position
-						.new_lineno
-						.or(row.position.old_lineno)
-						.map(|ln| (ln.abs_diff(target_line), idx))
-				})
-				.min_by_key(|&(dist, idx)| (dist, idx))
-				.map(|(_, idx)| idx)
+			source
+		});
+		self.copy_side = if left { Side::Old } else { Side::New };
+	}
+	fn select_match(&mut self) {
+		if let Some(&source) =
+			self.search_matches.get(self.search_cursor)
+		{
+			self.select_source(source);
+			self.reveal_match();
+		}
+	}
+	fn reveal_match(&self) {
+		let Some(&u) = self.search_matches.get(self.search_cursor)
+		else {
+			return;
 		};
-		if let Some(row) = target_row {
-			self.update_selection(row);
+		if self.source_at(self.selection.get_end()) != Some(u) {
+			return;
+		}
+		let Some(m) = self.model.as_ref() else {
+			return;
+		};
+		let Some(col) = m.match_column(u, &self.search_needle_lower)
+		else {
+			return;
+		};
+		let width = usize::from(self.current_size.get().0);
+		let avail = if self.effective_sbs() {
+			(width.saturating_sub(1) / 2)
+				.saturating_sub(m.line_num_width + 2)
+		} else {
+			width.saturating_sub(m.line_num_width * 2 + 3)
+		};
+		self.horizontal_scroll.set_right(
+			col.saturating_sub(avail / 4)
+				.min(self.max_scroll_right()),
+		);
+	}
+	fn row_search(
+		&self,
+		m: &DiffModel,
+		index: usize,
+		sbs: bool,
+	) -> Option<(&str, bool, Option<usize>)> {
+		let &active = self.search_matches.get(self.search_cursor)?;
+		let (left, right) = if sbs {
+			m.sbs[index].cells()
+		} else {
+			(Some(index), None)
+		};
+		let hit =
+			|u: &usize| self.search_matches.binary_search(u).is_ok();
+		let (l, r) = (left.filter(hit), right.filter(hit));
+		let target = l.or(r)?;
+		let active_here = Some(active) == l || Some(active) == r;
+		Some((
+			&self.search_needle_lower,
+			active_here,
+			if active_here {
+				Some(active)
+			} else if l.is_some() && r.is_some() {
+				None
+			} else {
+				Some(target)
+			},
+		))
+	}
+	pub fn goto_line(&mut self, target_line: u32) {
+		if let Some(source) =
+			self.model.as_ref().and_then(|m| m.closest(target_line))
+		{
+			self.select_source(source);
 		}
 	}
 
@@ -384,11 +535,14 @@ impl DiffComponent {
 	pub fn clear(&mut self, pending: bool) {
 		self.current = Current::default();
 		self.diff = None;
-		self.model = None;
+		self.model.clear();
+		self.edit_guard.painted.set(false);
+		self.edit_guard.reselect = false;
+		self.search_open.set(false);
 		self.vertical_scroll.reset();
 		self.horizontal_scroll.reset();
 		self.selection = Selection::Single(0);
-		self.selected_hunk = None;
+
 		self.reset_search();
 		self.pending = pending;
 	}
@@ -413,39 +567,32 @@ impl DiffComponent {
 			return;
 		}
 
-		let hash = hash(&*diff);
-
-		if self.current.hash != hash
-			|| self.current.path != path
+		let reset = self.current.path != path
 			|| self.current.is_stage != is_stage
-			|| self.current.diff_type != diff_type
-		{
-			let reset_selection = self.current.path != path;
-			// Row indices change whenever diff content, path, or stage flips.
-			self.reset_search();
-
-			let model = self.theme.with(|theme| {
-				DiffModel::build(&path, &diff, theme)
-			});
-			self.current = Current {
-				path,
-				is_stage,
-				hash,
-				diff_type,
-			};
-			self.diff = Some(diff);
-			self.model = Some(model);
-			self.last_effective_sbs.set(self.effective_sbs());
-
-			if reset_selection {
-				self.vertical_scroll.reset();
-				self.horizontal_scroll.reset();
-				self.selection = Selection::Single(0);
-				self.update_selection(0);
-			} else {
-				let old_selection = self.selection.get_start();
-				self.update_selection(old_selection);
-			}
+			|| self.current.diff_type != diff_type;
+		// A line number in a new revision can identify unrelated content.
+		self.edit_guard.painted.set(false);
+		self.edit_guard.reselect = !reset
+			&& !self.is_immutable
+			&& (self.edit_guard.reselect
+				|| self.has_selected_change_lines());
+		let old = self.selection.get_end();
+		self.reset_search();
+		self.search_open.set(false);
+		self.model.load(Arc::clone(&diff));
+		self.current = Current {
+			path,
+			is_stage,
+			diff_type,
+		};
+		self.diff = Some(diff);
+		self.last_effective_sbs.set(self.effective_sbs());
+		if reset {
+			self.vertical_scroll.reset();
+			self.horizontal_scroll.reset();
+			self.update_selection(0);
+		} else {
+			self.selection = Selection::Single(old);
 		}
 	}
 
@@ -455,20 +602,24 @@ impl DiffComponent {
 			return;
 		}
 		let max = total.saturating_sub(1);
-		let page = usize::from(self.current_size.get().1.saturating_sub(1));
+		let page =
+			usize::from(self.current_size.get().1.saturating_sub(1));
 
+		let selection = self.projected(self.effective_sbs());
 		let new_start = match move_type {
-			ScrollType::Down => {
-				cmp::min(self.selection.get_bottom().saturating_add(1), max)
-			}
-			ScrollType::Up => self.selection.get_top().saturating_sub(1),
+			ScrollType::Down => cmp::min(
+				selection.get_bottom().saturating_add(1),
+				max,
+			),
+			ScrollType::Up => selection.get_top().saturating_sub(1),
 			ScrollType::Home => 0,
 			ScrollType::End => max,
-			ScrollType::PageDown => {
-				cmp::min(self.selection.get_bottom().saturating_add(page), max)
-			}
+			ScrollType::PageDown => cmp::min(
+				selection.get_bottom().saturating_add(page),
+				max,
+			),
 			ScrollType::PageUp => {
-				self.selection.get_top().saturating_sub(page)
+				selection.get_top().saturating_sub(page)
 			}
 		};
 
@@ -476,16 +627,18 @@ impl DiffComponent {
 	}
 
 	fn update_selection(&mut self, new_start: usize) {
+		self.edit_guard.reselect = false;
+		self.selection_layout = self.layout();
+		self.copy_side = Side::New;
 		let total = self.lines_count();
 		if total == 0 {
 			self.selection = Selection::Single(0);
-			self.selected_hunk = None;
+
 			return;
 		}
 		let max = total.saturating_sub(1);
 		let target = cmp::min(max, new_start);
 		self.selection = Selection::Single(target);
-		self.selected_hunk = self.hunk_at_row(target);
 	}
 
 	fn hunk_at_row(&self, row: usize) -> Option<usize> {
@@ -498,7 +651,7 @@ impl DiffComponent {
 	}
 
 	fn lines_count(&self) -> usize {
-		let Some(model) = &self.model else {
+		let Some(model) = self.model.as_ref() else {
 			return 0;
 		};
 		if self.effective_sbs() {
@@ -509,7 +662,7 @@ impl DiffComponent {
 	}
 
 	fn max_scroll_right(&self) -> usize {
-		let Some(model) = &self.model else {
+		let Some(model) = self.model.as_ref() else {
 			return 0;
 		};
 		let inner_w = usize::from(self.current_size.get().0);
@@ -528,47 +681,33 @@ impl DiffComponent {
 	fn modify_selection(&mut self, direction: Direction) {
 		let count = self.lines_count();
 		if count > 0 {
-			self.selection
-				.modify(direction, count.saturating_sub(1));
-			self.selected_hunk =
-				self.hunk_at_row(self.selection.get_end());
+			self.selection = self.projected(self.effective_sbs());
+			self.edit_guard.reselect = false;
+			self.selection_layout = self.layout();
+			self.selection.modify(direction, count - 1);
 		}
 	}
-
+	fn copy_text(&self) -> Vec<&str> {
+		if self.edit_guard.reselect {
+			return Vec::new();
+		}
+		let Some(m) = self.model.as_ref() else {
+			return Vec::new();
+		};
+		(self.selection.get_top()..=self.selection.get_bottom())
+			.filter_map(|i| {
+				self.source_at(i).map(|u| m.unified[u].plain.as_str())
+			})
+			.collect()
+	}
 	fn copy_selection(&self) {
-		let Some(model) = &self.model else {
-			return;
-		};
-		let top = self.selection.get_top();
-		let bottom = self.selection.get_bottom();
-
-		let lines_to_copy: Vec<&str> = if self.effective_sbs() {
-			let end = bottom.min(model.sbs.len().saturating_sub(1));
-			if model.sbs.is_empty() || top > end {
-				Vec::new()
-			} else {
-				(top..=end)
-					.filter_map(|idx| model.sbs_copy_text(idx))
-					.collect()
-			}
-		} else {
-			let end =
-				bottom.min(model.unified.len().saturating_sub(1));
-			if model.unified.is_empty() || top > end {
-				Vec::new()
-			} else {
-				model.unified[top..=end]
-					.iter()
-					.map(|r| r.plain.as_str())
-					.collect()
-			}
-		};
-
+		let lines_to_copy = self.copy_text();
 		if lines_to_copy.is_empty() {
 			return;
 		}
 		let copied_count = lines_to_copy.len();
-		match crate::clipboard::copy_string(&lines_to_copy.join("\n")) {
+		match crate::clipboard::copy_string(&lines_to_copy.join("\n"))
+		{
 			Ok(()) => {
 				let msg = if crate::i18n::current_language()
 					== crate::i18n::UiLanguage::Zh
@@ -589,17 +728,6 @@ impl DiffComponent {
 				));
 			}
 		}
-	}
-
-	fn active_search_params(&self) -> (Option<&str>, Option<usize>) {
-		let search_needle = (!self.search_needle_lower.is_empty())
-			.then_some(self.search_needle_lower.as_str());
-		let active_match_row = (!self.search_matches.is_empty())
-			.then(|| {
-				self.search_matches.get(self.search_cursor).copied()
-			})
-			.flatten();
-		(search_needle, active_match_row)
 	}
 
 	fn get_text_binary(&self, diff: &FileDiff) -> Vec<Line<'static>> {
@@ -634,56 +762,15 @@ impl DiffComponent {
 		])]
 	}
 
-	fn unstage_hunk(&self) -> Result<()> {
-		if let Some(diff) = &self.diff {
-			if let Some(hunk) = self.selected_hunk {
-				if let Some(hunk_data) = diff.hunks.get(hunk) {
-					sync::unstage_hunk(
-						&self.repo.borrow(),
-						&self.current.path,
-						hunk_data.header_hash,
-						Some(self.options.borrow().diff_options()),
-					)?;
-					self.queue_update();
-				}
-			}
-		}
-		Ok(())
-	}
-
-	fn stage_hunk(&self) -> Result<()> {
-		if let Some(diff) = &self.diff {
-			if let Some(hunk) = self.selected_hunk {
-				if diff.untracked {
-					self.queue.push(InternalEvent::RepoOperation(
-						RepoOperation::Stage {
-							path: self.current.path.clone().into(),
-							removed: false,
-							last: false,
-						},
-					));
-					return Ok(());
-				} else if let Some(hunk_data) = diff.hunks.get(hunk) {
-					sync::stage_hunk(
-						&self.repo.borrow(),
-						&self.current.path,
-						hunk_data.header_hash,
-						Some(self.options.borrow().diff_options()),
-					)?;
-				}
-				self.queue_update();
-			}
-		}
-		Ok(())
-	}
-
-	fn queue_update(&self) {
-		self.queue.push(InternalEvent::Update(NeedsUpdate::ALL));
+	fn queue_patch(&self, edit: PatchEdit) {
+		self.queue.push(InternalEvent::RepoOperation(
+			RepoOperation::Patch(self.current.path.clone(), edit),
+		));
 	}
 
 	fn reset_hunk(&self) {
 		if let Some(diff) = &self.diff {
-			if let Some(hunk) = self.selected_hunk {
+			if let Some(hunk) = self.selected_hunk() {
 				if let Some(h) = diff.hunks.get(hunk) {
 					self.queue.push(InternalEvent::ConfirmAction(
 						Action::ResetHunk(
@@ -696,117 +783,96 @@ impl DiffComponent {
 		}
 	}
 
+	fn change_at(&self, i: usize) -> Option<DiffLinePosition> {
+		let model = self.model.as_ref()?;
+		if self.paired_selection() {
+			return model.change(i);
+		}
+		let row = model.unified.get(i)?;
+		(matches!(
+			row.line_type,
+			DiffLineType::Add | DiffLineType::Delete
+		) && row.position != DiffLinePosition::default())
+		.then_some(row.position)
+	}
+
+	// Preserve the layout where selection began. In unified mode an
+	// independent deletion or addition is simply a one-sided edit.
+	fn line_edit(&self) -> Option<PairedEdit> {
+		if !self.has_selected_change_lines() {
+			return None;
+		}
+		let model = self.model.as_ref()?;
+		let len = if self.paired_selection() {
+			model.sbs.len()
+		} else {
+			model.unified.len()
+		};
+		let rows = (0..len)
+			.filter_map(|i| {
+				self.change_at(i)
+					.map(|p| (p, self.selection.contains(i)))
+			})
+			.collect();
+		Some(PairedEdit {
+			diff: Arc::clone(self.diff.as_ref()?),
+			options: self.options.borrow().diff_options(),
+			rows,
+		})
+	}
+
 	fn reset_lines(&self) {
-		let lines = self.selected_lines();
-		if !lines.is_empty() {
+		if let Some(edit) = self.line_edit() {
 			self.queue.push(InternalEvent::ConfirmAction(
-				Action::ResetLines(self.current.path.clone(), lines),
+				Action::ResetLines(self.current.path.clone(), edit),
 			));
 		}
 	}
 
 	fn stage_lines(&self) {
-		if let Some(diff) = &self.diff {
-			let selected_lines = self.selected_lines();
-			if selected_lines.is_empty() {
-				return;
-			}
-			if diff.untracked {
-				try_or_popup!(
-					self,
-					"(un)stage lines:",
-					sync::stage_lines_untracked(
-						&self.repo.borrow(),
-						&self.current.path,
-						&selected_lines,
-					)
-				);
+		if let Some(edit) = self.line_edit() {
+			self.queue_patch(if self.is_stage() {
+				PatchEdit::UnstageLines(edit)
 			} else {
-				try_or_popup!(
-					self,
-					"(un)stage lines:",
-					sync::stage_lines(
-						&self.repo.borrow(),
-						&self.current.path,
-						self.is_stage(),
-						&selected_lines,
-					)
-				);
-			}
-			self.queue_update();
+				PatchEdit::StageLines(edit)
+			});
 		}
+	}
+
+	fn positions(
+		&self,
+	) -> impl Iterator<Item = DiffLinePosition> + '_ {
+		(self.selection.get_top()..=self.selection.get_bottom())
+			.filter_map(|i| self.change_at(i))
 	}
 
 	fn has_selected_change_lines(&self) -> bool {
-		let Some(model) = &self.model else {
-			return false;
-		};
-		let top = self.selection.get_top();
-		let bottom = self.selection.get_bottom();
-
-		if self.effective_sbs() {
-			let end = bottom.min(model.sbs.len().saturating_sub(1));
-			!model.sbs.is_empty()
-				&& top <= end
-				&& (top..=end)
-					.any(|idx| model.sbs_has_change_positions(idx))
-		} else {
-			let end =
-				bottom.min(model.unified.len().saturating_sub(1));
-			!model.unified.is_empty()
-				&& top <= end
-				&& model.unified[top..=end].iter().any(|row| {
-					matches!(
-						row.line_type,
-						DiffLineType::Add | DiffLineType::Delete
-					)
-				})
-		}
+		self.positions().next().is_some()
 	}
 
+	#[cfg(test)]
 	fn selected_lines(&self) -> Vec<DiffLinePosition> {
-		let Some(model) = &self.model else {
-			return Vec::new();
-		};
-		let top = self.selection.get_top();
-		let bottom = self.selection.get_bottom();
-		let mut res = Vec::new();
-
-		if self.effective_sbs() {
-			let end = bottom.min(model.sbs.len().saturating_sub(1));
-			if !model.sbs.is_empty() && top <= end {
-				for idx in top..=end {
-					model.sbs_push_change_positions(idx, &mut res);
-				}
-			}
-		} else {
-			let end =
-				bottom.min(model.unified.len().saturating_sub(1));
-			if !model.unified.is_empty() && top <= end {
-				for row in &model.unified[top..=end] {
-					if matches!(
-						row.line_type,
-						DiffLineType::Add | DiffLineType::Delete
-					) {
-						res.push(row.position);
-					}
-				}
-			}
-		}
-		res
+		self.positions()
+			.flat_map(|p| {
+				[
+					p.old_lineno.map(|n| DiffLinePosition {
+						old_lineno: Some(n),
+						new_lineno: None,
+					}),
+					p.new_lineno.map(|n| DiffLinePosition {
+						old_lineno: None,
+						new_lineno: Some(n),
+					}),
+				]
+				.into_iter()
+				.flatten()
+			})
+			.collect()
 	}
-
-	/// Resolve the file line number under the cursor for jumping into an
-	/// external editor (works identically in Unified and Side-by-Side).
 	fn current_line_number(&self) -> Option<u32> {
-		let model = self.model.as_ref()?;
-		let sel = self.selection.get_end();
-		if self.effective_sbs() {
-			model.sbs_preferred_lineno(sel)
-		} else {
-			let row = model.unified.get(sel)?;
-			row.position.new_lineno.or(row.position.old_lineno)
-		}
+		let u = self.source_at(self.selection.get_end())?;
+		let row = &self.model.as_ref()?.unified[u];
+		row.position.new_lineno.or(row.position.old_lineno)
 	}
 
 	fn reset_untracked(&self) {
@@ -817,21 +883,40 @@ impl DiffComponent {
 		)));
 	}
 
-	fn stage_unstage_hunk(&self) -> Result<()> {
-		if self.current.is_stage {
-			self.unstage_hunk()
-		} else {
-			self.stage_hunk()
+	fn stage_unstage_hunk(&self) {
+		let (Some(diff), Some(index)) =
+			(&self.diff, self.selected_hunk())
+		else {
+			return;
+		};
+		if diff.untracked && !self.is_stage() {
+			self.queue.push(InternalEvent::RepoOperation(
+				RepoOperation::Stage {
+					path: self.current.path.clone().into(),
+					removed: false,
+					last: false,
+				},
+			));
+		} else if let Some(hunk) = diff.hunks.get(index) {
+			let options = self.options.borrow().diff_options();
+			self.queue_patch(if self.is_stage() {
+				PatchEdit::UnstageHunk(hunk.header_hash, options)
+			} else {
+				PatchEdit::StageHunk(hunk.header_hash, options)
+			});
 		}
 	}
 
-	fn calc_hunk_move_target(&self, direction: isize) -> Option<usize> {
+	fn calc_hunk_move_target(
+		&self,
+		direction: isize,
+	) -> Option<usize> {
 		let diff = self.diff.as_ref()?;
 		if diff.hunks.is_empty() {
 			return None;
 		}
 		let max = diff.hunks.len() - 1;
-		let target_index = self.selected_hunk.map_or(0, |i| {
+		let target_index = self.selected_hunk().map_or(0, |i| {
 			let target = if direction >= 0 {
 				i.saturating_add(direction.unsigned_abs())
 			} else {
@@ -843,14 +928,14 @@ impl DiffComponent {
 	}
 
 	fn diff_hunk_move_up_down(&mut self, direction: isize) {
-		let Some(model) = &self.model else {
+		let Some(model) = self.model.as_ref() else {
 			return;
 		};
 		let Some(hunk_index) = self.calc_hunk_move_target(direction)
 		else {
 			return;
 		};
-		if self.selected_hunk == Some(hunk_index) {
+		if self.selected_hunk() == Some(hunk_index) {
 			return;
 		}
 
@@ -864,8 +949,7 @@ impl DiffComponent {
 			.get(hunk_index + 1)
 			.copied()
 			.unwrap_or(total_rows);
-		self.selection = Selection::Single(start);
-		self.selected_hunk = Some(hunk_index);
+		self.update_selection(start);
 		self.vertical_scroll.move_area_to_visible(
 			usize::from(self.current_size.get().1),
 			start,
@@ -890,16 +974,53 @@ impl DiffComponent {
 		if self.diff_mode == mode {
 			return;
 		}
-		let prev_line = self.current_line_number();
 		self.diff_mode = mode;
-		self.last_effective_sbs.set(self.effective_sbs());
-		self.reset_search();
-		self.horizontal_scroll.reset();
-		if let Some(ln) = prev_line {
-			self.goto_line(ln);
-		} else {
-			let cur = self.selection.get_start();
-			self.update_selection(cur);
+		self.sync_layout_transition();
+	}
+
+	fn edit_commands(&self, out: &mut Vec<CommandInfo>) {
+		if !self.is_immutable {
+			let has_hunk = !self.edit_guard.reselect
+				&& self.selected_hunk().is_some();
+			let has_selected_changes = self.focused()
+				&& !self.edit_guard.reselect
+				&& self.has_selected_change_lines();
+			let is_untracked =
+				self.diff.as_ref().is_some_and(|d| d.untracked);
+			out.push(CommandInfo::new(
+				strings::commands::diff_hunk_remove(&self.key_config),
+				has_hunk,
+				self.focused() && self.is_stage(),
+			));
+			out.push(CommandInfo::new(
+				strings::commands::diff_hunk_add(&self.key_config),
+				has_hunk,
+				self.focused() && !self.is_stage(),
+			));
+			out.push(CommandInfo::new(
+				strings::commands::diff_hunk_revert(&self.key_config),
+				has_hunk,
+				self.focused() && !self.is_stage(),
+			));
+			out.push(CommandInfo::new(
+				strings::commands::diff_lines_revert(
+					&self.key_config,
+				),
+				has_selected_changes && !is_untracked,
+				self.focused() && !self.is_stage(),
+			));
+			out.push(CommandInfo::new(
+				strings::commands::diff_lines_stage(&self.key_config),
+				has_selected_changes,
+				self.focused() && !self.is_stage(),
+			));
+			out.push(CommandInfo::new(
+				strings::commands::diff_lines_unstage(
+					&self.key_config,
+				),
+				has_selected_changes,
+				self.focused() && self.is_stage(),
+			));
 		}
 	}
 
@@ -917,15 +1038,12 @@ impl DrawableComponent for DiffComponent {
 
 		let sbs = self.effective_sbs();
 		let lines_count = self.lines_count();
-		let clamped_sel_end =
-			self.selection.get_end().min(lines_count.saturating_sub(1));
-		let layout_desynced = self.last_effective_sbs.get() != sbs;
-		let effective_selected_hunk = if layout_desynced {
-			self.hunk_at_row(clamped_sel_end)
-		} else {
-			self.selected_hunk
-		};
-
+		self.sync_layout_transition();
+		let clamped_sel_end = self
+			.projected(sbs)
+			.get_end()
+			.min(lines_count.saturating_sub(1));
+		let effective_selected_hunk = self.selected_hunk();
 		self.vertical_scroll.update(
 			clamped_sel_end,
 			lines_count,
@@ -949,21 +1067,19 @@ impl DrawableComponent for DiffComponent {
 				if diff.hunks.is_empty() {
 					return String::new();
 				}
-				self.selected_hunk.map_or_else(String::new, |s| {
+				self.selected_hunk().map_or_else(String::new, |s| {
 					format!(" [{}/{}]", s + 1, diff.hunks.len())
 				})
 			});
 
-		let line_stats = self.model.as_ref().map_or_else(
-			String::new,
-			|m| {
+		let line_stats =
+			self.model.as_ref().map_or_else(String::new, |m| {
 				if m.added == 0 && m.deleted == 0 {
 					String::new()
 				} else {
 					format!(" (+{} -{})", m.added, m.deleted)
 				}
-			},
-		);
+			});
 
 		let file_pos_info = self
 			.file_position
@@ -983,6 +1099,39 @@ impl DrawableComponent for DiffComponent {
 			)
 		};
 
+		let side_tag = if self.edit_guard.reselect && self.focused() {
+			tr(" [changed, reselect]", " [内容已变，请重新选择]")
+		} else if sbs
+			&& self.focused()
+			&& self.has_selected_change_lines()
+		{
+			let old = self
+				.source_at(self.selection.get_end())
+				.and_then(|u| self.model.as_ref()?.unified.get(u))
+				.is_some_and(|r| r.line_type == DiffLineType::Delete);
+			let pair = self.paired_selection()
+				&& !self.is_immutable
+				&& self
+					.change_at(self.selection.get_end())
+					.is_some_and(|p| {
+						p.old_lineno.is_some()
+							&& p.new_lineno.is_some()
+					});
+			match (old, pair) {
+				(true, true) => tr(
+					" [copy L · edit pair]",
+					" [复制左栏 · 成对编辑]",
+				),
+				(false, true) => tr(
+					" [copy R · edit pair]",
+					" [复制右栏 · 成对编辑]",
+				),
+				(true, false) => tr(" [L]", " [左]"),
+				(false, false) => tr(" [R]", " [右]"),
+			}
+		} else {
+			""
+		};
 		let mode_tag = if self.current.path.is_empty() {
 			""
 		} else if self.is_auto_unified() {
@@ -1005,11 +1154,13 @@ impl DrawableComponent for DiffComponent {
 				max_path_w,
 			);
 			format!(
-				"{focus_dot}{base_title}: {path_disp}{file_pos_info}{line_stats}{hunk_info}{mode_tag}{search_info}"
+				"{focus_dot}{base_title}{side_tag}: {path_disp}{file_pos_info}{line_stats}{hunk_info}{mode_tag}{search_info}"
 			)
 		};
 
-		let lines: Vec<Line<'_>> = if self.pending {
+		let lines: Vec<Line<'_>> = if self.pending
+			|| (self.diff.is_some() && self.model.as_ref().is_none())
+		{
 			let bar = "─".repeat(
 				usize::from(r.width.saturating_sub(6)).clamp(6, 28),
 			);
@@ -1026,7 +1177,8 @@ impl DrawableComponent for DiffComponent {
 					self.theme.text(false, false),
 				)]),
 			]
-		} else if self.diff.is_none() && self.current.path.is_empty() {
+		} else if self.diff.is_none() && self.current.path.is_empty()
+		{
 			vec![Line::from(vec![Span::styled(
 				Cow::Borrowed(tr(
 					"Select a file to view diff.",
@@ -1037,41 +1189,35 @@ impl DrawableComponent for DiffComponent {
 		} else if let Some(diff) = &self.diff {
 			if diff.hunks.is_empty() {
 				self.get_text_binary(diff)
-			} else if let Some(model) = &self.model {
+			} else if let Some(model) = self.model.as_ref() {
 				let scroll = self.vertical_scroll.get_top();
-				let scrolled_right = self.horizontal_scroll.get_right();
-				let (search_needle, active_match_row) =
-					self.active_search_params();
+				let scrolled_right =
+					self.horizontal_scroll.get_right();
 				let vis_end = scroll
 					.saturating_add(usize::from(inner_h))
 					.min(lines_count);
+				self.model.decorate(
+					&self.current.path,
+					&self.theme,
+					scroll..vis_end,
+					sbs,
+				);
+				self.edit_guard
+					.painted
+					.set(inner_w > 0 && scroll < vis_end);
 				let mut out = Vec::with_capacity(
 					vis_end.saturating_sub(scroll),
 				);
 				self.theme.with(|theme| {
 					for row_idx in scroll..vis_end {
-						let selected = self.focused()
-							&& if layout_desynced {
-								row_idx == clamped_sel_end
-							} else {
-								self.selection.contains(row_idx)
-							};
+						let selected =
+							self.selected_cells(model, row_idx, sbs);
 						let hunk_idx = self.hunk_at_row(row_idx);
 						let hunk_selected = self.focused()
 							&& effective_selected_hunk
 								.is_some_and(|h| hunk_idx == Some(h));
-						let search = if layout_desynced {
-							None
-						} else {
-							search_needle.and_then(|n| {
-								self.search_matches
-									.binary_search(&row_idx)
-									.ok()
-									.map(|_| {
-										(n, active_match_row == Some(row_idx))
-									})
-							})
-						};
+						let search =
+							self.row_search(model, row_idx, sbs);
 						let rendered = if sbs {
 							model.render_sbs_row(
 								row_idx,
@@ -1086,7 +1232,7 @@ impl DrawableComponent for DiffComponent {
 							model.render_unified_row(
 								row_idx,
 								inner_w,
-								selected,
+								selected.0,
 								hunk_selected,
 								scrolled_right,
 								theme,
@@ -1116,7 +1262,7 @@ impl DrawableComponent for DiffComponent {
 			.border_style(self.theme.block(self.focused()));
 		let inner = block.inner(r);
 		f.render_widget(block, r);
-		ui::render_lines(f.buffer_mut(), inner, &lines);
+		write_lines(f.buffer_mut(), inner, &lines);
 
 		if self.focused() {
 			self.vertical_scroll.draw(f, r, &self.theme);
@@ -1142,12 +1288,12 @@ impl Component for DiffComponent {
 		));
 		out.push(CommandInfo::new(
 			strings::commands::diff_hunk_next(&self.key_config),
-			self.calc_hunk_move_target(1) != self.selected_hunk,
+			self.calc_hunk_move_target(1) != self.selected_hunk(),
 			self.focused(),
 		));
 		out.push(CommandInfo::new(
 			strings::commands::diff_hunk_prev(&self.key_config),
-			self.calc_hunk_move_target(-1) != self.selected_hunk,
+			self.calc_hunk_move_target(-1) != self.selected_hunk(),
 			self.focused(),
 		));
 		out.push(
@@ -1159,44 +1305,7 @@ impl Component for DiffComponent {
 			.hidden(),
 		);
 
-		if !self.is_immutable {
-			let has_selected_changes =
-				self.focused() && self.has_selected_change_lines();
-			let is_untracked =
-				self.diff.as_ref().is_some_and(|d| d.untracked);
-			out.push(CommandInfo::new(
-				strings::commands::diff_hunk_remove(&self.key_config),
-				self.selected_hunk.is_some(),
-				self.focused() && self.is_stage(),
-			));
-			out.push(CommandInfo::new(
-				strings::commands::diff_hunk_add(&self.key_config),
-				self.selected_hunk.is_some(),
-				self.focused() && !self.is_stage(),
-			));
-			out.push(CommandInfo::new(
-				strings::commands::diff_hunk_revert(&self.key_config),
-				self.selected_hunk.is_some(),
-				self.focused() && !self.is_stage(),
-			));
-			out.push(CommandInfo::new(
-				strings::commands::diff_lines_revert(&self.key_config),
-				has_selected_changes && !is_untracked,
-				self.focused() && !self.is_stage(),
-			));
-			out.push(CommandInfo::new(
-				strings::commands::diff_lines_stage(&self.key_config),
-				has_selected_changes,
-				self.focused() && !self.is_stage(),
-			));
-			out.push(CommandInfo::new(
-				strings::commands::diff_lines_unstage(
-					&self.key_config,
-				),
-				has_selected_changes,
-				self.focused() && self.is_stage(),
-			));
-		}
+		self.edit_commands(out);
 
 		out.push(CommandInfo::new(
 			strings::commands::external_diff(&self.key_config),
@@ -1215,7 +1324,7 @@ impl Component for DiffComponent {
 		));
 		out.push(CommandInfo::new(
 			strings::commands::find_file(&self.key_config),
-			self.can_scroll(),
+			self.lines_count() > 0,
 			self.focused(),
 		));
 		out.push(CommandInfo::new(
@@ -1242,6 +1351,21 @@ impl Component for DiffComponent {
 		if self.focused() {
 			self.sync_layout_transition();
 			if let Event::Key(e) = ev {
+				let keys = &self.key_config.keys;
+				if !self.is_immutable
+					&& (!self.edit_guard.painted.get()
+						|| self.edit_guard.reselect)
+					&& [
+						keys.stage_unstage_item,
+						keys.status_reset_item,
+						keys.diff_stage_lines,
+						keys.diff_reset_lines,
+					]
+					.into_iter()
+					.any(|k| key_match(e, k))
+				{
+					return Ok(EventState::Consumed);
+				}
 				return if !self.current.path.is_empty()
 					&& key_match(
 						e,
@@ -1334,11 +1458,7 @@ impl Component for DiffComponent {
 					self.key_config.keys.stage_unstage_item,
 				) && !self.is_immutable
 				{
-					try_or_popup!(
-						self,
-						"hunk error:",
-						self.stage_unstage_hunk()
-					);
+					self.stage_unstage_hunk();
 					Ok(EventState::Consumed)
 				} else if key_match(
 					e,
@@ -1401,7 +1521,7 @@ impl Component for DiffComponent {
 					self.key_config.keys.file_find,
 				) || (e.code == KeyCode::Char('/')
 					&& e.modifiers.is_empty()))
-					&& self.can_scroll()
+					&& self.lines_count() > 0
 				{
 					self.start_search();
 					Ok(EventState::Consumed)
@@ -1443,7 +1563,7 @@ mod tests {
 	use asyncgit::DiffLine;
 	use ratatui::{backend::TestBackend, Terminal};
 
-	fn sample_file_diff() -> FileDiff {
+	pub(super) fn sample_file_diff() -> FileDiff {
 		FileDiff {
 			hunks: vec![Hunk {
 				header_hash: 42,
@@ -1482,20 +1602,22 @@ mod tests {
 			lines: 4,
 			size_delta: 0,
 			sizes: (30, 30),
-			untracked: false,
+			..FileDiff::default()
 		}
 	}
 
 	#[test]
 	fn diff_mode_serde_preserves_legacy_delta_alias() {
-		let mode: DiffMode = ron::from_str("DeltaSideBySide").unwrap();
+		let mode: DiffMode =
+			ron::from_str("DeltaSideBySide").unwrap();
 		assert_eq!(mode, DiffMode::SideBySide);
 		let unified: DiffMode = ron::from_str("Unified").unwrap();
 		assert_eq!(unified, DiffMode::Unified);
 	}
 
 	#[test]
-	fn native_side_by_side_supports_selection_line_numbers_and_goto() {
+	fn native_side_by_side_supports_selection_line_numbers_and_goto()
+	{
 		let env = Environment::test_env();
 		let mut diff = DiffComponent::new(&env, false);
 		assert_eq!(diff.diff_mode, DiffMode::SideBySide);
@@ -1509,9 +1631,7 @@ mod tests {
 
 		let mut terminal =
 			Terminal::new(TestBackend::new(120, 12)).unwrap();
-		terminal
-			.draw(|f| diff.draw(f, f.area()).unwrap())
-			.unwrap();
+		terminal.draw(|f| diff.draw(f, f.area()).unwrap()).unwrap();
 		let rendered = terminal.backend().to_string();
 		assert!(rendered.contains("2 let b = 2;"));
 		assert!(rendered.contains("2 let b = 3;"));
@@ -1532,6 +1652,42 @@ mod tests {
 		diff.toggle_diff_mode();
 		assert_eq!(diff.diff_mode, DiffMode::Unified);
 		assert_eq!(diff.current_line_number(), Some(2));
+	}
+
+	#[test]
+	fn preview_wheel_scrolls_immediately_and_click_uses_visible_offset(
+	) {
+		let mut diff =
+			DiffComponent::new(&Environment::test_env(), true);
+		diff.update(
+			"file".into(),
+			false,
+			Arc::new(sample_file_diff()),
+			DiffType::WorkDir,
+		);
+		let mut terminal =
+			Terminal::new(TestBackend::new(120, 4)).unwrap();
+		terminal.draw(|f| diff.draw(f, f.area()).unwrap()).unwrap();
+		diff.scroll_mouse(true);
+		terminal.draw(|f| diff.draw(f, f.area()).unwrap()).unwrap();
+		let top = diff.vertical_scroll.get_top();
+		assert!(top > 0);
+		let click = |diff: &mut DiffComponent, row| {
+			let Event::Mouse(mouse) = crate::ui::mouse_event(
+				crossterm::event::MouseEventKind::Down(
+					crossterm::event::MouseButton::Left,
+				),
+				6,
+				row,
+			) else {
+				unreachable!()
+			};
+			diff.click(Rect::new(0, 0, 120, 4), mouse);
+		};
+		click(&mut diff, 1);
+		assert_eq!(diff.selection.get_end(), top);
+		click(&mut diff, 3);
+		assert_eq!(diff.selection.get_end(), top);
 	}
 
 	#[test]

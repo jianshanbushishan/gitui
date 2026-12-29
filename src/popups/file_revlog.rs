@@ -1,3 +1,4 @@
+use super::detail_mouse::DetailMouse;
 use crate::{
 	app::Environment,
 	components::{
@@ -18,16 +19,16 @@ use crate::{
 use anyhow::Result;
 use asyncgit::{
 	sync::{
-		diff_contains_file, filter_commit_by_search,
-		get_commits_info, CommitId, LogFilterSearch,
-		LogFilterSearchOptions, RepoPathRef, SearchFields,
-		SharedCommitFilterFn,
+		diff_contains_file, filter_commit_by_search, CommitId,
+		LogFilterSearch, LogFilterSearchOptions, RepoPathRef,
+		SearchFields, SharedCommitFilterFn,
 	},
 	AsyncDiff, AsyncGitNotification, AsyncLog, DiffParams, DiffType,
+	FetchStatus,
 };
 use chrono::{DateTime, Local};
 use crossbeam_channel::Sender;
-use crossterm::event::{Event, KeyEvent};
+use crossterm::event::{Event, KeyEvent, MouseEvent, MouseEventKind};
 use ratatui::{
 	layout::{Alignment, Constraint, Direction, Layout, Rect},
 	text::{Line, Span, Text},
@@ -40,8 +41,6 @@ use ratatui::{
 use std::sync::Arc;
 
 use super::{BlameFileOpen, InspectCommitOpen};
-
-const SLICE_SIZE: usize = 1200;
 
 fn history_filter(
 	file_path: String,
@@ -117,6 +116,7 @@ pub struct FileRevlogPopup {
 	current_width: std::cell::Cell<usize>,
 	current_height: std::cell::Cell<usize>,
 	split: SplitPane,
+	clicks: crate::ui::DoubleClick,
 }
 
 impl FileRevlogPopup {
@@ -137,13 +137,14 @@ impl FileRevlogPopup {
 			open_request: None,
 			search_options: None,
 			table_state: std::cell::Cell::new(TableState::default()),
-			items: ItemBatch::default(),
+			items: ItemBatch::new(env.sender_app.clone()),
 			count_total: 0,
 			key_config: env.key_config.clone(),
 			current_width: std::cell::Cell::new(0),
 			current_height: std::cell::Cell::new(0),
 			options: env.options.clone(),
 			split: SplitPane::new(SplitSlot::Detail),
+			clicks: crate::ui::DoubleClick::default(),
 		}
 	}
 
@@ -199,6 +200,7 @@ impl FileRevlogPopup {
 			Some(filter),
 		));
 
+		self.clicks.reset();
 		self.items.clear();
 		self.count_total = 0;
 		self.set_selection(selection);
@@ -207,14 +209,25 @@ impl FileRevlogPopup {
 
 	///
 	pub fn any_work_pending(&self) -> bool {
-		self.git_diff.is_pending()
-			|| self.git_log.as_ref().is_some_and(AsyncLog::is_pending)
+		self.visible
+			&& (self.git_diff.is_pending()
+				|| self.items.loading()
+				|| self
+					.git_log
+					.as_ref()
+					.is_some_and(AsyncLog::is_pending))
+	}
+
+	pub fn finish_loading_rows(&mut self) {
+		self.items.finish_loading(&self.repo_path.borrow());
 	}
 
 	///
 	pub fn update(&mut self) -> Result<()> {
 		if let Some(ref mut git_log) = self.git_log {
-			git_log.fetch()?;
+			if git_log.fetch()? == FetchStatus::Started {
+				self.items.clear();
+			}
 
 			self.fetch_commits_if_needed()?;
 			self.update_diff()?;
@@ -230,8 +243,10 @@ impl FileRevlogPopup {
 	) -> Result<()> {
 		if self.visible {
 			match event {
-				AsyncGitNotification::CommitFiles
-				| AsyncGitNotification::Log => self.update()?,
+				AsyncGitNotification::Log => {
+					self.fetch_commits_if_needed()?;
+					self.update_diff()?;
+				}
 				AsyncGitNotification::Diff => self.update_diff()?,
 				_ => (),
 			}
@@ -290,6 +305,7 @@ impl FileRevlogPopup {
 				}
 			}
 
+			self.git_diff.cancel()?;
 			self.diff.clear(false);
 		}
 
@@ -319,48 +335,17 @@ impl FileRevlogPopup {
 			.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
 	}
 
-	pub fn refresh_theme(&mut self) {
+	pub fn refresh_theme(&self) {
 		self.diff.rebuild_model();
-	}
-
-	fn fetch_commits(
-		&mut self,
-		new_offset: usize,
-		new_max_offset: usize,
-	) -> Result<()> {
-		if let Some(git_log) = &mut self.git_log {
-			let amount = new_max_offset
-				.saturating_sub(new_offset)
-				.max(SLICE_SIZE);
-
-			let commits = get_commits_info(
-				&self.repo_path.borrow(),
-				&git_log.get_slice(new_offset, amount)?,
-				self.current_width.get(),
-			);
-
-			if let Ok(commits) = commits {
-				self.items.set_items(new_offset, commits, None);
-			}
-
-			self.count_total = git_log.count()?;
-		}
-
-		Ok(())
 	}
 
 	fn selected_commit(&self) -> Option<CommitId> {
 		let table_state = self.table_state.take();
 
 		let commit_id = table_state.selected().and_then(|selected| {
-			self.items
-				.iter()
-				.nth(
-					selected
-						.saturating_sub(self.items.index_offset()),
-				)
-				.as_ref()
-				.map(|entry| entry.id)
+			let local =
+				selected.checked_sub(self.items.index_offset())?;
+			self.items.iter().nth(local).map(|entry| entry.id)
 		});
 
 		self.table_state.set(table_state);
@@ -510,20 +495,15 @@ impl FileRevlogPopup {
 			.collect()
 	}
 
-	fn get_max_selection(&self) -> usize {
-		self.git_log.as_ref().map_or(0, |log| {
-			log.count().unwrap_or(0).saturating_sub(1)
-		})
+	const fn get_max_selection(&self) -> usize {
+		self.count_total.saturating_sub(1)
 	}
 
 	/// Total number of revisions in the file history, used for the
 	/// title count. Unlike [`get_max_selection`](Self::get_max_selection)
 	/// this is the actual count, not the 0-based index of the last item.
-	fn get_revisions_count(&self) -> usize {
-		self.git_log
-			.as_ref()
-			.and_then(|log| log.count().ok())
-			.unwrap_or(0)
+	const fn get_revisions_count(&self) -> usize {
+		self.count_total
 	}
 
 	fn move_selection(
@@ -549,9 +529,15 @@ impl FileRevlogPopup {
 				.min(max_selection),
 		};
 
-		let needs_update = new_selection != old_selection;
+		self.clicks.reset();
+		self.select_revision(new_selection)
+	}
 
-		if needs_update {
+	fn select_revision(
+		&mut self,
+		new_selection: usize,
+	) -> Result<()> {
+		if self.get_selection() != Some(new_selection) {
 			self.queue.push(InternalEvent::Update(NeedsUpdate::DIFF));
 		}
 
@@ -576,17 +562,29 @@ impl FileRevlogPopup {
 	}
 
 	fn fetch_commits_if_needed(&mut self) -> Result<()> {
+		let Some(log) = &self.git_log else {
+			return Ok(());
+		};
+		self.count_total = log.count()?;
 		let selection =
 			self.table_state.get_mut().selected().unwrap_or(0);
-		let offset = *self.table_state.get_mut().offset_mut();
 		let height_in_items =
 			(self.current_height.get().saturating_sub(2)) / 2;
-		let new_max_offset =
-			selection.saturating_add(height_in_items);
-
-		if self.items.needs_data(offset, new_max_offset) {
-			self.fetch_commits(offset, new_max_offset)?;
-		}
+		let Some(range) = self.items.missing_range(
+			selection,
+			height_in_items,
+			self.count_total,
+		) else {
+			return Ok(());
+		};
+		let ids = log.get_slice(range.start, range.len())?;
+		self.items.request(
+			&self.repo_path.borrow(),
+			range.start,
+			&ids,
+			self.current_width.get().max(100),
+			None,
+		);
 
 		Ok(())
 	}
@@ -612,16 +610,15 @@ impl FileRevlogPopup {
 		let title = self.get_title();
 		let mut table_state = self.table_state.take();
 		let base_offset = self.items.index_offset();
-		let inner_height =
-			usize::from(area.height.saturating_sub(2));
+		let inner_height = usize::from(area.height.saturating_sub(2));
 		// Each row has height 2.
-		let visible_rows = inner_height.div_ceil(2).max(1);
+		let visible_rows = inner_height / 2;
 		let selected_local = table_state
 			.selected()
 			.map(|s| s.saturating_sub(base_offset));
 		let mut local_offset =
 			table_state.offset().saturating_sub(base_offset);
-		if let Some(sel) = selected_local {
+		if let Some(sel) = selected_local.filter(|_| visible_rows > 0) {
 			if sel < local_offset {
 				local_offset = sel;
 			} else if sel >= local_offset + visible_rows {
@@ -675,17 +672,92 @@ impl FileRevlogPopup {
 		self.current_height.set(area.height.into());
 	}
 
+	fn back(&mut self) -> Result<()> {
+		if self.diff.focused() {
+			self.diff.focus(false);
+		} else if self.search_options.is_some() {
+			self.reset_log(None, 0);
+			self.search_options = None;
+			self.update()?;
+		} else {
+			self.hide_stacked(false);
+		}
+		Ok(())
+	}
+
+	fn inspect(&mut self) {
+		if let Some(commit_id) = self.selected_commit() {
+			self.hide_stacked(true);
+			self.queue.push(InternalEvent::OpenPopup(
+				StackablePopupOpen::InspectCommit(
+					InspectCommitOpen::new(commit_id),
+				),
+			));
+		}
+	}
+
+	fn click_revision(&mut self, mouse: MouseEvent) -> Result<()> {
+		let inner = self
+			.split
+			.left_area()
+			.inner(ratatui::layout::Margin::new(1, 1));
+		if !inner.contains((mouse.column, mouse.row).into()) {
+			self.clicks.reset();
+			return Ok(());
+		}
+		// Each revision occupies two complete terminal rows.
+		let row = (mouse.row - inner.y) / 2;
+		let idx =
+			self.table_state.get_mut().offset() + usize::from(row);
+		let local = idx.checked_sub(self.items.index_offset());
+		if row >= inner.height / 2
+			|| local.is_none_or(|i| i >= self.items.iter().len())
+		{
+			self.clicks.reset();
+		} else if self.clicks.click(mouse)
+			&& self.get_selection() == Some(idx)
+		{
+			self.inspect();
+		} else {
+			self.select_revision(idx)?;
+		}
+		Ok(())
+	}
+
+	fn mouse(&mut self, mouse: MouseEvent) -> Result<EventState> {
+		match DetailMouse::route(
+			&mut self.split,
+			&self.options,
+			mouse,
+			self.diff.focused(),
+		) {
+			DetailMouse::Done(state) => return Ok(state),
+			DetailMouse::Back => self.back()?,
+			DetailMouse::ScrollPreview(down) => {
+				self.diff.scroll_mouse(down);
+			}
+			DetailMouse::Preview => {
+				if self.can_focus_diff() {
+					self.diff.click(self.split.right_area(), mouse);
+					self.diff.focus(true);
+				}
+			}
+			DetailMouse::Left => match mouse.kind {
+				MouseEventKind::ScrollDown => {
+					self.move_selection(ScrollType::Down)?;
+				}
+				MouseEventKind::ScrollUp => {
+					self.move_selection(ScrollType::Up)?;
+				}
+				_ => self.click_revision(mouse)?,
+			},
+		}
+		Ok(EventState::Consumed)
+	}
+
 	fn event_key(&mut self, key: &KeyEvent) -> Result<()> {
 		if key_match(key, self.key_config.keys.exit_popup) {
-			if self.diff.focused() {
-				self.diff.focus(false);
-			} else if self.search_options.is_some() {
-				self.reset_log(None, 0);
-				self.search_options = None;
-				self.update()?;
-			} else {
-				self.hide_stacked(false);
-			}
+			self.back()?;
 		} else if !self.diff.focused()
 			&& key_match(key, self.key_config.keys.log_find)
 		{
@@ -700,14 +772,7 @@ impl FileRevlogPopup {
 		{
 			self.open_external_diff();
 		} else if key_match(key, self.key_config.keys.enter) {
-			if let Some(commit_id) = self.selected_commit() {
-				self.hide_stacked(true);
-				self.queue.push(InternalEvent::OpenPopup(
-					StackablePopupOpen::InspectCommit(
-						InspectCommitOpen::new(commit_id),
-					),
-				));
-			}
+			self.inspect();
 		} else if key_match(key, self.key_config.keys.blame)
 			&& self
 				.open_request
@@ -828,19 +893,7 @@ impl Component for FileRevlogPopup {
 	fn event(&mut self, event: &Event) -> Result<EventState> {
 		if self.is_visible() {
 			if let Event::Mouse(mouse) = event {
-				let is_directory = self
-					.open_request
-					.as_ref()
-					.is_some_and(|request| request.is_directory);
-				let split_visible =
-					!is_directory && !self.diff.focused();
-				if self
-					.split
-					.handle_mouse(*mouse, &self.options, split_visible)
-					.is_consumed()
-				{
-					return Ok(EventState::Consumed);
-				}
+				return self.mouse(*mouse);
 			}
 
 			if event_pump(
@@ -957,6 +1010,11 @@ impl Component for FileRevlogPopup {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		let _ = self.git_diff.cancel();
+		self.diff.clear(false);
+		self.items.clear();
+		self.split.reset_interaction();
+		self.clicks.reset();
 	}
 
 	fn show(&mut self) -> Result<()> {
@@ -1016,6 +1074,8 @@ mod tests {
 
 		let mut env = Environment::test_env();
 		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
 		let mut popup = FileRevlogPopup::new(&env);
 		let finish_loading = |popup: &mut FileRevlogPopup| {
 			let deadline = std::time::Instant::now()
@@ -1027,10 +1087,23 @@ mod tests {
 				));
 			}
 			popup.update().unwrap();
+			while popup.items.loading() {
+				let event = receiver
+					.recv_timeout(std::time::Duration::from_secs(10))
+					.unwrap();
+				if event == crate::AsyncAppNotification::CommitRows {
+					popup.finish_loading_rows();
+				}
+			}
 		};
 		popup.open(FileRevOpen::new("tracked.txt".into())).unwrap();
 		finish_loading(&mut popup);
 		assert_eq!(popup.get_revisions_count(), 2);
+		assert_eq!(
+			popup.items.iter().next().unwrap().msg.as_ref(),
+			"needle"
+		);
+		assert_eq!(popup.items.missing_range(1, 12, 2), None);
 		popup.search(options).unwrap();
 		finish_loading(&mut popup);
 		assert_eq!(popup.get_revisions_count(), 1);
@@ -1062,6 +1135,52 @@ mod tests {
 		assert_eq!(popup.get_revisions_count(), 2);
 		assert!(popup.is_visible());
 		assert!(popup.search_panel_content().is_none());
+	}
+
+	#[test]
+	fn mouse_uses_scrolled_two_line_history_rows_and_ignores_partial_rows(
+	) {
+		use crate::ui::mouse_event;
+		use crossterm::event::MouseButton;
+		let env = Environment::test_env();
+		let mut popup = FileRevlogPopup::new(&env);
+		popup.visible = true;
+		popup.open_request =
+			Some(FileRevOpen::new_directory("src".into()));
+		popup.items.set_items(
+			7,
+			(0..8)
+				.map(|i| CommitInfo {
+					message: format!("change {i}"),
+					time: 0,
+					author: "A".into(),
+					id: CommitId::default(),
+				})
+				.collect(),
+			None,
+		);
+		popup.current_height.set(9);
+		popup.set_selection(11);
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(80, 9),
+		)
+		.unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let click = |row| {
+			mouse_event(
+				MouseEventKind::Down(MouseButton::Left),
+				10,
+				row,
+			)
+		};
+		popup.event(&click(2)).unwrap();
+		assert_eq!(popup.get_selection(), Some(9));
+		popup.event(&click(7)).unwrap();
+		assert_eq!(popup.get_selection(), Some(9));
+		popup.event(&click(3)).unwrap();
+		assert_eq!(popup.get_selection(), Some(10));
+		popup.event(&click(3)).unwrap();
+		assert!(!popup.is_visible());
 	}
 
 	#[test]

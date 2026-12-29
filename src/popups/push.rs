@@ -1,3 +1,4 @@
+use super::remote_login::RemoteLogin;
 use crate::{
 	app::Environment,
 	components::{
@@ -65,6 +66,7 @@ pub struct PushPopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	input_cred: CredComponent,
+	login: RemoteLogin,
 	start_time: Option<Instant>,
 }
 
@@ -86,6 +88,7 @@ impl PushPopup {
 			),
 			progress: None,
 			input_cred: CredComponent::new(env),
+			login: RemoteLogin::new(env),
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			start_time: None,
@@ -100,6 +103,9 @@ impl PushPopup {
 		force: bool,
 		delete: bool,
 	) -> Result<()> {
+		if self.any_work_pending() || self.input_cred.is_visible() {
+			return Ok(());
+		}
 		self.branch = branch;
 		self.push_type = push_type;
 		self.modifier = match (force, delete) {
@@ -109,23 +115,33 @@ impl PushPopup {
 			(false, false) => PushComponentModifier::None,
 		};
 
+		let needs_login =
+			need_username_password_for_push(&self.repo.borrow())?;
 		self.show()?;
+		self.progress = None;
 		self.start_time = None;
-
-		if need_username_password_for_push(&self.repo.borrow())? {
-			let cred = extract_username_password_for_push(
-				&self.repo.borrow(),
-			)
-			.unwrap_or_else(|_| BasicAuthCredential::new(None, None));
-			if cred.is_complete() {
-				self.push_to_remote(Some(cred), force)
-			} else {
-				self.input_cred.set_cred(cred);
-				self.input_cred.show()
-			}
+		if needs_login {
+			self.login.start(
+				self.repo.borrow().clone(),
+				extract_username_password_for_push,
+			);
+			Ok(())
 		} else {
 			self.push_to_remote(None, force)
 		}
+	}
+
+	pub fn update_login(&mut self) -> Result<()> {
+		if let Some(cred) = self.login.finish(&mut self.input_cred)? {
+			if let Err(error) =
+				self.push_to_remote(Some(cred), self.modifier.force())
+			{
+				self.pending = false;
+				self.hide();
+				return Err(error);
+			}
+		}
+		Ok(())
 	}
 
 	fn push_to_remote(
@@ -172,6 +188,8 @@ impl PushPopup {
 	) -> Result<()> {
 		if ev == AsyncGitNotification::Push
 			&& (self.is_visible() || self.pending)
+			&& !self.login.pending()
+			&& !self.input_cred.is_visible()
 		{
 			if self.cancelled {
 				self.pending = self.git_push.is_pending()?;
@@ -213,7 +231,7 @@ impl PushPopup {
 
 	///
 	pub const fn any_work_pending(&self) -> bool {
-		self.pending
+		self.pending || self.login.pending()
 	}
 
 	/// a push is running right now (for ticker-driven redraws)
@@ -266,6 +284,9 @@ impl PushPopup {
 	}
 
 	fn gauge_content(&self) -> (String, u16) {
+		if self.login.pending() {
+			return (RemoteLogin::label().into(), 0);
+		}
 		if self.git_push.hook_progress().ok().flatten().is_some() {
 			return ("Pre-push / LFS".into(), 0);
 		}
@@ -291,6 +312,9 @@ impl PushPopup {
 	}
 
 	fn detail_line(&self) -> String {
+		if self.login.pending() {
+			return String::new();
+		}
 		if let Ok(Some(message)) = self.git_push.hook_progress() {
 			return format!("{message}{}", self.elapsed_suffix());
 		}
@@ -476,13 +500,15 @@ impl Component for PushPopup {
 						self.cancelled = true;
 						self.pending = false;
 						self.start_time = None;
-						self.queue.push(InternalEvent::ShowWarningToast(
-							crate::i18n::tr(
-								"Push cancelled",
-								"已取消推送",
-							)
-							.to_owned(),
-						));
+						self.queue.push(
+							InternalEvent::ShowWarningToast(
+								crate::i18n::tr(
+									"Push cancelled",
+									"已取消推送",
+								)
+								.to_owned(),
+							),
+						);
 					}
 					self.hide();
 				}
@@ -501,6 +527,7 @@ impl Component for PushPopup {
 	}
 
 	fn hide(&mut self) {
+		self.login.cancel();
 		self.visible = false;
 	}
 
@@ -515,6 +542,35 @@ impl Component for PushPopup {
 mod tests {
 	use super::*;
 	use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+	#[test]
+	fn escape_before_helper_notification_prevents_push() {
+		let mut env = Environment::test_env();
+		let (sender, events) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let mut popup = PushPopup::new(&env);
+		popup.show().unwrap();
+		popup.login.start(env.repo.borrow().clone(), |_| {
+			Err(asyncgit::Error::UnknownRemote)
+		});
+		events
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.unwrap();
+		assert!(popup.any_work_pending());
+		popup.update_git(AsyncGitNotification::Push).unwrap();
+		assert!(popup.is_visible());
+		popup
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Esc,
+				KeyModifiers::empty(),
+			)))
+			.unwrap();
+		popup.update_login().unwrap();
+		assert!(!popup.is_visible());
+		assert!(!popup.input_cred.is_visible());
+		assert!(!popup.any_work_pending());
+		assert!(env.queue.pop().is_none());
+	}
 
 	#[test]
 	fn escape_from_credentials_cancels_push() {

@@ -1,0 +1,116 @@
+=== UI process 1 ===
+PROBE build_drop n=200 plain=false us/op median=24082.3000 min=20101.4000 max=32098.6000
+PROBE build_drop n=200 plain=true us/op median=48.3000 min=44.3000 max=327.4000
+PROBE build_drop n=4000 plain=false us/op median=412307.4000 min=325533.5000 max=519239.4000
+PROBE build_drop n=4000 plain=true us/op median=1021.0000 min=825.1000 max=1488.9000
+PROBE build_drop n=4001 plain=false us/op median=813.5000 min=742.6000 max=1346.7000
+PROBE build_drop n=4001 plain=true us/op median=737.6000 min=691.3000 max=952.9000
+PROBE update_new_arc us/op median=2913.3333 min=2055.2333 max=3926.7333
+PROBE update_reuse_arc us/op median=0.0274 min=0.0271 max=0.0284
+PROBE goto_linear us/op median=188.3300 min=158.4800 max=209.0300
+PROBE build_index us/op median=695.8800 min=598.7000 max=1325.1800
+PROBE goto_binary us/op median=0.0680 min=0.0506 max=0.1031
+PROBE rows30 len=80 off=0 fast=false us/op median=52.9660 min=36.1960 max=84.1275
+PROBE frame len=80 off=0 fast=false us/op median=187.9167 min=154.3400 max=304.3000
+PROBE len=80 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=80 off=0 fast=true us/op median=4.5935 min=4.4960 max=7.1690
+PROBE frame len=80 off=0 fast=true us/op median=143.3000 min=127.5100 max=227.4400
+PROBE len=80 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=false us/op median=1036.7000 min=915.6000 max=1271.7000
+PROBE frame len=65536 off=0 fast=false us/op median=1977.3000 min=1387.9000 max=2773.5000
+PROBE len=65536 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=true us/op median=7.2570 min=6.2910 max=21.1000
+PROBE frame len=65536 off=0 fast=true us/op median=225.2967 min=143.9967 max=297.5533
+PROBE len=65536 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=false us/op median=43859.3000 min=35550.6000 max=55872.8000
+PROBE frame len=65536 off=60000 fast=false us/op median=46713.0000 min=36974.8000 max=84567.7000
+PROBE len=65536 off=60000 fast=false "│                                                                             │ 1  nopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=true us/op median=7.7205 min=4.9100 max=12.5750
+PROBE frame len=65536 off=60000 fast=true us/op median=141.0700 min=128.0467 max=223.5133
+PROBE len=65536 off=60000 fast=true "│                                                                             │ 1 mnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE searchable=["@@ -1 +1,2 @@", "foo bar", "abcdef"]
+PROBE off=1 search=None row="└                                                         │2  cdef"
+PROBE off=1 search=Some(("ef", true)) row="└                                                         │2  cdef"
+PROBE resize rendered_idx=2 selected=Rgb(29, 59, 94) before_key=[DiffLinePosition { old_lineno: None, new_lineno: Some(1) }]
+PROBE resize queued_s=[DiffLinePosition { old_lineno: None, new_lineno: Some(2) }]
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 330 filtered out; finished in 7.55s
+=== UI process 2 ===
+PROBE build_drop n=200 plain=false us/op median=14929.0000 min=14137.4000 max=16923.0000
+PROBE build_drop n=200 plain=true us/op median=36.7000 min=29.5000 max=38.0000
+PROBE build_drop n=4000 plain=false us/op median=360099.7000 min=311152.7000 max=635877.7000
+PROBE build_drop n=4000 plain=true us/op median=723.2000 min=692.2000 max=841.3000
+PROBE build_drop n=4001 plain=false us/op median=762.0000 min=718.5000 max=970.2000
+PROBE build_drop n=4001 plain=true us/op median=798.9000 min=744.6000 max=1043.9000
+PROBE update_new_arc us/op median=1723.1333 min=1524.9333 max=3514.0333
+PROBE update_reuse_arc us/op median=0.0301 min=0.0275 max=0.0415
+PROBE goto_linear us/op median=171.0700 min=158.4000 max=223.9700
+PROBE build_index us/op median=757.0200 min=611.2600 max=1010.5800
+PROBE goto_binary us/op median=0.0959 min=0.0643 max=0.1192
+PROBE rows30 len=80 off=0 fast=false us/op median=56.5820 min=45.6820 max=91.0435
+PROBE frame len=80 off=0 fast=false us/op median=230.9000 min=151.0067 max=319.9233
+PROBE len=80 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=80 off=0 fast=true us/op median=12.6215 min=12.5355 max=12.9040
+PROBE frame len=80 off=0 fast=true us/op median=120.5567 min=119.9533 max=147.0333
+PROBE len=80 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=false us/op median=890.7000 min=851.2000 max=1338.0000
+PROBE frame len=65536 off=0 fast=false us/op median=1036.4000 min=994.2000 max=1798.6000
+PROBE len=65536 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=true us/op median=4.3680 min=4.3175 max=6.0330
+PROBE frame len=65536 off=0 fast=true us/op median=134.5500 min=122.2733 max=226.7533
+PROBE len=65536 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=false us/op median=29248.4000 min=23895.8000 max=53047.0000
+PROBE frame len=65536 off=60000 fast=false us/op median=30194.6000 min=22216.1000 max=53263.0000
+PROBE len=65536 off=60000 fast=false "│                                                                             │ 1  nopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=true us/op median=6.2770 min=4.2080 max=7.2765
+PROBE frame len=65536 off=60000 fast=true us/op median=120.2200 min=118.9100 max=143.5900
+PROBE len=65536 off=60000 fast=true "│                                                                             │ 1 mnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE searchable=["@@ -1 +1,2 @@", "foo bar", "abcdef"]
+PROBE off=1 search=None row="└                                                         │2  cdef"
+PROBE off=1 search=Some(("ef", true)) row="└                                                         │2  cdef"
+PROBE resize rendered_idx=2 selected=Rgb(29, 59, 94) before_key=[DiffLinePosition { old_lineno: None, new_lineno: Some(1) }]
+PROBE resize queued_s=[DiffLinePosition { old_lineno: None, new_lineno: Some(2) }]
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 330 filtered out; finished in 6.35s
+=== UI process 3 ===
+PROBE build_drop n=200 plain=false us/op median=14852.7000 min=13487.0000 max=21563.1000
+PROBE build_drop n=200 plain=true us/op median=24.0000 min=23.9000 max=25.8000
+PROBE build_drop n=4000 plain=false us/op median=313786.3000 min=299944.1000 max=395312.8000
+PROBE build_drop n=4000 plain=true us/op median=815.0000 min=680.8000 max=1341.6000
+PROBE build_drop n=4001 plain=false us/op median=686.3000 min=677.6000 max=745.0000
+PROBE build_drop n=4001 plain=true us/op median=878.7000 min=676.2000 max=1114.1000
+PROBE update_new_arc us/op median=3117.6667 min=2132.8667 max=6402.0333
+PROBE update_reuse_arc us/op median=0.0342 min=0.0278 max=0.0402
+PROBE goto_linear us/op median=193.7200 min=186.6100 max=233.5100
+PROBE build_index us/op median=655.7200 min=563.4600 max=753.2000
+PROBE goto_binary us/op median=0.0449 min=0.0440 max=0.0607
+PROBE rows30 len=80 off=0 fast=false us/op median=60.0620 min=49.2470 max=81.2455
+PROBE frame len=80 off=0 fast=false us/op median=461.1133 min=286.4867 max=862.1133
+PROBE len=80 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=80 off=0 fast=true us/op median=7.6470 min=5.8715 max=8.4920
+PROBE frame len=80 off=0 fast=true us/op median=192.0533 min=143.9267 max=273.0133
+PROBE len=80 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=false us/op median=1069.0000 min=896.0000 max=1368.4000
+PROBE frame len=65536 off=0 fast=false us/op median=1151.4000 min=1022.0000 max=2029.8000
+PROBE len=65536 off=0 fast=false "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=0 fast=true us/op median=7.5975 min=4.4525 max=30.1500
+PROBE frame len=65536 off=0 fast=true us/op median=263.2767 min=196.4600 max=385.5767
+PROBE len=65536 off=0 fast=true "│                                                                             │ 1     let item_1 = calc(input, 1); // abcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=false us/op median=23884.8000 min=22077.9000 max=31457.8000
+PROBE frame len=65536 off=60000 fast=false us/op median=25420.5000 min=22123.9000 max=35152.4000
+PROBE len=65536 off=60000 fast=false "│                                                                             │ 1  nopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE rows30 len=65536 off=60000 fast=true us/op median=7.6185 min=4.5310 max=12.5890
+PROBE frame len=65536 off=60000 fast=true us/op median=126.5300 min=119.8567 max=195.1633
+PROBE len=65536 off=60000 fast=true "│                                                                             │ 1 mnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefghijklmnopabcdefgh"
+PROBE searchable=["@@ -1 +1,2 @@", "foo bar", "abcdef"]
+PROBE off=1 search=None row="└                                                         │2  cdef"
+PROBE off=1 search=Some(("ef", true)) row="└                                                         │2  cdef"
+PROBE resize rendered_idx=2 selected=Rgb(29, 59, 94) before_key=[DiffLinePosition { old_lineno: None, new_lineno: Some(1) }]
+PROBE resize queued_s=[DiffLinePosition { old_lineno: None, new_lineno: Some(2) }]
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 330 filtered out; finished in 5.81s
+=== Temporary Git repositories ===
+PROBE stage pair=1 index="B\na\n"
+PROBE stage pair=2 index="A\nb\n"
+PROBE unstage pair=1 index="A\nb\n"
+PROBE unstage pair=2 index="B\na\n"
+PROBE discard pair=1 worktree="A\nb\n"
+PROBE discard pair=2 worktree="B\na\n"
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 255 filtered out; finished in 0.31s

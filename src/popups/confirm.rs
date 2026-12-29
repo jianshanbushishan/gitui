@@ -35,9 +35,14 @@ pub struct ConfirmPopup {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	last_area: std::cell::Cell<Rect>,
+	buttons: std::cell::Cell<(Rect, Rect)>,
 }
 
 impl ConfirmPopup {
+	fn requires_shift(&self) -> bool {
+		self.target.as_ref().is_some_and(Self::is_destructive)
+	}
+
 	const fn is_destructive(action: &Action) -> bool {
 		matches!(
 			action,
@@ -56,7 +61,7 @@ impl ConfirmPopup {
 				| Action::AbortMerge
 				| Action::AbortRebase
 				| Action::AbortRevert
-				| Action::UndoCommit
+				| Action::UndoCommit(_)
 				| Action::LfsUntrack(_)
 		)
 	}
@@ -86,9 +91,9 @@ impl ConfirmPopup {
 				"Impact: Permanently removes this reference from the remote server.",
 				"影响：将从远程仓库永久删除该引用。",
 			),
-			Action::UndoCommit => tr(
-				"Recovery: Moves HEAD back 1 commit; changes remain staged.",
-				"恢复说明：回退最近 1 个提交，代码改动仍保留在暂存区。",
+			Action::UndoCommit(_) => tr(
+				"HEAD moves back one commit. Changes remain staged.",
+				"HEAD 将退回到父提交，改动保留在暂存区。",
 			),
 			Action::LfsUntrack(_) => tr(
 				"Impact: Future files matching this pattern won't be tracked by Git LFS.",
@@ -101,23 +106,61 @@ impl ConfirmPopup {
 		})
 	}
 
-	fn footer_hint(&self, destructive: bool) -> String {
+	fn footer_buttons(&self, destructive: bool) -> (String, String) {
 		let exit =
 			self.key_config.get_hint(self.key_config.keys.exit_popup);
 		if destructive {
-			format!(
-				"[{exit} / n] {}   [⇧⏎ / ⇧Y] {}",
-				tr("Cancel (default)", "取消（默认）"),
-				tr("Confirm High-Risk", "确认高危操作"),
+			(
+				format!(
+					"[{exit} / n] {}",
+					tr("Cancel (default)", "取消（默认）")
+				),
+				format!(
+					"[⇧⏎ / ⇧Y] {}",
+					tr("Confirm High-Risk", "确认高危操作")
+				),
 			)
 		} else {
-			format!(
-				"[{} / y] {}   [{exit} / n] {}",
-				self.key_config.get_hint(self.key_config.keys.enter),
-				tr("Confirm", "确认"),
-				tr("Cancel", "取消"),
+			(
+				format!(
+					"[{} / y] {}",
+					self.key_config
+						.get_hint(self.key_config.keys.enter),
+					tr("Confirm", "确认")
+				),
+				format!("[{exit} / n] {}", tr("Cancel", "取消")),
 			)
 		}
+	}
+
+	fn set_buttons(
+		&self,
+		inner: Rect,
+		rows: usize,
+		labels: &(String, String),
+		destructive: bool,
+	) {
+		let mut confirm = Rect::ZERO;
+		let mut cancel = Rect::ZERO;
+		if rows <= usize::from(inner.height) {
+			let y = inner.y
+				+ u16::try_from(rows.saturating_sub(1))
+					.unwrap_or_default();
+			let first =
+				u16::try_from(labels.0.width()).unwrap_or_default();
+			let second =
+				u16::try_from(labels.1.width()).unwrap_or_default();
+			// High-risk actions retain their Shift+Enter / Shift+Y requirement.
+			if destructive && first <= inner.width {
+				cancel = Rect::new(inner.x, y, first, 1);
+			} else if !destructive
+				&& first + 3 + second <= inner.width
+			{
+				confirm = Rect::new(inner.x, y, first, 1);
+				cancel = Rect::new(inner.x + first + 3, y, second, 1);
+			}
+		}
+		self.buttons.set((confirm, cancel));
 	}
 }
 
@@ -125,10 +168,7 @@ impl DrawableComponent for ConfirmPopup {
 	fn draw(&self, f: &mut Frame, _rect: Rect) -> Result<()> {
 		if self.visible {
 			let (raw_title, msg) = self.get_text();
-			let destructive = self
-				.target
-				.as_ref()
-				.is_some_and(Self::is_destructive);
+			let destructive = self.requires_shift();
 			let title = if destructive {
 				format!(" ⚠ {raw_title} ")
 			} else {
@@ -136,7 +176,8 @@ impl DrawableComponent for ConfirmPopup {
 			};
 
 			let viewport = f.area();
-			let footer = self.footer_hint(destructive);
+			let labels = self.footer_buttons(destructive);
+			let footer = format!("{}   {}", labels.0, labels.1);
 			let impact = self.impact_note();
 			let max_popup_width =
 				viewport.width.saturating_sub(4).clamp(24, 72);
@@ -216,6 +257,12 @@ impl DrawableComponent for ConfirmPopup {
 				.border_type(BorderType::Rounded)
 				.border_style(border_style)
 				.padding(Padding::horizontal(1));
+			self.set_buttons(
+				block.inner(area),
+				lines.len(),
+				&labels,
+				destructive,
+			);
 			ui::render_block_text(
 				f.buffer_mut(),
 				area,
@@ -250,23 +297,31 @@ impl Component for ConfirmPopup {
 
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.visible {
+			if matches!(ev, Event::Resize(..)) {
+				self.buttons.set((Rect::ZERO, Rect::ZERO));
+			}
 			if let Event::Mouse(mouse) = ev {
-				if matches!(
-					mouse.kind,
-					MouseEventKind::Down(MouseButton::Left)
-				) && !self.last_area.get().contains(Position::new(
-					mouse.column,
-					mouse.row,
-				)) {
-					self.hide();
+				let pos = Position::new(mouse.column, mouse.row);
+				let (confirm, cancel) = self.buttons.get();
+				match mouse.kind {
+					MouseEventKind::Down(MouseButton::Right) => {
+						self.hide();
+					}
+					MouseEventKind::Down(MouseButton::Left) => {
+						if cancel.contains(pos)
+							|| !self.last_area.get().contains(pos)
+						{
+							self.hide();
+						} else if confirm.contains(pos) {
+							self.confirm();
+						}
+					}
+					_ => return Ok(EventState::NotConsumed),
 				}
 				return Ok(EventState::Consumed);
 			}
 			if let Event::Key(e) = ev {
-				let destructive = self
-					.target
-					.as_ref()
-					.is_some_and(Self::is_destructive);
+				let destructive = self.requires_shift();
 				let is_plain_yes = e.modifiers.is_empty()
 					&& e.code == KeyCode::Char('y');
 				let is_shift_yes = e.code == KeyCode::Char('Y')
@@ -339,10 +394,12 @@ impl ConfirmPopup {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			last_area: std::cell::Cell::new(Rect::default()),
+			buttons: std::cell::Cell::default(),
 		}
 	}
 	///
 	pub fn open(&mut self, a: Action) -> Result<()> {
+		self.buttons.set((Rect::ZERO, Rect::ZERO));
 		self.target = Some(a);
 		self.show()?;
 
@@ -393,9 +450,11 @@ impl ConfirmPopup {
 					strings::confirm_title_reset(),
 					strings::confirm_msg_resethunk(&self.key_config),
 				),
-				Action::ResetLines(_, lines) => (
+				Action::ResetLines(_, edit) => (
 					strings::confirm_title_reset(),
-					strings::confirm_msg_reset_lines(lines.len()),
+					strings::confirm_msg_reset_lines(
+						edit.rows.iter().filter(|row| row.1).count(),
+					),
 				),
 				Action::DeleteLocalBranch(branch_ref) => (
 					strings::confirm_title_delete_branch(
@@ -450,10 +509,7 @@ impl ConfirmPopup {
 					strings::confirm_msg_delete_tag_remote(remote),
 				),
 				Action::ForcePush(branch, force) => {
-					let branch_name = branch
-						.rsplit('/')
-						.next()
-						.unwrap_or(branch.as_str());
+					let branch_name = branch.strip_prefix("refs/heads/").unwrap_or(branch);
 					if *force {
 						(
 							strings::confirm_title_force_push(
@@ -494,9 +550,9 @@ impl ConfirmPopup {
 					strings::confirm_title_abortrevert(),
 					strings::confirm_msg_revertchanges(),
 				),
-				Action::UndoCommit => (
+				Action::UndoCommit(id) => (
 					strings::confirm_title_undo_commit(),
-					strings::confirm_msg_undo_commit(),
+					strings::confirm_msg_undo_commit(id),
 				),
 				Action::PushTags => (
 					strings::confirm_title_push_tags(),
@@ -538,6 +594,43 @@ mod tests {
 		buffer::Buffer,
 		widgets::{Clear, Widget},
 	};
+
+	#[test]
+	fn mouse_can_confirm_normal_actions_but_not_high_risk_actions() {
+		let env = Environment::test_env();
+		let mut popup = ConfirmPopup::new(&env);
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(100, 24),
+		)
+		.unwrap();
+		let click = |x, y| {
+			crate::ui::mouse_event(
+				MouseEventKind::Down(MouseButton::Left),
+				x,
+				y,
+			)
+		};
+		popup.open(Action::ForcePush("main".into(), false)).unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let (ok, _) = popup.buttons.get();
+		popup.event(&click(ok.x + 1, ok.y)).unwrap();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ConfirmedAction(Action::ForcePush(
+				_,
+				false
+			)))
+		));
+		popup.open(Action::ResetAll).unwrap();
+		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
+		let (ok, cancel) = popup.buttons.get();
+		assert!(ok.is_empty());
+		popup.event(&click(cancel.right() + 5, cancel.y)).unwrap();
+		assert!(popup.is_visible());
+		popup.event(&click(cancel.x, cancel.y)).unwrap();
+		assert!(!popup.is_visible());
+		assert!(env.queue.pop().is_none());
+	}
 
 	#[test]
 	fn confirm_distinguishes_severity_and_accepts_y_n() {

@@ -3,7 +3,10 @@
 use crate::{
 	asyncjob::{AsyncJob, RunParams},
 	error::Result,
-	sync::cred::BasicAuthCredential,
+	sync::cred::{
+		extract_username_password, need_username_password,
+		BasicAuthCredential,
+	},
 	sync::{
 		remotes::{get_default_remote, tags_missing_remote},
 		RepoPath,
@@ -63,21 +66,34 @@ impl AsyncJob for AsyncRemoteTagsJob {
 		&mut self,
 		_params: RunParams<Self::Notification, Self::Progress>,
 	) -> Result<Self::Notification> {
-		let state = self
-			.state
-			.lock()
-			.ok()
-			.and_then(|mut guard| guard.take());
+		let state =
+			self.state.lock().ok().and_then(|mut guard| guard.take());
 		let next_state = state.map(|state| match state {
 			JobState::Request(basic_credential) => {
-				let result = get_default_remote(&self.repo)
-					.and_then(|remote| {
+				// A credential helper may launch a process or wait for the user.
+				let basic_credential =
+					basic_credential.or_else(|| {
+						if need_username_password(&self.repo)
+							.unwrap_or(false)
+						{
+							extract_username_password(&self.repo)
+								.ok()
+								.filter(
+									BasicAuthCredential::is_complete,
+								)
+						} else {
+							None
+						}
+					});
+				let result = get_default_remote(&self.repo).and_then(
+					|remote| {
 						tags_missing_remote(
 							&self.repo,
 							&remote,
 							basic_credential,
 						)
-					});
+					},
+				);
 
 				JobState::Response(result)
 			}

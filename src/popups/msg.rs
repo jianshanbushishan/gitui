@@ -121,6 +121,7 @@ pub struct MsgPopup {
 	compact: bool,
 	is_error: bool,
 	error_category: ErrorCategory,
+	can_sync: std::rc::Rc<Cell<bool>>,
 	visible: bool,
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
@@ -281,8 +282,7 @@ impl Component for MsgPopup {
 				return Ok(EventState::Consumed);
 			}
 			if let Event::Key(e) = ev {
-				if self.is_error
-					&& self.error_category.supports_pull_recovery()
+				if self.can_recover_with_pull()
 					&& e.modifiers.is_empty()
 					&& e.code == KeyCode::Char('p')
 				{
@@ -363,6 +363,7 @@ impl MsgPopup {
 			compact: false,
 			is_error: false,
 			error_category: ErrorCategory::Generic,
+			can_sync: env.can_sync.clone(),
 			visible: false,
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
@@ -372,16 +373,17 @@ impl MsgPopup {
 		}
 	}
 
+	fn can_recover_with_pull(&self) -> bool {
+		self.is_error
+			&& self.can_sync.get()
+			&& self.error_category.supports_pull_recovery()
+	}
+
 	fn compact_close_hint(&self) -> String {
 		let exit =
 			self.key_config.get_hint(self.key_config.keys.exit_popup);
-		let pull_hint = if self.is_error
-			&& self.error_category.supports_pull_recovery()
-		{
-			format!(
-				"[p] {} · ",
-				tr("Pull Branch", "拉取远端更新")
-			)
+		let pull_hint = if self.can_recover_with_pull() {
+			format!("[p] {} · ", tr("Pull Branch", "拉取远端更新"))
 		} else {
 			String::new()
 		};
@@ -642,6 +644,11 @@ mod tests {
 			popup.error_category,
 			ErrorCategory::NonFastForward
 		);
+		assert!(!popup.compact_close_hint().contains("[p]"));
+		popup.event(&Event::Key(KeyCode::Char('p').into())).unwrap();
+		assert!(popup.is_visible());
+		assert!(env.queue.pop().is_none());
+		env.can_sync.set(true);
 		assert!(popup.compact_close_hint().contains("[p]"));
 
 		popup

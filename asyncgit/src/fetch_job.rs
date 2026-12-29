@@ -192,11 +192,17 @@ impl AsyncJob for AsyncFetchJob {
 							}
 						}
 					});
-					let result = fetch_all_with_progress(
-						&self.repo,
-						basic_credentials.as_ref(),
-						Some(&sender),
-					);
+					let result =
+						crate::sync::status::ensure_clean_for_sync(
+							&self.repo,
+						)
+						.and_then(|()| {
+							fetch_all_with_progress(
+								&self.repo,
+								basic_credentials.as_ref(),
+								Some(&sender),
+							)
+						});
 					drop(sender);
 					if handle.join().is_err() {
 						return JobState::Response(Err(

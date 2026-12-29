@@ -108,7 +108,8 @@ fn find_syntax(
 			return syn;
 		}
 		if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-			if let Some(syn) = SYNTAX_SET.find_syntax_by_extension(ext)
+			if let Some(syn) =
+				SYNTAX_SET.find_syntax_by_extension(ext)
 			{
 				return syn;
 			}
@@ -123,57 +124,61 @@ fn find_syntax(
 		}
 	}
 	if let Some(line) = first_line {
-		if let Some(syn) = SYNTAX_SET.find_syntax_by_first_line(line) {
+		if let Some(syn) = SYNTAX_SET.find_syntax_by_first_line(line)
+		{
 			return syn;
 		}
 	}
 	SYNTAX_SET.find_syntax_plain_text()
 }
 
-/// Synchronously syntax-highlight a slice of source lines in-process.
-/// Used by the native Diff model so Unified and Side-by-Side diffs render
-/// syntax-colored code without external subprocesses.
-pub fn highlight_lines_sync(
-	path: &Path,
-	lines: &[&str],
-	syntax_theme: &str,
-) -> Vec<Vec<(ratatui::style::Style, Range<usize>)>> {
-	if lines.is_empty() {
-		return Vec::new();
-	}
-	let first_line = lines.first().copied();
-	let syntax = find_syntax(path, first_line);
-	let theme = resolve_syntax_theme(syntax_theme);
-	let highlighter = Highlighter::new(&theme);
-	let mut parse_state = ParseState::new(syntax);
-	let mut highlight_state =
-		HighlightState::new(&highlighter, ScopeStack::new());
-
-	let mut out = Vec::with_capacity(lines.len());
-	for &line in lines {
-		if line.len() > MAX_SYNTAX_LINE_BYTES {
-			out.push(Vec::new());
-			continue;
+/// One continuous side of one diff hunk. Never feed patch headers or
+/// lines from the opposite version into this parser.
+pub struct DiffParser {
+	state: ParseState,
+	colors: HighlightState,
+}
+impl DiffParser {
+	pub fn new(
+		path: &Path,
+		first_line: &str,
+		highlighter: &Highlighter<'_>,
+	) -> Self {
+		Self {
+			state: ParseState::new(find_syntax(
+				path,
+				Some(first_line),
+			)),
+			colors: HighlightState::new(
+				highlighter,
+				ScopeStack::new(),
+			),
 		}
-		let spans =
-			parse_state.parse_line(line, &SYNTAX_SET).map_or_else(
-				|_| Vec::new(),
-				|ops| {
-					RangedHighlightIterator::new(
-						&mut highlight_state,
-						&ops[..],
-						line,
-						&highlighter,
-					)
-					.map(|(style, _, range)| {
-						(syntect_style_to_tui(&style), range)
-					})
-					.collect()
-				},
-			);
-		out.push(spans);
 	}
-	out
+	pub fn line(
+		&mut self,
+		line: &str,
+		highlighter: &Highlighter<'_>,
+	) -> Vec<(ratatui::style::Style, Range<usize>)> {
+		if line.len() > MAX_SYNTAX_LINE_BYTES {
+			return Vec::new();
+		}
+		self.state.parse_line(line, &SYNTAX_SET).map_or_else(
+			|_| Vec::new(),
+			|ops| {
+				RangedHighlightIterator::new(
+					&mut self.colors,
+					&ops,
+					line,
+					highlighter,
+				)
+				.map(|(style, _, range)| {
+					(syntect_style_to_tui(&style), range)
+				})
+				.collect()
+			},
+		)
+	}
 }
 
 pub struct AsyncProgressBuffer {
@@ -243,7 +248,8 @@ impl SyntaxText {
 
 			for (number, line) in text.lines().enumerate() {
 				if line.len() > MAX_SYNTAX_LINE_BYTES {
-					syntax_lines.push(SyntaxLine { items: Vec::new() });
+					syntax_lines
+						.push(SyntaxLine { items: Vec::new() });
 				} else {
 					let ops = state
 						.parse_line(line, &SYNTAX_SET)
@@ -386,13 +392,13 @@ impl SyntaxText {
 					if syntax_line.items.is_empty()
 						&& !line_content.is_empty()
 					{
-						line.spans.push(Span::raw(
-							line_content.to_owned(),
-						));
+						line.spans
+							.push(Span::raw(line_content.to_owned()));
 					} else {
 						for (style, range) in &syntax_line.items {
 							line.spans.push(Span::styled(
-								line_content[range.clone()].to_string(),
+								line_content[range.clone()]
+									.to_string(),
 								syntect_style_to_tui(style),
 							));
 						}
@@ -482,11 +488,13 @@ impl DirNode {
 				continue;
 			}
 			let is_last = idx == total;
-			let connector = if is_last { "└── " } else { "├── " };
+			let connector =
+				if is_last { "└── " } else { "├── " };
 			let child_count = child.dirs.len()
 				+ child.files.len()
 				+ child.descendant_count;
-			let suffix = if depth + 1 >= max_depth && child_count > 0 {
+			let suffix = if depth + 1 >= max_depth && child_count > 0
+			{
 				format!("/ ({child_count})")
 			} else {
 				"/".to_owned()
@@ -526,7 +534,8 @@ impl DirNode {
 				continue;
 			}
 			let is_last = idx == total;
-			let connector = if is_last { "└── " } else { "├── " };
+			let connector =
+				if is_last { "└── " } else { "├── " };
 			out.push(Line::from(vec![
 				Span::styled(
 					format!("{prefix}{connector}"),
@@ -547,9 +556,7 @@ pub fn format_dir_listing(
 	max_depth: u8,
 	theme: &crate::ui::style::Theme,
 ) -> Vec<Line<'static>> {
-	let norm_dir = dir
-		.trim_start_matches("./")
-		.trim_matches('/');
+	let norm_dir = dir.trim_start_matches("./").trim_matches('/');
 	let effective_depth = max_depth.max(1);
 	let mut root = DirNode::default();
 	let mut file_count = 0_usize;
@@ -576,10 +583,8 @@ pub fn format_dir_listing(
 	} else {
 		format!("{norm_dir}/ ({file_count})")
 	};
-	let mut lines = vec![Line::from(Span::styled(
-		header,
-		theme.title(true),
-	))];
+	let mut lines =
+		vec![Line::from(Span::styled(header, theme.title(true)))];
 	if file_count == 0 {
 		lines.push(Line::from(Span::styled(
 			crate::i18n::tr("(empty directory)", "（空目录）"),
@@ -742,7 +747,21 @@ mod tests {
 	}
 
 	#[test]
-	fn highlight_lines_sync_handles_rust_and_svg_as_xml() {
+	fn diff_parser_handles_rust_and_svg_as_xml() {
+		fn highlight_lines_sync(
+			path: &Path,
+			lines: &[&str],
+			syntax: &str,
+		) -> Vec<Vec<(ratatui::style::Style, Range<usize>)>> {
+			let theme = resolve_syntax_theme(syntax);
+			let highlighter = Highlighter::new(&theme);
+			let mut parser =
+				DiffParser::new(path, lines[0], &highlighter);
+			lines
+				.iter()
+				.map(|line| parser.line(line, &highlighter))
+				.collect()
+		}
 		let rs = highlight_lines_sync(
 			Path::new("demo.rs"),
 			&["fn main() { let x = 42; }"],

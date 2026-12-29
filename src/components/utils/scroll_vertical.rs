@@ -24,6 +24,10 @@ impl VerticalScroll {
 		self.top.get()
 	}
 
+	pub fn set_top(&self, position: usize) {
+		self.top.set(position);
+	}
+
 	pub fn reset(&self) {
 		self.top.set(0);
 	}
@@ -96,6 +100,8 @@ impl VerticalScroll {
 			selection,
 			selection_max,
 		);
+		let new_top =
+			new_top.min(selection_max.saturating_sub(visual_height));
 		self.top.set(new_top);
 
 		if visual_height == 0 {

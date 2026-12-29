@@ -23,10 +23,6 @@ use asyncgit::{
 	sync::{
 		self,
 		branch::{BranchDetails, LocalBranch, RemoteBranch},
-		cred::{
-			extract_username_password, need_username_password,
-			BasicAuthCredential,
-		},
 		get_branches_info, get_remote_url, get_remotes,
 		get_tags_with_metadata, BranchInfo, BranchType, CommitId,
 		CommitInfo, RepoPath, RepoPathRef, TagWithMetadata,
@@ -46,6 +42,7 @@ use ratatui::{
 use std::{
 	cell::{Cell, RefCell},
 	collections::HashSet,
+	rc::Rc,
 };
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
@@ -203,6 +200,8 @@ pub struct RefsTab {
 	visible: bool,
 	sub_tab: RefsSubTab,
 
+	can_sync: Rc<Cell<bool>>,
+
 	// Branch state
 	all_local: Vec<BranchInfo>,
 	local_branches: Vec<BranchInfo>,
@@ -217,7 +216,6 @@ pub struct RefsTab {
 	tags: Vec<TagWithMetadata>,
 	tags_sel: usize,
 	missing_remote_tags: Option<HashSet<String>>,
-	basic_credential: Option<BasicAuthCredential>,
 	async_remote_tags: AsyncSingleJob<AsyncRemoteTagsJob>,
 
 	// Remote state
@@ -266,6 +264,7 @@ impl RefsTab {
 			options: env.options.clone(),
 			split: SplitPane::new(SplitSlot::Log),
 			visible: false,
+			can_sync: env.can_sync.clone(),
 			sub_tab: RefsSubTab::Local,
 			all_local: Vec::new(),
 			local_branches: Vec::new(),
@@ -278,7 +277,6 @@ impl RefsTab {
 			tags: Vec::new(),
 			tags_sel: 0,
 			missing_remote_tags: None,
-			basic_credential: None,
 			async_remote_tags: AsyncSingleJob::new(
 				env.sender_git.clone(),
 			),
@@ -314,13 +312,23 @@ impl RefsTab {
 		matches!(self.sub_tab, RefsSubTab::Tags)
 	}
 
+	pub fn can_push_tags(&self) -> bool {
+		self.can_sync.get()
+			&& self.has_remotes
+			&& !self.all_tags.is_empty()
+			&& self
+				.missing_remote_tags
+				.as_ref()
+				.is_none_or(|tags| !tags.is_empty())
+	}
+
 	pub fn unpushed_tags_count(&self) -> usize {
 		self.missing_remote_tags.as_ref().map_or(0, HashSet::len)
 	}
 
 	pub fn any_work_pending(&self) -> bool {
 		self.load_job.is_pending()
-			|| self.async_remote_tags.is_pending()
+			|| (self.is_tags_subtab() && self.async_remote_tags.is_pending())
 			|| self.inspector_job.is_pending()
 	}
 
@@ -348,6 +356,16 @@ impl RefsTab {
 		self.has_remotes = job.has_remotes;
 		self.all_local = job.local;
 		self.all_remote = job.remote;
+		if self
+			.all_tags
+			.iter()
+			.map(|t| &t.name)
+			.ne(job.tags.iter().map(|t| &t.name))
+			|| self.remotes != job.remotes
+		{
+			self.missing_remote_tags = None;
+			self.remote_tags_requested = false;
+		}
 		self.all_tags = job.tags;
 		self.remotes = job.remotes;
 		if self.remotes.is_empty() {
@@ -358,10 +376,7 @@ impl RefsTab {
 		}
 		self.apply_filter();
 		self.request_inspector_for_selection();
-		if !self.remote_tags_requested && self.has_remotes {
-			self.remote_tags_requested = true;
-			self.refresh_remote_tags_async();
-		}
+		self.refresh_remote_tags_async();
 	}
 
 	#[cfg(test)]
@@ -403,24 +418,15 @@ impl RefsTab {
 	}
 
 	fn refresh_remote_tags_async(&mut self) {
-		if !self.has_remotes {
-			self.missing_remote_tags = None;
+		if !self.visible || !self.is_tags_subtab() || !self.has_remotes
+			|| self.remote_tags_requested || self.all_tags.is_empty()
+		{
 			return;
 		}
-		let cred = {
-			let repo = self.repo.borrow();
-			if need_username_password(&repo).unwrap_or(false) {
-				extract_username_password(&repo)
-					.ok()
-					.filter(BasicAuthCredential::is_complete)
-			} else {
-				None
-			}
-		};
-		self.basic_credential.clone_from(&cred);
+		self.remote_tags_requested = true;
 		self.async_remote_tags.spawn_io(AsyncRemoteTagsJob::new(
 			self.repo.borrow().clone(),
-			cred,
+			None,
 		));
 	}
 
@@ -468,6 +474,8 @@ impl RefsTab {
 			AsyncNotification::Git(
 				AsyncGitNotification::PushTags,
 			) => {
+				self.remote_tags_requested = false;
+				self.missing_remote_tags = None;
 				self.refresh_remote_tags_async();
 			}
 			AsyncNotification::Git(AsyncGitNotification::Push)
@@ -745,6 +753,7 @@ impl RefsTab {
 	fn switch_sub_tab(&mut self, next: RefsSubTab) {
 		if self.sub_tab != next {
 			self.sub_tab = next;
+			self.refresh_remote_tags_async();
 			self.scroll.reset();
 			self.request_inspector_for_selection();
 		}
@@ -802,7 +811,7 @@ impl RefsTab {
 			BranchType::Remote
 		};
 
-		if key_match(k, self.key_config.keys.enter) {
+		if key_match(k, self.key_config.keys.enter) && !is_head {
 			if let Some(branch) = self.selected_branch().cloned() {
 				self.queue.push(InternalEvent::RepoOperation(
 					RepoOperation::CheckoutBranch {
@@ -899,6 +908,7 @@ impl RefsTab {
 				return EventState::Consumed;
 			}
 		} else if key_match(k, self.key_config.keys.fetch)
+			&& self.can_sync.get()
 			&& self.has_remotes
 		{
 			self.queue.push(InternalEvent::FetchRemotes);
@@ -920,7 +930,9 @@ impl RefsTab {
 	}
 
 	fn handle_tag_key(&self, k: &KeyEvent) -> EventState {
-		if key_match(k, self.key_config.keys.enter) {
+		if key_match(k, self.key_config.keys.enter)
+			|| key_match(k, self.key_config.keys.select_tag)
+		{
 			if let Some(tag) = self.selected_tag() {
 				self.queue.push(
 					InternalEvent::SelectCommitInRevlog(
@@ -937,7 +949,7 @@ impl RefsTab {
 				return EventState::Consumed;
 			}
 		} else if key_match(k, self.key_config.keys.push)
-			&& self.has_remotes
+			&& self.can_push_tags()
 		{
 			self.queue
 				.push(InternalEvent::ConfirmAction(Action::PushTags));
@@ -967,6 +979,7 @@ impl RefsTab {
 
 	fn handle_remote_key(&self, k: &KeyEvent) -> EventState {
 		if key_match(k, self.key_config.keys.fetch)
+			&& self.can_sync.get()
 			&& !self.remotes.is_empty()
 		{
 			self.queue.push(InternalEvent::FetchRemotes);
@@ -1562,7 +1575,7 @@ impl RefsTab {
 					self.theme.commit_hash(false),
 				),
 				Span::styled(
-					format!(" {}", time_to_string(c.time, true)),
+					format!(" {}", time_to_string(c.time, false)),
 					self.theme.commit_time(false),
 				),
 				Span::styled(
@@ -1728,7 +1741,7 @@ impl Component for RefsTab {
 						strings::commands::fetch_remotes(
 							&self.key_config,
 						),
-						self.has_remotes,
+						self.can_sync.get() && self.has_remotes,
 						true,
 					)
 					.hidden(),
@@ -1753,7 +1766,7 @@ impl Component for RefsTab {
 				));
 				out.push(CommandInfo::new(
 					strings::commands::push_tags(&self.key_config),
-					self.has_remotes,
+					self.can_push_tags(),
 					true,
 				));
 				out.push(CommandInfo::new(
@@ -1770,7 +1783,7 @@ impl Component for RefsTab {
 					strings::commands::fetch_remotes(
 						&self.key_config,
 					),
-					has_sel,
+					self.can_sync.get() && has_sel,
 					true,
 				));
 				out.push(CommandInfo::new(
@@ -1957,6 +1970,63 @@ mod tests {
 	use super::*;
 	use crossterm::event::KeyModifiers;
 	use ratatui::{backend::TestBackend, Terminal};
+
+	#[test]
+	fn refs_sync_keys_follow_the_shared_status() {
+		let env = Environment::test_env();
+		let mut tab = RefsTab::new(&env);
+		tab.visible = true;
+		tab.has_remotes = true;
+		tab.remotes.push(("origin".into(), None));
+		env.can_sync.set(true);
+		assert!(!tab.can_push_tags());
+		tab.all_tags.push(TagWithMetadata {
+			name: "v1".into(),
+			author: String::new(),
+			time: 0,
+			message: String::new(),
+			commit_id: CommitId::default(),
+			annotation: None,
+		});
+		tab.missing_remote_tags = Some(HashSet::new());
+		assert!(!tab.can_push_tags());
+		tab.missing_remote_tags = None;
+		let keys = &env.key_config.keys;
+		for clean in [false, true, false] {
+			env.can_sync.set(clean);
+			for (subtab, key) in [
+				(RefsSubTab::Local, &keys.fetch),
+				(RefsSubTab::Remote, &keys.fetch),
+				(RefsSubTab::Remotes, &keys.fetch),
+				(RefsSubTab::Tags, &keys.push),
+			] {
+				tab.sub_tab = subtab;
+				tab.event(&Event::Key(KeyEvent::from(key))).unwrap();
+				assert_eq!(
+					env.queue.pop().is_some(),
+					clean,
+					"{subtab:?}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn recent_commits_show_full_timestamp() {
+		let mut tab = RefsTab::new(&Environment::test_env());
+		let time = 1_700_000_001;
+		tab.inspector_commits.push(CommitInfo {
+			id: CommitId::default(),
+			time,
+			author: "Alice".into(),
+			message: "initial".into(),
+		});
+
+		let mut lines = Vec::new();
+		tab.push_recent_commits_lines(&mut lines);
+		let row = lines.last().unwrap().to_string();
+		assert!(row.contains(&time_to_string(time, false)));
+	}
 
 	#[test]
 	fn refs_subtab_cycling_and_tag_live_annotation_render() {

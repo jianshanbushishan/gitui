@@ -15,11 +15,7 @@ use crate::{
 	AsyncAppNotification, AsyncNotification, SyntaxHighlightProgress,
 };
 use anyhow::Result;
-use asyncgit::{
-	asyncjob::AsyncSingleJob,
-	sync::{self, CommitId, RepoPathRef, TreeFile},
-	ProgressPercent,
-};
+use asyncgit::{asyncjob::AsyncSingleJob, sync, ProgressPercent};
 use crossterm::event::Event;
 use filetreelist::MoveSelection;
 use itertools::Either;
@@ -46,7 +42,6 @@ struct SearchMatch {
 }
 
 pub struct SyntaxTextComponent {
-	repo: RepoPathRef,
 	queue: Queue,
 	current_file: Option<(String, PreviewContent)>,
 	async_highlighting: AsyncSingleJob<AsyncSyntaxJob>,
@@ -101,7 +96,6 @@ impl SyntaxTextComponent {
 			focused: false,
 			key_config: env.key_config.clone(),
 			theme: env.theme.clone(),
-			repo: env.repo.clone(),
 			queue: env.queue.clone(),
 			search_query: String::new(),
 			search_matches: Vec::new(),
@@ -532,48 +526,7 @@ impl SyntaxTextComponent {
 		self.reset_search();
 	}
 
-	/// Load a file exactly as it exists in a commit tree.
-	pub fn load_commit_file(
-		&mut self,
-		path: String,
-		commit: CommitId,
-	) {
-		let result = {
-			let repo = self.repo.borrow();
-			sync::commit_file_bytes(&repo, commit, Path::new(&path))
-		};
-		match result {
-			Ok(bytes) => self.load_bytes(path, &bytes),
-			Err(error) => self.load_error(
-				path,
-				format!("error loading file: {error}"),
-			),
-		}
-	}
-
-	///
-	pub fn load_file(&mut self, path: String, item: &TreeFile) {
-		let already_loaded = self
-			.current_file
-			.as_ref()
-			.is_some_and(|(current_file, _)| current_file == &path);
-
-		if !already_loaded {
-			//TODO: fetch file content async as well
-			let result = {
-				let repo = self.repo.borrow();
-				sync::tree_file_bytes(&repo, item)
-			};
-			match result {
-				Ok(bytes) => self.load_bytes(path, &bytes),
-				Err(error) => self.load_error(
-					path,
-					format!("error loading file: {error}"),
-				),
-			}
-		}
-	}
-
+	#[cfg(test)]
 	fn load_bytes(&mut self, path: String, bytes: &[u8]) {
 		let content_hash = asyncgit::hash(bytes);
 		self.load_hashed_bytes(path, bytes, content_hash);
@@ -917,6 +870,7 @@ fn set_active_match_line(
 	}
 }
 
+#[cfg(test)]
 pub fn highlight_line_matches(
 	line: &mut ratatui::text::Line<'static>,
 	needle: &str,

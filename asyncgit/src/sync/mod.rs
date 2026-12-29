@@ -34,7 +34,6 @@ mod staging;
 mod stash;
 mod state;
 pub mod status;
-mod submodules;
 mod tags;
 mod tree;
 pub mod utils;
@@ -72,8 +71,9 @@ pub use config::{
 pub use diff::get_diff_commit;
 pub use git2::BranchType;
 pub use hooks::{
-	hooks_commit_msg, hooks_post_commit, hooks_pre_commit,
-	hooks_prepare_commit_msg, HookResult, PrepareCommitMsgSource,
+	has_prepare_commit_msg_hook, hooks_commit_msg, hooks_post_commit,
+	hooks_pre_commit, hooks_prepare_commit_msg, HookResult,
+	PrepareCommitMsgSource,
 };
 pub use hunks::{reset_hunk, stage_hunk, unstage_hunk};
 pub use ignore::add_to_ignore;
@@ -102,17 +102,13 @@ pub use repository::{RepoPath, RepoPathRef, ResolvedRepo};
 pub use reset::{reset_repo, reset_stage, reset_workdir};
 pub use reword::reword;
 pub use staging::{
-	discard_lines, stage_lines, stage_lines_untracked,
+	discard_lines, stage_lines, stage_lines_untracked, PairedEdit,
 };
 pub use stash::{
 	get_stashes, stash_apply, stash_drop, stash_pop, stash_save,
 };
 pub use state::{repo_state, RepoState};
 pub use status::is_workdir_clean;
-pub use submodules::{
-	get_submodules, submodule_parent_info, update_submodule,
-	SubmoduleInfo, SubmoduleParentInfo, SubmoduleStatus,
-};
 pub use tags::{
 	delete_tag, get_tags, get_tags_with_metadata, CommitTags, Tag,
 	TagWithMetadata, Tags,

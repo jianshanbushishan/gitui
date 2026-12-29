@@ -75,6 +75,18 @@ pub fn hooks_post_commit(repo_path: &RepoPath) -> Result<HookResult> {
 	Ok(git2_hooks::hooks_post_commit(&repo, None)?.into())
 }
 
+/// Check the same configured paths and executable bit as the hook runner.
+pub fn has_prepare_commit_msg_hook(
+	repo_path: &RepoPath,
+) -> Result<bool> {
+	let repo = repo(repo_path)?;
+	Ok(git2_hooks::hook_available(
+		&repo,
+		None,
+		git2_hooks::HOOK_PREPARE_COMMIT_MSG,
+	)?)
+}
+
 /// see `git2_hooks::hooks_prepare_commit_msg`
 pub fn hooks_prepare_commit_msg(
 	repo_path: &RepoPath,

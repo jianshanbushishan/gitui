@@ -15,6 +15,31 @@ use std::{
 	},
 };
 
+/// Header and remote availability resolved from one repository handle.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepoContext {
+	/// HEAD shorthand, absent on an unborn branch.
+	pub branch: Option<String>,
+	/// Current merge, rebase or revert state.
+	pub state: sync::RepoState,
+	/// Fetch-all can resolve an origin or unique remote.
+	pub has_fetch_remote: bool,
+}
+
+impl RepoContext {
+	/// Read local metadata without scanning the worktree or walking history.
+	pub fn read(path: &RepoPath) -> Result<Self> {
+		let repo = sync::repo(path)?;
+		Ok(Self {
+			branch: sync::branch::get_branch_name_repo(&repo).ok(),
+			state: repo.state().into(),
+			has_fetch_remote:
+				sync::remotes::get_default_remote_in_repo(&repo)
+					.is_ok(),
+		})
+	}
+}
+
 /// Staged and worktree status snapshots produced by one repository scan.
 #[derive(Default, Hash, Clone, PartialEq, Eq)]
 pub struct StatusPair {
@@ -22,6 +47,10 @@ pub struct StatusPair {
 	pub staged: Arc<[StatusItem]>,
 	/// Index/worktree changes.
 	pub workdir: Arc<[StatusItem]>,
+	/// No local changes (including hidden untracked files) or operation in progress.
+	pub can_sync: bool,
+	/// Staged or working changes that can be stashed, including hidden files.
+	pub can_stash: bool,
 }
 
 ///
@@ -101,10 +130,13 @@ fn store_status_pair_result(
 			if let Ok(mut guard) = last.lock() {
 				*guard = Some(result);
 			}
-			if let Ok(mut failures) = failures.lock() {
-				failures.current = None;
-			}
-			if changed {
+			// The UI skips unchanged notifications. Publish a recovery even
+			// when paths match so disabled remote commands can be restored.
+			let recovered =
+				failures.lock().is_ok_and(|mut failures| {
+					failures.current.take().is_some()
+				});
+			if changed || recovered {
 				StatusPairCompletion::Changed
 			} else {
 				StatusPairCompletion::Unchanged
@@ -180,12 +212,7 @@ impl AsyncStatusPair {
 		let repo = self.repo.clone();
 		let scanner = Arc::clone(&self.scanner);
 		self.fetch_with(config, move |config| {
-			scanner.lock()?.scan(&repo, config).map(
-				|(staged, workdir)| StatusPair {
-					staged: staged.into(),
-					workdir: workdir.into(),
-				},
-			)
+			scanner.lock()?.scan(&repo, config)
 		})
 	}
 
@@ -256,14 +283,15 @@ impl AsyncStatusPair {
 				// rerun, or fetch() already started a replacement worker.
 				let rerun = request_generation
 					.load(Ordering::Acquire)
-					!= generation && pending
-					.compare_exchange(
-						0,
-						1,
-						Ordering::AcqRel,
-						Ordering::Acquire,
-					)
-					.is_ok();
+					!= generation
+					&& pending
+						.compare_exchange(
+							0,
+							1,
+							Ordering::AcqRel,
+							Ordering::Acquire,
+						)
+						.is_ok();
 				let notification = match completion {
 					StatusPairCompletion::Changed => {
 						AsyncGitNotification::StatusPairChanged
@@ -418,6 +446,15 @@ mod tests {
 		assert!(error.starts_with("io error:low-level cause"));
 		assert!(error.contains("Caused by: low-level cause"));
 		assert!(!status.is_pending());
+
+		let previous = status.last().unwrap();
+		status
+			.fetch_with(None, move |_| Ok(previous.clone()))
+			.unwrap();
+		assert_eq!(
+			receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+			AsyncGitNotification::StatusPairChanged
+		);
 	}
 
 	#[test]

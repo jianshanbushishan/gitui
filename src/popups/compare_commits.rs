@@ -1,3 +1,4 @@
+use super::detail_mouse::DetailMouse;
 use crate::components::{
 	command_pump, event_pump, visibility_blocking, CommandBlocking,
 	CommandInfo, CommitDetailsComponent, Component, DiffComponent,
@@ -125,17 +126,38 @@ impl Component for CompareCommitsPopup {
 	fn event(&mut self, ev: &Event) -> Result<EventState> {
 		if self.is_visible() {
 			if let Event::Mouse(mouse) = ev {
-				if self
-					.split
-					.handle_mouse(
-						*mouse,
-						&self.options,
-						!self.diff.focused(),
-					)
-					.is_consumed()
-				{
-					return Ok(EventState::Consumed);
+				if self.details.files().has_popup() {
+					return self.details.event(ev);
 				}
+				let zoomed = self.diff.focused();
+				let action = DetailMouse::route(
+					&mut self.split,
+					&self.options,
+					*mouse,
+					zoomed,
+				);
+				match action {
+					DetailMouse::Done(state) => return Ok(state),
+					DetailMouse::Back => self.back(),
+					DetailMouse::ScrollPreview(down) => {
+						self.diff.scroll_mouse(down);
+					}
+					DetailMouse::Left => {
+						if self.details.handle_mouse(*mouse) {
+							self.focus_preview();
+						}
+					}
+					DetailMouse::Preview => {
+						if self.can_focus_diff() {
+							self.diff.click(
+								self.split.right_area(),
+								*mouse,
+							);
+							self.focus_preview();
+						}
+					}
+				}
+				return Ok(EventState::Consumed);
 			}
 
 			if event_pump(ev, self.components_mut().as_mut_slice())?
@@ -149,27 +171,16 @@ impl Component for CompareCommitsPopup {
 
 			if let Event::Key(e) = ev {
 				if key_match(e, self.key_config.keys.exit_popup) {
-					if self.diff.focused() {
-						self.details.focus(true);
-						self.diff.focus(false);
-					} else {
-						self.hide_stacked(false);
-					}
+					self.back();
 				} else if key_match(
 					e,
 					self.key_config.keys.move_right,
 				) && self.can_focus_diff()
 				{
-					self.details.focus(false);
-					self.diff.focus(true);
+					self.focus_preview();
 				} else if key_match(e, self.key_config.keys.move_left)
 				{
-					if self.diff.focused() {
-						self.details.focus(true);
-						self.diff.focus(false);
-					} else {
-						self.hide_stacked(false);
-					}
+					self.back();
 				} else if self.details.files().focused()
 					&& key_match(
 						e,
@@ -205,6 +216,8 @@ impl Component for CompareCommitsPopup {
 	}
 	fn hide(&mut self) {
 		self.visible = false;
+		let _ = self.git_diff.cancel();
+		self.diff.clear(false);
 		self.split.reset_interaction();
 	}
 	fn show(&mut self) -> Result<()> {
@@ -245,21 +258,26 @@ impl CompareCommitsPopup {
 		let compare_id = if let Some(compare_id) = open.compare_id {
 			compare_id
 		} else {
-			sync::get_head_tuple(&self.repo.borrow())?.id
+			sync::get_head(&self.repo.borrow())?
 		};
 		self.open_request = Some(InspectCommitOpen {
-			commit_id: open.commit_id,
 			compare_id: Some(compare_id),
-			tags: open.tags,
+			..open
 		});
 		self.show()?;
 
 		Ok(())
 	}
 
+	pub fn finish_details(&mut self) {
+		self.details.finish_loading();
+	}
+
 	///
 	pub fn any_work_pending(&self) -> bool {
-		self.git_diff.is_pending() || self.details.any_work_pending()
+		self.visible
+			&& (self.git_diff.is_pending()
+				|| self.details.any_work_pending())
 	}
 
 	///
@@ -323,9 +341,8 @@ impl CompareCommitsPopup {
 					if let Some(diff) =
 						self.git_diff.request_arc(diff_params)?
 					{
-						self.diff.update(
-							f.path, false, diff, diff_type,
-						);
+						self.diff
+							.update(f.path, false, diff, diff_type);
 					} else {
 						self.diff.clear(true);
 					}
@@ -333,6 +350,7 @@ impl CompareCommitsPopup {
 				}
 			}
 
+			self.git_diff.cancel()?;
 			self.diff.clear(false);
 		}
 
@@ -358,11 +376,10 @@ impl CompareCommitsPopup {
 	}
 
 	pub fn goto_line(&mut self, line: usize) {
-		self.diff
-			.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
+		self.diff.goto_line(u32::try_from(line).unwrap_or(u32::MAX));
 	}
 
-	pub fn refresh_theme(&mut self) {
+	pub fn refresh_theme(&self) {
 		self.diff.rebuild_model();
 	}
 
@@ -378,6 +395,22 @@ impl CompareCommitsPopup {
 
 	fn can_focus_diff(&self) -> bool {
 		self.details.files().selection_file().is_some()
+	}
+
+	fn focus_preview(&mut self) {
+		if !self.diff.focused() {
+			self.details.focus(false);
+			self.diff.focus(true);
+		}
+	}
+
+	fn back(&mut self) {
+		if self.diff.focused() {
+			self.details.focus(true);
+			self.diff.focus(false);
+		} else {
+			self.hide_stacked(false);
+		}
 	}
 
 	fn hide_stacked(&mut self, stack: bool) {

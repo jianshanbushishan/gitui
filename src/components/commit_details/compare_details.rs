@@ -13,9 +13,7 @@ use crate::{
 	ui::style::SharedTheme,
 };
 use anyhow::Result;
-use asyncgit::sync::{
-	self, commit_files::OldNew, CommitDetails, CommitId, RepoPathRef,
-};
+use asyncgit::sync::{commit_files::OldNew, CommitDetails};
 use crossterm::event::Event;
 use ratatui::{
 	layout::{Constraint, Direction, Layout, Rect},
@@ -24,7 +22,6 @@ use ratatui::{
 };
 
 pub struct CompareDetailsComponent {
-	repo: RepoPathRef,
 	data: Option<OldNew<CommitDetails>>,
 	theme: SharedTheme,
 	focused: bool,
@@ -37,25 +34,11 @@ impl CompareDetailsComponent {
 			data: None,
 			theme: env.theme.clone(),
 			focused,
-			repo: env.repo.clone(),
 		}
 	}
 
-	pub fn set_commits(&mut self, ids: Option<OldNew<CommitId>>) {
-		self.data = ids.and_then(|ids| {
-			let old = sync::get_commit_details(
-				&self.repo.borrow(),
-				ids.old,
-			)
-			.ok()?;
-			let new = sync::get_commit_details(
-				&self.repo.borrow(),
-				ids.new,
-			)
-			.ok()?;
-
-			Some(OldNew { old, new })
-		});
+	pub fn set_data(&mut self, data: Option<OldNew<CommitDetails>>) {
+		self.data = data;
 	}
 
 	fn get_commit_text(&self, data: &CommitDetails) -> Vec<Line<'_>> {

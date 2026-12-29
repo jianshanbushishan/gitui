@@ -1,10 +1,12 @@
 use crate::AsyncAppNotification;
 use anyhow::Result;
 use asyncgit::sync::{
-	self, lfs,
+	self,
+	diff::DiffOptions,
+	lfs,
 	status::{self, StatusType},
-	BranchInfo, CommitId, InteractiveRebasePlan, RepoPath, ResetType,
-	ShowUntrackedFilesConfig,
+	BranchInfo, BranchType, CommitId, InteractiveRebasePlan,
+	PairedEdit, RepoPath, ResetType, ShowUntrackedFilesConfig,
 };
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
@@ -18,7 +20,61 @@ use std::{
 
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Capture the exact file, selected range and diff settings at keypress.
+pub enum PatchEdit {
+	StageHunk(u64, DiffOptions),
+	UnstageHunk(u64, DiffOptions),
+	DiscardHunk(u64, DiffOptions),
+	StageLines(PairedEdit),
+	UnstageLines(PairedEdit),
+	DiscardLines(PairedEdit),
+}
+
+impl PatchEdit {
+	fn apply(
+		self,
+		repo: &RepoPath,
+		path: &str,
+	) -> asyncgit::Result<()> {
+		match self {
+			Self::StageHunk(hash, options) => {
+				sync::stage_hunk(repo, path, hash, Some(options))
+			}
+			Self::UnstageHunk(hash, options) => {
+				sync::unstage_hunk(repo, path, hash, Some(options))
+					.map(|_| ())
+			}
+			Self::DiscardHunk(hash, options) => {
+				sync::reset_hunk(repo, path, hash, Some(options))
+			}
+			Self::StageLines(edit) => edit.stage(repo, path),
+			Self::UnstageLines(edit) => edit.unstage(repo, path),
+			Self::DiscardLines(edit) => edit.discard(repo, path),
+		}
+	}
+}
+
 pub enum RepoOperation {
+	Patch(String, PatchEdit),
+	StashSave {
+		message: Option<String>,
+		include_untracked: bool,
+		keep_index: bool,
+	},
+	StashDrop(Vec<CommitId>),
+	StashPop(CommitId),
+	StashApply(CommitId),
+	MergeBranch(String, BranchType),
+	RebaseBranch(String, BranchType),
+	IntegratePull {
+		branch: String,
+		rebase: bool,
+	},
+	AbortPending,
+	AbortRebase,
+	ContinueRebase,
+	Revert(CommitId),
+	Undo(CommitId),
 	Stage {
 		path: PathBuf,
 		removed: bool,
@@ -56,6 +112,10 @@ pub enum RepoOperation {
 
 pub enum OperationOutcome {
 	Done,
+	ShowStatus,
+	StashSaved,
+	StashDropped,
+	StashPopped,
 	LastFileMoved,
 	CheckoutOptions(BranchInfo),
 	CheckoutDone {
@@ -86,6 +146,28 @@ pub fn literal_selection(path: String) -> String {
 impl RepoOperation {
 	pub const fn label(&self) -> &'static str {
 		match self {
+			Self::Patch(_, edit) => match edit {
+				PatchEdit::StageHunk(..)
+				| PatchEdit::StageLines(_) => "Staging changes",
+				PatchEdit::UnstageHunk(..)
+				| PatchEdit::UnstageLines(_) => "Unstaging changes",
+				PatchEdit::DiscardHunk(..)
+				| PatchEdit::DiscardLines(_) => "Discarding changes",
+			},
+			Self::StashSave { .. } => "Creating stash",
+			Self::StashDrop(_) => "Dropping stash",
+			Self::StashApply(_) => "Applying stash",
+			Self::StashPop(_) => "Popping stash",
+			Self::MergeBranch(..) => "Merging branch",
+			Self::RebaseBranch(..) => "Rebasing branch",
+			Self::IntegratePull { .. } => {
+				"Integrating upstream changes"
+			}
+			Self::AbortPending => "Aborting operation",
+			Self::AbortRebase => "Aborting rebase",
+			Self::ContinueRebase => "Continuing rebase",
+			Self::Undo(_) => "Undoing commit",
+			Self::Revert(_) => "Reverting commit",
 			Self::Stage { .. } | Self::StageAll { .. } => {
 				"Staging files"
 			}
@@ -101,7 +183,9 @@ impl RepoOperation {
 			Self::DownloadLfs(_) => "Downloading LFS objects",
 			Self::RestoreLfs(_) => "Restoring local LFS objects",
 			Self::TrackLfsPattern(_) => "Adding LFS tracking rule",
-			Self::UntrackLfsPattern(_) => "Removing LFS tracking rule",
+			Self::UntrackLfsPattern(_) => {
+				"Removing LFS tracking rule"
+			}
 			Self::PruneLfs => "Pruning Git LFS cache",
 		}
 	}
@@ -114,6 +198,79 @@ impl RepoOperation {
 		cancelled: &AtomicBool,
 	) -> Result<OperationOutcome> {
 		let last_file_moved = match self {
+			Self::Patch(path, edit) => {
+				edit.apply(repo, &path)?;
+				false
+			}
+			Self::StashSave {
+				message,
+				include_untracked,
+				keep_index,
+			} => {
+				sync::stash_save(
+					repo,
+					message.as_deref(),
+					include_untracked,
+					keep_index,
+				)?;
+				return Ok(OperationOutcome::StashSaved);
+			}
+			Self::StashDrop(ids) => {
+				for id in ids {
+					sync::stash_drop(repo, id)?;
+				}
+				return Ok(OperationOutcome::StashDropped);
+			}
+			Self::StashApply(id) => {
+				sync::stash_apply(repo, id, false)?;
+				return Ok(OperationOutcome::ShowStatus);
+			}
+			Self::StashPop(id) => {
+				sync::stash_pop(repo, id)?;
+				return Ok(OperationOutcome::StashPopped);
+			}
+			Self::MergeBranch(branch, kind) => {
+				sync::merge_branch(repo, &branch, kind)?;
+				return after_integration(repo);
+			}
+			Self::RebaseBranch(branch, kind) => {
+				sync::rebase_branch(repo, &branch, kind)?;
+				return after_integration(repo);
+			}
+			Self::IntegratePull { branch, rebase } => {
+				status::ensure_clean_for_sync(repo)?;
+				if rebase {
+					sync::merge_upstream_rebase(repo, &branch)?;
+				} else {
+					sync::merge_upstream_commit(repo, &branch)?;
+				}
+				return after_integration(repo);
+			}
+			Self::AbortPending => {
+				sync::abort_pending_state(repo)?;
+				false
+			}
+			Self::AbortRebase => {
+				sync::abort_pending_rebase(repo)?;
+				false
+			}
+			Self::ContinueRebase => {
+				sync::continue_pending_rebase(repo)?;
+				false
+			}
+			Self::Undo(id) => {
+				sync::utils::undo_commit_if_head(repo, id)?;
+				return Ok(OperationOutcome::ShowStatus);
+			}
+			Self::Revert(id) => {
+				return Ok(
+					if sync::utils::revert_if_available(repo, id)? {
+						OperationOutcome::ShowStatus
+					} else {
+						OperationOutcome::Cancelled
+					},
+				);
+			}
 			Self::Stage {
 				path,
 				removed,
@@ -198,10 +355,7 @@ impl RepoOperation {
 			}
 			Self::DownloadLfs(paths) => {
 				return download_lfs(
-					repo,
-					&paths,
-					progress,
-					cancelled,
+					repo, &paths, progress, cancelled,
 				);
 			}
 			Self::RestoreLfs(paths) => {
@@ -260,11 +414,7 @@ fn download_lfs(
 	cancelled: &AtomicBool,
 ) -> Result<OperationOutcome> {
 	lfs::download_paths_with_progress_cancellable(
-		repo,
-		None,
-		paths,
-		progress,
-		cancelled,
+		repo, None, paths, progress, cancelled,
 	)?;
 	Ok(OperationOutcome::LfsDone {
 		title: "LFS download complete",
@@ -279,10 +429,19 @@ fn download_lfs(
 	})
 }
 
+fn after_integration(repo: &RepoPath) -> Result<OperationOutcome> {
+	if sync::repo_state(repo)? == sync::RepoState::Clean {
+		Ok(OperationOutcome::Done)
+	} else {
+		Ok(OperationOutcome::ShowStatus)
+	}
+}
+
 fn finish_pull(
 	repo: &RepoPath,
 	branch: &str,
 ) -> Result<OperationOutcome> {
+	status::ensure_clean_for_sync(repo)?;
 	let incoming =
 		sync::branch_compare_upstream(repo, branch)?.behind;
 	if incoming == 0 {
@@ -323,8 +482,11 @@ impl PendingOperation {
 	) -> Result<Self> {
 		let id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
 		let label = operation.label();
-		let refresh_branch_compare =
-			matches!(operation, RepoOperation::FinishPull(_));
+		let refresh_branch_compare = matches!(
+			operation,
+			RepoOperation::FinishPull(_)
+				| RepoOperation::IntegratePull { .. }
+		);
 		let lfs_progress =
 			matches!(operation, RepoOperation::DownloadLfs(_)).then(
 				|| {
@@ -348,9 +510,8 @@ impl PendingOperation {
 					let Some(progress) = &worker_progress else {
 						return;
 					};
-					let mut progress = progress
-						.lock()
-						.unwrap_or_else(
+					let mut progress =
+						progress.lock().unwrap_or_else(
 							std::sync::PoisonError::into_inner,
 						);
 					if progress.value == value {
@@ -369,7 +530,9 @@ impl PendingOperation {
 						);
 					}
 				};
-				let result = if worker_cancelled.load(Ordering::Relaxed) {
+				let result = if worker_cancelled
+					.load(Ordering::Relaxed)
+				{
 					Ok(OperationOutcome::Cancelled)
 				} else {
 					let outcome = std::panic::catch_unwind(|| {
@@ -451,6 +614,95 @@ impl PendingOperation {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	fn run_operation(
+		path: &RepoPath,
+		op: RepoOperation,
+	) -> Result<OperationOutcome> {
+		let (sender, receiver) = bounded(1);
+		let pending =
+			PendingOperation::start(path.clone(), op, sender)?;
+		let notification = receiver
+			.recv_timeout(std::time::Duration::from_secs(10))?;
+		assert_eq!(
+			notification,
+			AsyncAppNotification::RepoOperation(pending.id)
+		);
+		pending.result()
+	}
+
+	#[test]
+	fn background_patch_and_stash_preserve_changes_and_recheck_pull(
+	) -> Result<()> {
+		let (dir, _repo) = git2_testing::repo_init();
+		let path = RepoPath::from(dir.path().to_path_buf());
+		let name = "edit.txt";
+		let file = dir.path().join(name);
+		std::fs::write(&file, "initial\n")?;
+		sync::stage_add_file(&path, std::path::Path::new(name))?;
+		sync::commit(&path, "add file")?;
+		std::fs::write(&file, "updated\n")?;
+		let dirty_pull = run_operation(
+			&path,
+			RepoOperation::IntegratePull {
+				branch: "main".into(),
+				rebase: false,
+			},
+		);
+		assert!(dirty_pull
+			.err()
+			.unwrap()
+			.to_string()
+			.contains("clean working tree"));
+		let hash = sync::diff::get_diff(&path, name, false, None)?
+			.hunks[0]
+			.header_hash;
+		run_operation(
+			&path,
+			RepoOperation::Patch(
+				name.into(),
+				PatchEdit::StageHunk(hash, DiffOptions::default()),
+			),
+		)?;
+		let (index, worktree) =
+			status::get_status_split(&path, None)?;
+		assert_eq!(index.len(), 1);
+		assert!(worktree.is_empty());
+		let hash = sync::diff::get_diff(&path, name, true, None)?
+			.hunks[0]
+			.header_hash;
+		run_operation(
+			&path,
+			RepoOperation::Patch(
+				name.into(),
+				PatchEdit::UnstageHunk(hash, DiffOptions::default()),
+			),
+		)?;
+		let (index, worktree) =
+			status::get_status_split(&path, None)?;
+		assert!(index.is_empty());
+		assert_eq!(worktree.len(), 1);
+		assert!(matches!(
+			run_operation(
+				&path,
+				RepoOperation::StashSave {
+					message: Some("async stash".to_owned()),
+					include_untracked: false,
+					keep_index: false,
+				}
+			)?,
+			OperationOutcome::StashSaved
+		));
+		assert_eq!(std::fs::read_to_string(&file)?, "initial\n");
+		let id = sync::get_stashes(&path)?[0];
+		assert!(matches!(
+			run_operation(&path, RepoOperation::StashPop(id))?,
+			OperationOutcome::StashPopped
+		));
+		assert_eq!(std::fs::read_to_string(&file)?, "updated\n");
+		assert!(sync::get_stashes(&path)?.is_empty());
+		Ok(())
+	}
 
 	#[test]
 	fn cancel_marks_pending_operation_cancelled() {

@@ -56,9 +56,6 @@ pub fn push_tags_states_done() -> &'static str {
 	tr("done", "完成")
 }
 
-pub fn popup_title_submodules() -> &'static str {
-	tr("Submodules", "子模块")
-}
 pub fn popup_title_fuzzy_find() -> &'static str {
 	tr("Fuzzy Finder", "模糊查找")
 }
@@ -117,7 +114,7 @@ pub fn tab_log(key_config: &SharedKeyConfig) -> String {
 pub fn tab_refs(key_config: &SharedKeyConfig) -> String {
 	format!(
 		"{} [{}]",
-		tr("Refs", "分支标签"),
+		tr("Refs", "分支"),
 		key_config.get_hint(key_config.keys.tab_refs)
 	)
 }
@@ -206,7 +203,7 @@ pub fn confirm_title_reset_all() -> String {
 	tr("Reset All", "丢弃全部未暂存变更").to_string()
 }
 pub fn confirm_title_undo_commit() -> String {
-	tr("Undo Last Commit", "撤销上次提交").to_string()
+	tr("Undo Last Commit", "撤销最近一次提交").to_string()
 }
 pub fn confirm_title_stashdrop(
 	_key_config: &SharedKeyConfig,
@@ -304,12 +301,14 @@ pub fn confirm_msg_reset_lines(lines: usize) -> String {
 		format!("Discard {lines} selected lines?")
 	}
 }
-pub fn confirm_msg_undo_commit() -> String {
-	tr(
-		"Undo the latest commit? Its changes will remain staged.",
-		"撤销最近一次提交？改动内容会保留在暂存区。",
-	)
-	.to_string()
+pub fn confirm_msg_undo_commit(id: &CommitId) -> String {
+	let short = id.get_short_string();
+	match current_language() {
+		UiLanguage::En => format!("Undo the latest commit {short}?"),
+		UiLanguage::Zh => {
+			format!("确定撤销最近一次提交 {short} 吗？")
+		}
+	}
 }
 pub fn confirm_msg_stashdrop(
 	_key_config: &SharedKeyConfig,
@@ -761,6 +760,17 @@ pub mod commands {
 			group_general(),
 		)
 	}
+	pub fn search_content(key_config: &SharedKeyConfig) -> CommandText {
+		cmd(
+			"Search content",
+			"搜索内容",
+			&key_config.get_hint(key_config.keys.file_find),
+			"search in the file preview",
+			"搜索文件预览中的内容",
+			group_general(),
+		)
+	}
+
 	pub fn search_next(key_config: &SharedKeyConfig) -> CommandText {
 		cmd(
 			"Next",
@@ -1338,18 +1348,6 @@ pub mod commands {
 			group_general(),
 		)
 	}
-	pub fn view_submodules(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Submodules",
-			"子模块",
-			&key_config.get_hint(key_config.keys.view_submodules),
-			"open submodule view",
-			"打开子模块列表",
-			group_general(),
-		)
-	}
 	pub fn update_remote_name(
 		key_config: &SharedKeyConfig,
 	) -> CommandText {
@@ -1422,43 +1420,15 @@ pub mod commands {
 			group_branches(),
 		)
 	}
-	pub fn open_submodule(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Open",
-			"打开",
-			&key_config.get_hint(key_config.keys.enter),
-			"open submodule",
-			"进入选中的子模块",
-			group_general(),
+	pub fn resolve_conflicts() -> CommandText {
+		CommandText::with_key(
+			tr("Resolve conflicts", "解决冲突"),
+			"R",
+			"open interactive merge/rebase conflict resolver",
+			group_changes(),
 		)
 	}
-	pub fn open_submodule_parent(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Open Parent",
-			"返回父仓库",
-			&key_config
-				.get_hint(key_config.keys.view_submodule_parent),
-			"open submodule parent repo",
-			"返回子模块的父仓库",
-			group_general(),
-		)
-	}
-	pub fn update_submodule(
-		key_config: &SharedKeyConfig,
-	) -> CommandText {
-		cmd(
-			"Update",
-			"更新",
-			&key_config.get_hint(key_config.keys.update_submodule),
-			"update submodule",
-			"更新选中的子模块",
-			group_general(),
-		)
-	}
+
 	pub fn continue_rebase(
 		key_config: &SharedKeyConfig,
 	) -> CommandText {
@@ -1502,16 +1472,6 @@ pub mod commands {
 			&key_config.get_hint(key_config.keys.toggle_workarea),
 			"focus/select unstaged area",
 			"切换焦点到未暂存区",
-			group_general(),
-		)
-	}
-	pub fn undo_commit(key_config: &SharedKeyConfig) -> CommandText {
-		cmd(
-			"Undo Commit",
-			"撤销提交",
-			&key_config.get_hint(key_config.keys.undo_commit),
-			"undo last commit",
-			"撤销最近一次提交",
 			group_general(),
 		)
 	}

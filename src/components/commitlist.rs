@@ -13,7 +13,7 @@ use crate::{
 };
 use anyhow::Result;
 use asyncgit::sync::{
-	self, BranchDetails, BranchInfo, CommitId, RepoPathRef, Tags,
+	BranchDetails, BranchInfo, CommitId, RepoPathRef, Tags,
 };
 use chrono::{DateTime, Local};
 use crossterm::event::Event;
@@ -32,7 +32,6 @@ use std::{
 use unicode_width::UnicodeWidthStr;
 
 const ELEMENTS_PER_LINE: usize = 9;
-const SLICE_SIZE: usize = 1200;
 
 ///
 pub struct CommitList {
@@ -46,7 +45,7 @@ pub struct CommitList {
 	filter: Option<Rc<IndexSet<CommitId>>>,
 	commits: IndexSet<CommitId>,
 	/// The marked commits.
-	/// `self.marked[].0` holds the commit index into `self.items.items` - used for ordering the list.
+	/// `self.marked[].0` holds the absolute index in the visible history.
 	/// `self.marked[].1` is the commit id of the marked commit.
 	marked: Vec<(usize, CommitId)>,
 	scroll_state: (Instant, f32),
@@ -56,6 +55,7 @@ pub struct CommitList {
 	highlight_positions: Vec<usize>,
 	current_size: Cell<Option<(u16, u16)>>,
 	area: Cell<Rect>,
+	clicks: crate::ui::DoubleClick,
 	scroll_top: Cell<usize>,
 	/// When set, the next draw centers the selection in the viewport
 	/// instead of just scrolling it into view. Used by highlight jumps
@@ -72,7 +72,7 @@ impl CommitList {
 	pub fn new(env: &Environment, title: &str) -> Self {
 		Self {
 			repo: env.repo.clone(),
-			items: ItemBatch::default(),
+			items: ItemBatch::new(env.sender_app.clone()),
 			marked: Vec::with_capacity(2),
 			selection: 0,
 			highlighted_selection: None,
@@ -87,6 +87,7 @@ impl CommitList {
 			highlight_positions: Vec::new(),
 			current_size: Cell::new(None),
 			area: Cell::new(Rect::default()),
+			clicks: crate::ui::DoubleClick::default(),
 			scroll_top: Cell::new(0),
 			center_next_scroll: Cell::new(false),
 			theme: env.theme.clone(),
@@ -110,6 +111,14 @@ impl CommitList {
 		self.commits.len()
 	}
 
+	pub const fn loading_rows(&self) -> bool {
+		self.items.loading()
+	}
+
+	pub fn finish_loading_rows(&mut self) {
+		self.items.finish_loading(&self.repo.borrow());
+	}
+
 	///
 	pub const fn tags(&self) -> Option<&Tags> {
 		self.tags.as_ref()
@@ -117,6 +126,7 @@ impl CommitList {
 
 	///
 	pub fn clear(&mut self) {
+		self.clicks.reset();
 		self.items.clear();
 		self.commits.clear();
 		self.all_commits.clear();
@@ -126,7 +136,6 @@ impl CommitList {
 	/// Start browsing a different history with no previous selection or marks.
 	pub fn reset_history(&mut self, title: String) {
 		self.clear();
-		self.items = ItemBatch::default();
 		self.title = title.into_boxed_str();
 		self.selection = 0;
 		self.highlights = None;
@@ -151,9 +160,9 @@ impl CommitList {
 
 	///
 	pub fn selected_entry(&self) -> Option<&LogEntry> {
-		self.items.iter().nth(
-			self.selection.saturating_sub(self.items.index_offset()),
-		)
+		let index =
+			self.selection.checked_sub(self.items.index_offset())?;
+		self.items.iter().nth(index)
 	}
 
 	///
@@ -177,14 +186,7 @@ impl CommitList {
 	/// Build string of marked or selected (if none are marked) commit ids
 	fn concat_selected_commit_ids(&self) -> Option<String> {
 		match self.marked.as_slice() {
-			[] => self
-				.items
-				.iter()
-				.nth(
-					self.selection
-						.saturating_sub(self.items.index_offset()),
-				)
-				.map(|e| e.id.to_string()),
+			[] => self.selected_entry().map(|e| e.id.to_string()),
 			marked => Some(
 				marked
 					.iter()
@@ -256,7 +258,7 @@ impl CommitList {
 			self.items.clear();
 			self.all_commits = commits;
 			self.rebuild_visible_commits();
-			self.fetch_commits(false);
+			self.fetch_commits();
 		}
 	}
 
@@ -273,12 +275,7 @@ impl CommitList {
 			self.rebuild_highlight_positions();
 		}
 
-		let selection = self.selection();
-		let selection_max = self.selection_max();
-
-		if self.needs_data(selection, selection_max) || new_commits {
-			self.fetch_commits(false);
-		}
+		self.fetch_commits();
 	}
 
 	fn rebuild_highlight_positions(&mut self) {
@@ -307,7 +304,7 @@ impl CommitList {
 		self.rebuild_visible_commits();
 		self.clear_marked();
 		self.items.clear();
-		self.fetch_commits(true);
+		self.fetch_commits();
 	}
 
 	fn rebuild_visible_commits(&mut self) {
@@ -349,7 +346,8 @@ impl CommitList {
 		self.rebuild_highlight_positions();
 		self.select_next_highlight();
 		self.set_highlighted_selection_index();
-		self.fetch_commits(true);
+		self.items.set_highlights(self.highlights.as_ref());
+		self.fetch_commits();
 	}
 
 	///
@@ -359,6 +357,7 @@ impl CommitList {
 		if let Some(index) = index {
 			self.selection = index;
 			self.set_highlighted_selection_index();
+			self.fetch_commits();
 			Ok(())
 		} else {
 			anyhow::bail!("Could not select commit. It might not be loaded yet or it might be on a different branch.");
@@ -396,10 +395,6 @@ impl CommitList {
 			});
 	}
 
-	const fn selection(&self) -> usize {
-		self.selection
-	}
-
 	/// will return view size or None before the first render
 	const fn current_size(&self) -> Option<(u16, u16)> {
 		self.current_size.get()
@@ -416,6 +411,7 @@ impl CommitList {
 	}
 
 	pub fn scroll_mouse(&mut self, down: bool) -> Result<bool> {
+		self.clicks.reset();
 		let mut changed = false;
 		for _ in 0..3 {
 			changed |= self.move_selection(if down {
@@ -427,28 +423,33 @@ impl CommitList {
 		Ok(changed)
 	}
 
-	/// Select the commit rendered at terminal `row` (for mouse clicks).
-	/// Returns `true` when the selection changed.
-	pub fn select_at_row(&mut self, row: u16) -> bool {
-		let area = self.area.get();
-		if area.height <= 2 || self.commits.is_empty() {
-			return false;
-		}
-		let inner_top = area.y.saturating_add(1);
-		let inner_bottom = area.bottom().saturating_sub(1);
-		if row < inner_top || row >= inner_bottom {
+	/// A double-click only opens an entry if the same rendered row
+	/// is still selected. Blank space and borders are never entries.
+	pub fn click(
+		&mut self,
+		mouse: crossterm::event::MouseEvent,
+	) -> bool {
+		let area =
+			self.area.get().inner(ratatui::layout::Margin::new(1, 1));
+		if !area.contains((mouse.column, mouse.row).into()) {
+			self.clicks.reset();
 			return false;
 		}
 		let relative =
-			self.scroll_top.get() + usize::from(row - inner_top);
-		let target = self.items.index_offset().saturating_add(relative);
-		if target >= self.commits.len() {
+			self.scroll_top.get() + usize::from(mouse.row - area.y);
+		let target =
+			self.items.index_offset().saturating_add(relative);
+		if target >= self.commits.len()
+			|| relative >= self.items.iter().len()
+		{
+			self.clicks.reset();
 			return false;
 		}
-		let changed = target != self.selection;
+		let double =
+			self.clicks.click(mouse) && target == self.selection;
 		self.selection = target;
 		self.set_highlighted_selection_index();
-		changed
+		double
 	}
 
 	fn move_selection(&mut self, scroll: ScrollType) -> Result<bool> {
@@ -548,6 +549,9 @@ impl CommitList {
 
 		self.selection = new_selection;
 		self.set_highlighted_selection_index();
+		if needs_update {
+			self.fetch_commits();
+		}
 
 		Ok(needs_update)
 	}
@@ -555,13 +559,10 @@ impl CommitList {
 	fn mark(&mut self) {
 		if let Some(e) = self.selected_entry() {
 			let id = e.id;
-			let selected = self
-				.selection
-				.saturating_sub(self.items.index_offset());
 			if self.is_marked(&id).unwrap_or_default() {
 				self.marked.retain(|marked| marked.1 != id);
 			} else {
-				self.marked.push((selected, id));
+				self.marked.push((self.selection, id));
 
 				self.marked.sort_unstable_by(|first, second| {
 					first.0.cmp(&second.0)
@@ -870,7 +871,7 @@ impl CommitList {
 		})
 	}
 
-	fn relative_selection(&self) -> usize {
+	const fn relative_selection(&self) -> usize {
 		self.selection.saturating_sub(self.items.index_offset())
 	}
 
@@ -922,58 +923,28 @@ impl CommitList {
 			})
 	}
 
-	fn needs_data(&self, idx: usize, idx_max: usize) -> bool {
-		self.items.needs_data(idx, idx_max)
-	}
-
-	// checks if first entry in items is the same commit as we expect
-	fn is_list_in_sync(&self) -> bool {
-		self.items
-			.index_offset_raw()
-			.and_then(|index| {
-				self.items
-					.iter()
-					.next()
-					.map(|item| item.id == self.commits[index])
-			})
-			.unwrap_or_default()
-	}
-
-	fn fetch_commits(&mut self, force: bool) {
-		let want_min =
-			self.selection().saturating_sub(SLICE_SIZE / 2);
-		let commits = self.commits.len();
-
-		let want_min = want_min.min(commits);
-
-		let index_in_sync = self
-			.items
-			.index_offset_raw()
-			.is_some_and(|index| want_min == index);
-
-		if !index_in_sync || !self.is_list_in_sync() || force {
-			let commits = sync::get_commits_info(
-				&self.repo.borrow(),
-				self.commits
-					.iter()
-					.skip(want_min)
-					.take(SLICE_SIZE)
-					.copied()
-					.collect_vec()
-					.as_slice(),
-				self.current_size()
-					.map_or(100u16, |size| size.0)
-					.into(),
-			);
-
-			if let Ok(commits) = commits {
-				self.items.set_items(
-					want_min,
-					commits,
-					self.highlights.as_ref(),
-				);
-			}
-		}
+	fn fetch_commits(&mut self) {
+		let (width, height) =
+			self.current_size().unwrap_or((100, 32));
+		let Some(range) = self.items.missing_range(
+			self.selection,
+			height.into(),
+			self.commits.len(),
+		) else {
+			return;
+		};
+		let ids =
+			self.commits[range.clone()].iter().copied().collect_vec();
+		// Keep the same absolute viewport when the batch shifts.
+		let top = self.items.index_offset() + self.scroll_top.get();
+		self.scroll_top.set(top.saturating_sub(range.start));
+		self.items.request(
+			&self.repo.borrow(),
+			range.start,
+			&ids,
+			width.into(),
+			self.highlights.as_ref(),
+		);
 	}
 }
 
@@ -1121,7 +1092,7 @@ impl Component for CommitList {
 				&self.key_config,
 				self.selected_entry_marked(),
 			),
-			true,
+			self.selected_entry().is_some(),
 			true,
 		));
 		CommandBlocking::PassingOn
@@ -1131,7 +1102,7 @@ impl Component for CommitList {
 #[cfg(test)]
 mod tests {
 	use crate::components::utils::string_width_align;
-	use asyncgit::sync::CommitInfo;
+	use asyncgit::sync::{self, CommitInfo};
 
 	use super::*;
 
@@ -1158,6 +1129,7 @@ mod tests {
 				scroll_state: (Instant::now(), 0.0),
 				current_size: Cell::default(),
 				area: Cell::default(),
+				clicks: crate::ui::DoubleClick::default(),
 				repo: RepoPathRef::new(sync::RepoPath::Path(
 					std::path::PathBuf::default(),
 				)),
@@ -1251,6 +1223,114 @@ mod tests {
 			selection: 4, // Randomly select one commit
 			..Default::default()
 		}
+	}
+
+	#[test]
+	fn navigation_keeps_selection_and_marks_across_batches() {
+		let (dir, repo) = git2_testing::repo_init();
+		let tree = repo.head().unwrap().peel_to_tree().unwrap();
+		let sig = repo.signature().unwrap();
+		let ids = (0..165)
+			.map(|i| {
+				let message = format!("entry {i}");
+				CommitId::from(
+					repo.commit(
+						None,
+						&sig,
+						&sig,
+						&message,
+						&tree,
+						&[],
+					)
+					.unwrap(),
+				)
+			})
+			.collect_vec();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_app = sender;
+		let finish = |list: &mut CommitList| {
+			while list.loading_rows() {
+				let event = receiver
+					.recv_timeout(std::time::Duration::from_secs(10))
+					.unwrap();
+				assert_eq!(
+					event,
+					crate::AsyncAppNotification::CommitRows
+				);
+				list.finish_loading_rows();
+			}
+		};
+		let mut list = CommitList::new(&env, "history");
+		list.current_size.set(Some((80, 28)));
+		list.set_commits(ids.iter().copied().collect());
+		assert_eq!(list.items.iter().len(), 128);
+
+		list.select_commit(ids[96]).unwrap();
+		list.scroll_top.set(69);
+		list.mark();
+		assert!(list.loading_rows());
+		assert_eq!(list.marked_commits(), vec![ids[96]]);
+		finish(&mut list);
+		assert_eq!(
+			list.selected_entry().unwrap().msg.as_ref(),
+			"entry 96"
+		);
+		list.move_selection_normal(ScrollType::Down).unwrap();
+		// Overlapping rows stay populated while the next page loads.
+		assert!(list.loading_rows());
+		assert_eq!(list.selected_entry().unwrap().id, ids[97]);
+		assert_eq!(
+			list.selected_entry().unwrap().msg.as_ref(),
+			"entry 97"
+		);
+		assert!(list.items.index_offset() > 0);
+		assert_eq!(
+			list.items.index_offset() + list.scroll_top.get(),
+			69
+		);
+
+		list.move_selection_normal(ScrollType::End).unwrap();
+		assert_eq!(list.selected_entry().unwrap().id, ids[164]);
+		list.mark();
+		assert_eq!(list.marked_commits(), vec![ids[96], ids[164]]);
+		list.select_commit(ids[0]).unwrap();
+		assert_eq!(list.selected_entry().unwrap().id, ids[0]);
+		finish(&mut list);
+		assert_eq!(
+			list.selected_entry().unwrap().msg.as_ref(),
+			"entry 0"
+		);
+	}
+
+	#[test]
+	fn click_uses_batch_offset_and_double_click_requires_a_visible_commit(
+	) {
+		use crossterm::event::{
+			KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+		};
+		let mut list = build_commit_list_with_some_commits();
+		list.commits = (0..22)
+			.map(|i| {
+				CommitId::from_str_unchecked(&format!("{i:040}"))
+					.unwrap()
+			})
+			.collect();
+		list.area.set(Rect::new(5, 3, 35, 12));
+		list.scroll_top.set(15);
+		let click = |row| MouseEvent {
+			kind: MouseEventKind::Down(MouseButton::Left),
+			row,
+			column: 8,
+			modifiers: KeyModifiers::NONE,
+		};
+		assert!(!list.click(click(5)));
+		assert_eq!(list.selection, 18);
+		assert!(list.click(click(5)));
+		assert!(!list.click(click(10)));
+		assert!(!list.click(click(10)));
+		assert_eq!(list.selection, 18);
 	}
 
 	/// Build a value for cl.marked based on indices into cl.items

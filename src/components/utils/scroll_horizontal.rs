@@ -22,6 +22,10 @@ impl HorizontalScroll {
 		self.right.get()
 	}
 
+	pub fn set_right(&self, position: usize) {
+		self.right.set(position);
+	}
+
 	pub fn reset(&self) {
 		self.right.set(0);
 	}
@@ -63,6 +67,8 @@ impl HorizontalScroll {
 			selection,
 			max_selection,
 		);
+		let new_right =
+			new_right.min(max_selection.saturating_sub(visual_width));
 		self.right.set(new_right);
 
 		if visual_width == 0 {

@@ -1,3 +1,6 @@
+mod loader;
+
+use self::loader::{LoadJob, LoadedTree, Request, Response};
 use super::{
 	utils::scroll_vertical::VerticalScroll, CommandBlocking,
 	CommandInfo, Component, DrawableComponent, EventState,
@@ -7,7 +10,7 @@ use crate::{
 	app::Environment,
 	keys::{key_match, SharedKeyConfig},
 	options::SharedOptions,
-	popups::{BlameFileOpen, CopyPathPopup, FileRevOpen},
+	popups::{BlameFileOpen, CopyPathPopup, CopySource, FileRevOpen},
 	queue::{InternalEvent, Queue, StackablePopupOpen},
 	strings::{self, order, symbol},
 	ui::{self, common_nav, style::SharedTheme},
@@ -17,23 +20,27 @@ use anyhow::Result;
 use asyncgit::{
 	asyncjob::AsyncSingleJob,
 	sync::{
-		get_commit_info, tree_file_content, utils::repo_work_dir,
-		CommitId, CommitInfo, RepoPathRef, TreeFile,
+		get_commit_info, utils::repo_work_dir, CommitId, CommitInfo,
+		RepoPathRef, TreeFile,
 	},
-	AsyncGitNotification, AsyncTreeFilesJob,
+	AsyncGitNotification,
 };
-use crossterm::event::{Event, MouseButton, MouseEventKind};
-use filetreelist::{FileTree, FileTreeItem};
+use crossterm::event::{
+	Event, MouseButton, MouseEvent, MouseEventKind,
+};
+use filetreelist::{FileTree, FileTreeItem, MoveSelection};
 use ratatui::{
-	layout::{Position, Rect},
+	layout::{Margin, Position, Rect},
 	text::Span,
 	widgets::{Block, BorderType, Borders},
 	Frame,
 };
-use std::{borrow::Cow, fmt::Write};
 use std::{
-	collections::BTreeSet,
+	borrow::Cow,
+	cell::Cell,
+	fmt::Write,
 	path::{Path, PathBuf},
+	sync::Arc,
 };
 use unicode_truncate::UnicodeTruncateStr;
 use unicode_width::UnicodeWidthStr;
@@ -51,16 +58,25 @@ enum TreeLoadState {
 	NoCommits,
 }
 
+#[derive(Default)]
+struct PendingPreview {
+	open_search: bool,
+	search_result: Option<(String, usize, Vec<usize>)>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub struct RevisionFilesComponent {
 	repo: RepoPathRef,
 	queue: Queue,
 	theme: SharedTheme,
 	//TODO: store TreeFiles in `tree`
-	files: Option<Vec<TreeFile>>,
+	files: Option<Arc<Vec<TreeFile>>>,
 	file_index: std::collections::HashMap<PathBuf, usize>,
 	load_state: TreeLoadState,
-	async_treefiles: AsyncSingleJob<AsyncTreeFilesJob>,
+	loader: AsyncSingleJob<LoadJob>,
+	load_generation: u64,
+	pending_preview: Option<PendingPreview>,
+	pending_line: Cell<Option<usize>>,
 	current_file: SyntaxTextComponent,
 	tree: FileTree,
 	scroll: VerticalScroll,
@@ -73,6 +89,7 @@ pub struct RevisionFilesComponent {
 	options: SharedOptions,
 	copy_path_popup: CopyPathPopup,
 	split: crate::ui::SplitPane,
+	double_click: ui::DoubleClick,
 }
 
 impl RevisionFilesComponent {
@@ -90,9 +107,10 @@ impl RevisionFilesComponent {
 			files: None,
 			file_index: std::collections::HashMap::new(),
 			load_state: TreeLoadState::Loading,
-			async_treefiles: AsyncSingleJob::new(
-				env.sender_git.clone(),
-			),
+			loader: AsyncSingleJob::new(env.sender_git.clone()),
+			load_generation: 0,
+			pending_preview: None,
+			pending_line: Cell::new(None),
 			revision: None,
 			requested_commit: None,
 			focus: Focus::Tree,
@@ -101,14 +119,11 @@ impl RevisionFilesComponent {
 			select_file,
 			visible: false,
 			options: env.options.clone(),
-			copy_path_popup: CopyPathPopup::new(
-				env.queue.clone(),
-				env.theme.clone(),
-				env.key_config.clone(),
-			),
+			copy_path_popup: CopyPathPopup::new(env),
 			split: crate::ui::SplitPane::new(
 				crate::ui::SplitSlot::Detail,
 			),
+			double_click: ui::DoubleClick::default(),
 		}
 	}
 
@@ -120,10 +135,11 @@ impl RevisionFilesComponent {
 			self.revision.as_ref().is_some_and(|c| c.id == commit);
 
 		if !same_id {
+			self.double_click.reset();
 			self.files = None;
 			self.file_index.clear();
 			self.tree = FileTree::default();
-			self.current_file.clear();
+			self.clear_preview();
 			self.revision = None;
 			self.requested_commit = Some(commit);
 			let revision =
@@ -152,7 +168,7 @@ impl RevisionFilesComponent {
 		self.files = None;
 		self.file_index.clear();
 		self.tree = FileTree::default();
-		self.current_file.clear();
+		self.clear_preview();
 		self.load_state = TreeLoadState::NoCommits;
 	}
 
@@ -163,7 +179,7 @@ impl RevisionFilesComponent {
 		self.files = None;
 		self.file_index.clear();
 		self.tree = FileTree::default();
-		self.current_file.clear();
+		self.clear_preview();
 		self.load_state = TreeLoadState::Failed(format!(
 			"Unable to read HEAD: {error}"
 		));
@@ -175,6 +191,38 @@ impl RevisionFilesComponent {
 			self.load_state,
 			TreeLoadState::Failed(_) | TreeLoadState::NoCommits
 		)
+	}
+
+	pub fn has_popup(&self) -> bool {
+		self.copy_path_popup.is_visible()
+	}
+
+	const fn tree_inner(&self) -> Rect {
+		self.split.left_area().inner(Margin::new(1, 1))
+	}
+
+	/// Both the HEAD tab and historical revisions show a one-row retry hint.
+	pub fn retry_requested(&self, event: &Event) -> bool {
+		if !self.can_retry() || self.has_popup() {
+			return false;
+		}
+		match event {
+			Event::Key(key) => {
+				key_match(key, self.key_config.keys.enter)
+			}
+			Event::Mouse(mouse)
+				if mouse.kind
+					== MouseEventKind::Down(MouseButton::Left) =>
+			{
+				let inner = self.tree_inner();
+				mouse.row == inner.y
+					&& inner.contains(Position::new(
+						mouse.column,
+						mouse.row,
+					))
+			}
+			_ => false,
+		}
 	}
 
 	/// Retry loading the selected revision, if one exists.
@@ -206,46 +254,56 @@ impl RevisionFilesComponent {
 	}
 
 	fn refresh_files(&mut self) {
-		if let Some(last) = self.async_treefiles.take_last() {
-			if let Some(result) = last.result() {
-				if self
-					.revision
-					.as_ref()
-					.is_some_and(|commit| commit.id == result.commit)
-				{
-					self.apply_tree_result(result.result);
-				} else if let Some(rev) = &self.revision {
-					self.request_files(rev.id);
-				}
+		let Some(job) = self.loader.take_last() else {
+			return;
+		};
+		// A running job may finish after navigation, a retry, or a theme
+		// change. The latest request is already in the queue in that case.
+		if job.generation != self.load_generation {
+			return;
+		}
+		match job.result() {
+			Some(Response::Tree(result)) => {
+				self.apply_tree_result(result);
+				return;
+			}
+			Some(Response::File(Ok((bytes, hash)))) => {
+				self.current_file
+					.load_hashed_bytes(job.path, &bytes, hash);
+			}
+			Some(Response::File(Err(error))) => {
+				self.current_file.load_error(
+					job.path,
+					format!("error loading file: {error}"),
+				);
+			}
+			Some(Response::Directory(text)) => {
+				self.current_file.load_text(job.path, text);
+			}
+			None => return,
+		}
+		if let Some(pending) = self.pending_preview.take() {
+			if let Some((query, line, matches)) =
+				pending.search_result
+			{
+				self.current_file
+					.set_search_result(&query, line, &matches);
+			}
+			if pending.open_search
+				&& self.visible
+				&& matches!(self.focus, Focus::File)
+			{
+				self.current_file.start_search();
 			}
 		}
 	}
 
-	fn apply_tree_result(
-		&mut self,
-		result: asyncgit::Result<Vec<TreeFile>>,
-	) {
-		let result: Result<(FileTree, Vec<TreeFile>)> =
-			result.map_err(Into::into).and_then(|files| {
-				let filenames: Vec<&Path> = files
-					.iter()
-					.map(|file| file.path.as_path())
-					.collect();
-				let mut tree =
-					FileTree::new(&filenames, &BTreeSet::new())?;
-				tree.collapse_but_root();
-				Ok((tree, files))
-			});
-
+	fn apply_tree_result(&mut self, result: Result<LoadedTree>) {
 		match result {
-			Ok((tree, files)) => {
-				self.file_index = files
-					.iter()
-					.enumerate()
-					.map(|(idx, f)| (f.path.clone(), idx))
-					.collect();
-				self.tree = tree;
-				self.files = Some(files);
+			Ok(loaded) => {
+				self.file_index = loaded.index;
+				self.tree = loaded.tree;
+				self.files = Some(loaded.files);
 				self.load_state = TreeLoadState::Ready;
 				if let Some(file) = self.select_file.take() {
 					self.find_file(file.as_path());
@@ -255,7 +313,7 @@ impl RevisionFilesComponent {
 				self.files = None;
 				self.file_index.clear();
 				self.tree = FileTree::default();
-				self.current_file.clear();
+				self.clear_preview();
 				self.load_state = TreeLoadState::Failed(format!(
 					"Unable to load files: {error}"
 				));
@@ -266,7 +324,7 @@ impl RevisionFilesComponent {
 	///
 	pub fn any_work_pending(&self) -> bool {
 		self.current_file.any_work_pending()
-			|| self.async_treefiles.is_pending()
+			|| self.loader.is_pending()
 	}
 
 	fn tree_item_to_span<'a>(
@@ -353,6 +411,21 @@ impl RevisionFilesComponent {
 		line: usize,
 		matching_lines: &[usize],
 	) {
+		if let Some(pending) = &mut self.pending_preview {
+			pending.search_result = Some((
+				query.to_owned(),
+				line,
+				matching_lines.to_vec(),
+			));
+			self.pending_line.set(
+				matching_lines
+					.iter()
+					.find(|&&m| m >= line)
+					.or_else(|| matching_lines.first())
+					.map(|m| m.saturating_add(1)),
+			);
+			return;
+		}
 		self.current_file.set_search_result(
 			query,
 			line,
@@ -361,7 +434,11 @@ impl RevisionFilesComponent {
 	}
 
 	pub fn goto_line(&self, line: usize) {
-		self.current_file.goto_line(line);
+		if self.pending_preview.is_some() {
+			self.pending_line.set(Some(line));
+		} else {
+			self.current_file.goto_line(line);
+		}
 	}
 
 	pub fn refresh_theme(&mut self) {
@@ -421,7 +498,15 @@ impl RevisionFilesComponent {
 					},
 				);
 
-			let content = self.read_selected_file_content();
+			let content =
+				self.tree.selected_file().and_then(|item| {
+					let file =
+						self.lookup_tree_file(item.full_path())?;
+					Some(CopySource::Revision(
+						self.repo.borrow().clone(),
+						file.clone(),
+					))
+				});
 
 			if self
 				.copy_path_popup
@@ -437,23 +522,31 @@ impl RevisionFilesComponent {
 
 	fn lookup_tree_file(&self, path: &Path) -> Option<&TreeFile> {
 		let files = self.files.as_ref()?;
-		if let Some(&idx) = self.file_index.get(path) {
-			return files.get(idx);
-		}
-		files.iter().find(|f| f.path == path)
+		files.get(*self.file_index.get(path)?)
 	}
 
-	fn read_selected_file_content(&self) -> Option<String> {
-		self.tree.selected_file()?;
+	fn clear_preview(&mut self) {
+		self.load_generation = self.load_generation.wrapping_add(1);
+		self.loader.cancel();
+		self.pending_preview = None;
+		self.pending_line.set(None);
+		self.current_file.clear();
+	}
 
-		let file = self.selected_file_path_with_prefix()?;
-		let path = Path::new(&file);
-		let tree_file = self.lookup_tree_file(path)?;
-		tree_file_content(&self.repo.borrow(), tree_file).ok()
+	fn request_preview(&mut self, path: String, request: Request) {
+		self.load_generation = self.load_generation.wrapping_add(1);
+		self.current_file.clear();
+		self.pending_preview.get_or_insert_default();
+		self.loader.spawn(LoadJob::new(
+			self.load_generation,
+			path,
+			request,
+		));
 	}
 
 	fn selection_changed(&mut self) {
-		//TODO: retrieve TreeFile from tree datastructure
+		self.pending_preview = None;
+		self.pending_line.set(None);
 		if let Some(file) = self.selected_file_path_with_prefix() {
 			if self.files.is_some() {
 				let path = Path::new(&file);
@@ -461,13 +554,14 @@ impl RevisionFilesComponent {
 					self.lookup_tree_file(path).cloned()
 				{
 					if let Ok(path) = path.strip_prefix("./") {
-						return self.current_file.load_file(
+						let repo = self.repo.borrow().clone();
+						return self.request_preview(
 							path.to_string_lossy().to_string(),
-							&item,
+							Request::File(repo, item),
 						);
 					}
 				}
-				self.current_file.clear();
+				self.clear_preview();
 			}
 		} else if self.tree.selected_item().is_some() {
 			// No selected file but a selected item => the focus is on a
@@ -475,7 +569,7 @@ impl RevisionFilesComponent {
 			// previous file's content on screen.
 			self.load_directory_listing();
 		} else {
-			self.current_file.clear();
+			self.clear_preview();
 		}
 	}
 
@@ -483,28 +577,20 @@ impl RevisionFilesComponent {
 	/// loaded `TreeFile` list (no external `eza`/`ls` subprocesses).
 	fn load_directory_listing(&mut self) {
 		let Some(dir) = self.selected_item_path() else {
-			self.current_file.clear();
+			self.clear_preview();
 			return;
 		};
 		let Some(files) = self.files.as_ref() else {
-			self.current_file.clear();
+			self.clear_preview();
 			return;
 		};
 
-		let paths: Vec<&Path> =
-			files.iter().map(|f| f.path.as_path()).collect();
-		let lines = self.theme.with(|theme| {
-			ui::format_dir_listing(
-				&paths,
-				&dir,
-				self.options.borrow().preview_tree_depth(),
-				theme,
-			)
-		});
-		self.current_file.load_text(
-			dir.clone(),
-			ui::SyntaxText::from_lines(lines, PathBuf::from(dir)),
+		let request = Request::Directory(
+			Arc::clone(files),
+			self.options.borrow().preview_tree_depth(),
+			self.theme.with(Clone::clone),
 		);
+		self.request_preview(dir, request);
 	}
 
 	fn draw_tree(&self, f: &mut Frame, area: Rect) -> Result<()> {
@@ -624,11 +710,102 @@ impl RevisionFilesComponent {
 		Ok(title)
 	}
 
-	fn request_files(&self, commit: CommitId) {
-		self.async_treefiles.spawn(AsyncTreeFilesJob::new(
-			self.repo.borrow().clone(),
-			commit,
+	fn request_files(&mut self, commit: CommitId) {
+		self.load_generation = self.load_generation.wrapping_add(1);
+		self.loader.spawn(LoadJob::new(
+			self.load_generation,
+			String::new(),
+			Request::Tree(self.repo.borrow().clone(), commit),
 		));
+	}
+
+	fn set_focus(&mut self, focus: Focus) {
+		self.current_file.focus(matches!(focus, Focus::File));
+		self.focus = focus;
+	}
+
+	fn click_tree(&mut self, mouse: MouseEvent) {
+		let inner = self.tree_inner();
+		if !inner.contains(Position::new(mouse.column, mouse.row)) {
+			self.double_click.reset();
+			return;
+		}
+		let index =
+			self.scroll.get_top() + usize::from(mouse.row - inner.y);
+		let Some((item, _)) = self.tree.iterate(index, 1).next()
+		else {
+			self.double_click.reset();
+			return;
+		};
+		let is_directory = item.kind().is_path();
+		let collapsed = item.kind().is_path_collapsed();
+		let arrow = mouse.column - inner.x
+			== u16::from(item.info().indent()) * 2;
+		let double = self.double_click.click(mouse);
+		let changed = self.tree.select_visual_index(index);
+		// Toggle the arrow on the first click and the label on the second.
+		let toggle = is_directory && arrow != double;
+		if toggle {
+			self.tree.move_selection(if collapsed {
+				MoveSelection::Right
+			} else {
+				MoveSelection::Left
+			});
+		} else if !is_directory && double {
+			self.set_focus(Focus::File);
+		}
+		if changed || toggle {
+			self.selection_changed();
+		}
+	}
+
+	fn handle_mouse(&mut self, mouse: MouseEvent) -> EventState {
+		let pos = Position::new(mouse.column, mouse.row);
+		let tree = self.split.left_area().contains(pos);
+		let preview = self.split.right_area().contains(pos);
+		let split_visible = !(self.split.is_zoomed()
+			&& matches!(self.focus, Focus::File));
+		if self
+			.split
+			.handle_mouse(mouse, &self.options, split_visible)
+			.is_consumed()
+		{
+			if matches!(mouse.kind, MouseEventKind::Down(_)) {
+				self.double_click.reset();
+			}
+			return EventState::Consumed;
+		}
+		match mouse.kind {
+			MouseEventKind::Down(MouseButton::Left) if tree => {
+				self.set_focus(Focus::Tree);
+				self.click_tree(mouse);
+			}
+			MouseEventKind::Down(MouseButton::Left) if preview => {
+				self.set_focus(Focus::File);
+				if self.double_click.click(mouse) {
+					self.split.toggle_zoom();
+				}
+			}
+			MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+				self.double_click.reset();
+				let down = mouse.kind == MouseEventKind::ScrollDown;
+				if preview {
+					self.current_file.scroll_mouse(down);
+				} else if tree {
+					if self.tree.move_selection(if down {
+						MoveSelection::Down
+					} else {
+						MoveSelection::Up
+					}) {
+						self.selection_changed();
+					}
+				} else {
+					return EventState::NotConsumed;
+				}
+			}
+			_ => return EventState::NotConsumed,
+		}
+		EventState::Consumed
 	}
 }
 
@@ -637,17 +814,28 @@ impl DrawableComponent for RevisionFilesComponent {
 		if self.is_visible() {
 			let zoomed = self.split.is_zoomed()
 				&& matches!(self.focus, Focus::File);
-			let (tree_rect, preview_rect) = self.split.split(
-				area,
-				&self.options,
-				true,
-				zoomed,
-			);
-			if zoomed {
-				self.current_file.draw(f, preview_rect)?;
-			} else {
+			let (tree_rect, preview_rect) =
+				self.split.split(area, &self.options, true, zoomed);
+			if !zoomed {
 				self.draw_tree(f, tree_rect)?;
+			}
+			self.current_file.draw(f, preview_rect)?;
+			// The paragraph only knows the new file's scroll bounds
+			// after its first layout.
+			if let Some(line) = self
+				.pending_line
+				.get()
+				.filter(|_| self.pending_preview.is_none())
+			{
+				self.pending_line.set(None);
+				self.current_file.goto_line(line);
+				f.render_widget(
+					ratatui::widgets::Clear,
+					preview_rect,
+				);
 				self.current_file.draw(f, preview_rect)?;
+			}
+			if !zoomed {
 				self.split.draw_handle(
 					f.buffer_mut(),
 					&self.options,
@@ -672,7 +860,23 @@ impl Component for RevisionFilesComponent {
 			return CommandBlocking::PassingOn;
 		}
 
+		if self.copy_path_popup.is_visible() {
+			return self.copy_path_popup.commands(out, force_all);
+		}
 		let is_tree_focused = matches!(self.focus, Focus::Tree);
+		if is_tree_focused {
+			out.push(CommandInfo::new(
+				strings::commands::find_file(&self.key_config),
+				!self.tree.is_empty(),
+				true,
+			));
+		} else {
+			out.push(CommandInfo::new(
+				strings::commands::search_content(&self.key_config),
+				self.tree.selected_file().is_some(),
+				true,
+			));
+		}
 
 		if self.can_retry() {
 			out.push(CommandInfo::new(
@@ -751,10 +955,6 @@ impl Component for RevisionFilesComponent {
 			}
 		}
 
-		if self.copy_path_popup.is_visible() {
-			return self.copy_path_popup.commands(out, force_all);
-		}
-
 		CommandBlocking::PassingOn
 	}
 
@@ -771,98 +971,22 @@ impl Component for RevisionFilesComponent {
 			return Ok(EventState::NotConsumed);
 		}
 
+		if self.retry_requested(event) {
+			self.double_click.reset();
+			self.retry_files()?;
+			return Ok(EventState::Consumed);
+		}
 		if let Event::Mouse(mouse) = event {
-			let pos = Position::new(mouse.column, mouse.row);
-			let tree_area = self.split.left_area();
-			let preview_area = self.split.right_area();
-			let split_visible = !(self.split.is_zoomed()
-				&& matches!(self.focus, Focus::File));
-			if self
-				.split
-				.handle_mouse(*mouse, &self.options, split_visible)
-				.is_consumed()
-			{
-				return Ok(EventState::Consumed);
-			}
-			match mouse.kind {
-				MouseEventKind::Down(MouseButton::Left) => {
-					if tree_area.contains(pos) {
-						self.focus = Focus::Tree;
-						self.current_file.focus(false);
-						self.focus(true);
-						if tree_area.height > 2
-							&& mouse.row > tree_area.y
-							&& mouse.row
-								< tree_area.bottom().saturating_sub(1)
-						{
-							let target_visual = self.scroll.get_top()
-								+ usize::from(
-									mouse.row - (tree_area.y + 1),
-								);
-							if self
-								.tree
-								.select_visual_index(target_visual)
-							{
-								self.selection_changed();
-							}
-						}
-						return Ok(EventState::Consumed);
-					}
-					if preview_area.contains(pos) {
-						self.focus = Focus::File;
-						self.current_file.focus(true);
-						self.focus(true);
-						return Ok(EventState::Consumed);
-					}
-				}
-				MouseEventKind::ScrollDown
-				| MouseEventKind::ScrollUp => {
-					let down = matches!(
-						mouse.kind,
-						MouseEventKind::ScrollDown
-					);
-					if preview_area.contains(pos) {
-						self.current_file.scroll_mouse(down);
-					} else if tree_area.contains(pos) {
-						let dir = if down {
-							filetreelist::MoveSelection::Down
-						} else {
-							filetreelist::MoveSelection::Up
-						};
-						if self.tree.move_selection(dir) {
-							self.selection_changed();
-						}
-					} else {
-						match self.focus {
-							Focus::Tree => {
-								let dir = if down {
-									filetreelist::MoveSelection::Down
-								} else {
-									filetreelist::MoveSelection::Up
-								};
-								if self.tree.move_selection(dir) {
-									self.selection_changed();
-								}
-							}
-							Focus::File => {
-								self.current_file.scroll_mouse(down);
-							}
-						}
-					}
-					return Ok(EventState::Consumed);
-				}
-				_ => {}
-			}
+			return Ok(self.handle_mouse(*mouse));
 		}
 
+		self.double_click.reset();
 		if let Event::Key(key) = event {
 			let is_tree_focused = matches!(self.focus, Focus::Tree);
 			if key_match(key, self.key_config.keys.pane_zoom) {
 				if is_tree_focused {
 					if self.tree.selected_file().is_some() {
-						self.focus = Focus::File;
-						self.current_file.focus(true);
-						self.focus(true);
+						self.set_focus(Focus::File);
 						self.split.set_zoomed(true);
 						return Ok(EventState::Consumed);
 					}
@@ -871,12 +995,7 @@ impl Component for RevisionFilesComponent {
 					return Ok(EventState::Consumed);
 				}
 			}
-			if self.can_retry()
-				&& key_match(key, self.key_config.keys.enter)
-			{
-				self.retry_files()?;
-				return Ok(EventState::Consumed);
-			} else if is_tree_focused
+			if is_tree_focused
 				&& tree_nav(&mut self.tree, &self.key_config, key)
 			{
 				self.selection_changed();
@@ -897,22 +1016,22 @@ impl Component for RevisionFilesComponent {
 			} else if key_match(key, self.key_config.keys.move_right)
 			{
 				if is_tree_focused {
-					self.focus = Focus::File;
-					self.current_file.focus(true);
-					self.focus(true);
+					self.set_focus(Focus::File);
 					return Ok(EventState::Consumed);
 				}
 			} else if key_match(key, self.key_config.keys.move_left) {
 				if !is_tree_focused {
 					self.split.set_zoomed(false);
-					self.focus = Focus::Tree;
-					self.current_file.focus(false);
-					self.focus(false);
+					self.set_focus(Focus::Tree);
 					return Ok(EventState::Consumed);
 				}
 			} else if key_match(key, self.key_config.keys.file_find) {
 				if is_tree_focused {
 					self.open_finder();
+				} else if let Some(pending) =
+					&mut self.pending_preview
+				{
+					pending.open_search = true;
 				} else {
 					// preview pane focused: open in-content search
 					self.current_file.start_search();
@@ -945,6 +1064,11 @@ impl Component for RevisionFilesComponent {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		if let Some(pending) = &mut self.pending_preview {
+			pending.open_search = false;
+		}
+		self.split.reset_interaction();
+		self.double_click.reset();
 	}
 
 	fn is_visible(&self) -> bool {
@@ -1015,7 +1139,95 @@ fn tree_nav(
 mod tests {
 	use super::*;
 	use crate::keys::GituiKeyEvent;
-	use std::path::Path;
+	use std::{collections::BTreeSet, path::Path};
+
+	fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+		Event::Mouse(MouseEvent {
+			kind,
+			column,
+			row,
+			modifiers: crossterm::event::KeyModifiers::NONE,
+		})
+	}
+
+	#[test]
+	fn tree_arrow_and_directory_double_click_each_toggle_once() {
+		let env = Environment::test_env();
+		let mut files = RevisionFilesComponent::new(&env, None);
+		let paths =
+			[Path::new("./src/main.rs"), Path::new("./readme")];
+		files.tree = FileTree::new(&paths, &BTreeSet::new()).unwrap();
+		files.tree.collapse_but_root();
+		files.show().unwrap();
+		files.split.split(
+			Rect::new(3, 4, 90, 8),
+			&env.options,
+			true,
+			false,
+		);
+		let left = MouseEventKind::Down(MouseButton::Left);
+		let arrow = mouse(left, 6, 6);
+		for _ in 0..2 {
+			assert!(files.event(&arrow).unwrap().is_consumed());
+			assert_eq!(files.tree.iterate(0, 8).count(), 4);
+		}
+		assert_eq!(
+			files.selected_item_path().as_deref(),
+			Some("src")
+		);
+		let label = mouse(left, 8, 6);
+		files.event(&label).unwrap();
+		assert_eq!(files.tree.iterate(0, 8).count(), 4);
+		files.event(&label).unwrap();
+		assert_eq!(files.tree.iterate(0, 8).count(), 3);
+		// The blank row below the last item must not activate the selection.
+		for _ in 0..2 {
+			files.event(&mouse(left, 8, 8)).unwrap();
+		}
+		assert_eq!(files.tree.iterate(0, 8).count(), 3);
+	}
+
+	#[test]
+	fn scrolled_tree_and_preview_receive_only_their_own_mouse_events()
+	{
+		let env = Environment::test_env();
+		let mut files = RevisionFilesComponent::new(&env, None);
+		let paths =
+			[Path::new("./a"), Path::new("./b"), Path::new("./c")];
+		files.tree = FileTree::new(&paths, &BTreeSet::new()).unwrap();
+		files.show().unwrap();
+		files.tree.move_selection(MoveSelection::End);
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(100, 10),
+		)
+		.unwrap();
+		terminal
+			.draw(|f| files.draw(f, Rect::new(3, 4, 90, 4)).unwrap())
+			.unwrap();
+		assert_eq!(files.scroll.get_top(), 2);
+		let left = MouseEventKind::Down(MouseButton::Left);
+		files.event(&mouse(left, 3, 5)).unwrap();
+		assert_eq!(files.selected_file_path().as_deref(), Some("c"));
+		let file = mouse(left, 8, 5);
+		files.event(&file).unwrap();
+		assert_eq!(files.selected_file_path().as_deref(), Some("b"));
+		files
+			.event(&mouse(MouseEventKind::ScrollDown, 8, 2))
+			.unwrap();
+		assert_eq!(files.selected_file_path().as_deref(), Some("b"));
+		files.event(&file).unwrap();
+		assert!(!files.current_file.focused());
+		files.event(&file).unwrap();
+		assert!(files.current_file.focused());
+		files
+			.event(&mouse(MouseEventKind::ScrollDown, 8, 5))
+			.unwrap();
+		assert_eq!(files.selected_file_path().as_deref(), Some("c"));
+		let preview = mouse(left, 85, 5);
+		files.event(&preview).unwrap();
+		files.event(&preview).unwrap();
+		assert!(files.split.is_zoomed());
+	}
 
 	#[test]
 	fn finder_lists_directories_and_can_select_them() {
@@ -1091,6 +1303,106 @@ mod tests {
 	}
 
 	#[test]
+	fn background_preview_keeps_navigation_and_search() {
+		let (dir, repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let wait = || {
+			let ev = receiver
+				.recv_timeout(std::time::Duration::from_secs(10))
+				.unwrap();
+			assert_eq!(ev, AsyncGitNotification::TreeFiles);
+			AsyncNotification::Git(ev)
+		};
+		let text: String =
+			(1..=40).map(|i| format!("line {i}\n")).collect();
+		let mut builder = repo.treebuilder(None).unwrap();
+		builder
+			.insert(
+				"readme",
+				repo.blob(text.as_bytes()).unwrap(),
+				0o100_644,
+			)
+			.unwrap();
+		let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+		let sig = repo.signature().unwrap();
+		let id = repo
+			.commit(None, &sig, &sig, "readme", &tree, &[])
+			.unwrap();
+		let mut files = RevisionFilesComponent::new(
+			&env,
+			Some("./readme".into()),
+		);
+		files.set_commit(id.into()).unwrap();
+		files.update(wait());
+		assert_eq!(files.load_state, TreeLoadState::Ready);
+		assert_eq!(files.file_index.len(), 1);
+		assert!(files.pending_preview.is_some());
+		files.set_focus(Focus::File);
+		let search = GituiKeyEvent::new(
+			env.key_config.keys.file_find.code,
+			env.key_config.keys.file_find.modifiers,
+		);
+		files.event(&Event::Key((&search).into())).unwrap();
+		assert!(env.queue.pop().is_none());
+		files.goto_line(30);
+		files.update(wait());
+		let Some(InternalEvent::OpenContentSearch(lines)) =
+			env.queue.pop()
+		else {
+			panic!("expected search after preview arrived");
+		};
+		assert_eq!(lines[29], "line 30");
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(100, 10),
+		)
+		.unwrap();
+		terminal.draw(|f| files.draw(f, f.area()).unwrap()).unwrap();
+		let row: String = terminal
+			.backend()
+			.buffer()
+			.content()
+			.iter()
+			.map(ratatui::buffer::Cell::symbol)
+			.collect();
+		assert!(row.contains("line 30"));
+
+		files.find_file(Path::new("."));
+		files.update(wait());
+		assert!(files
+			.current_file
+			.file_lines()
+			.iter()
+			.any(|l| l.contains("readme")));
+		files.find_file(Path::new("./readme"));
+		files.content_search_selected("line 8", 7, &[7]);
+		files.update(wait());
+		assert!(files.current_file.has_search());
+	}
+
+	#[test]
+	fn completed_tree_cannot_replace_an_empty_repository() {
+		let (dir, repo) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let mut files = RevisionFilesComponent::new(&env, None);
+		files
+			.set_commit(repo.head().unwrap().target().unwrap().into())
+			.unwrap();
+		let event = receiver
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.unwrap();
+		files.set_no_commits();
+		files.update(AsyncNotification::Git(event));
+		assert_eq!(files.load_state, TreeLoadState::NoCommits);
+		assert!(files.files.is_none());
+	}
+
+	#[test]
 	fn failed_tree_load_can_be_retried() {
 		let (dir, repo) = git2_testing::repo_init();
 		let env = Environment::test_env();
@@ -1098,7 +1410,7 @@ mod tests {
 		let mut files = RevisionFilesComponent::new(&env, None);
 		let head = repo.head().unwrap().target().unwrap().into();
 		files.set_commit(head).unwrap();
-		files.apply_tree_result(Err(asyncgit::Error::NoHead));
+		files.apply_tree_result(Err(asyncgit::Error::NoHead.into()));
 
 		assert!(matches!(
 			files.load_state,
@@ -1123,9 +1435,13 @@ mod tests {
 	fn empty_commit_is_ready_without_files() {
 		let env = Environment::test_env();
 		let mut files = RevisionFilesComponent::new(&env, None);
-		files.apply_tree_result(Ok(Vec::new()));
+		files.apply_tree_result(LoadedTree::new(Vec::new()));
 		assert_eq!(files.load_state, TreeLoadState::Ready);
-		assert!(files.files.as_ref().is_some_and(Vec::is_empty));
+		assert!(files.files.as_ref().is_some_and(|f| f.is_empty()));
+		files.visible = true;
+		let mut commands = Vec::new();
+		files.commands(&mut commands, false);
+		assert!(!commands.iter().any(|cmd| cmd.show_in_quickbar()));
 		assert!(!files.can_retry());
 	}
 

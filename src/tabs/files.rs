@@ -6,7 +6,6 @@ use crate::{
 		visibility_blocking, CommandBlocking, CommandInfo, Component,
 		DrawableComponent, EventState, RevisionFilesComponent,
 	},
-	keys::{key_match, SharedKeyConfig},
 	AsyncNotification,
 };
 use anyhow::Result;
@@ -14,11 +13,9 @@ use asyncgit::{
 	sync::{self, RepoPathRef},
 	Error as GitError,
 };
-use crossterm::event::Event;
 
 pub struct FilesTab {
 	repo: RepoPathRef,
-	key_config: SharedKeyConfig,
 	visible: bool,
 	files: RevisionFilesComponent,
 }
@@ -33,7 +30,6 @@ impl FilesTab {
 			visible: false,
 			files: RevisionFilesComponent::new(env, select_file),
 			repo: env.repo.clone(),
-			key_config: env.key_config.clone(),
 		}
 	}
 
@@ -65,6 +61,10 @@ impl FilesTab {
 
 	pub fn selected_file_path(&self) -> Option<String> {
 		self.files.selected_file_path()
+	}
+
+	pub fn has_popup(&self) -> bool {
+		self.visible && self.files.has_popup()
 	}
 
 	///
@@ -131,14 +131,11 @@ impl Component for FilesTab {
 		ev: &crossterm::event::Event,
 	) -> Result<EventState> {
 		if self.visible {
-			if let Event::Key(key) = ev {
-				if self.files.can_retry()
-					&& self.files.revision().is_none()
-					&& key_match(key, self.key_config.keys.enter)
-				{
-					self.update()?;
-					return Ok(EventState::Consumed);
-				}
+			if self.files.revision().is_none()
+				&& self.files.retry_requested(ev)
+			{
+				self.update()?;
+				return Ok(EventState::Consumed);
 			}
 			let res = self.files.event(ev)?;
 			if self.visible && !self.files.is_visible() {
@@ -156,10 +153,12 @@ impl Component for FilesTab {
 
 	fn hide(&mut self) {
 		self.visible = false;
+		self.files.hide();
 	}
 
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
+		self.files.show()?;
 		self.update()?;
 		Ok(())
 	}
@@ -168,6 +167,40 @@ impl Component for FilesTab {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crossterm::event::{
+		Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+	};
+
+	#[test]
+	fn clicking_retry_row_rechecks_head_only_inside_the_hint() {
+		let (dir, repo) = git2_testing::repo_init();
+		let env = Environment::test_env();
+		*env.repo.borrow_mut() = dir.path().to_str().unwrap().into();
+		let mut tab = FilesTab::new(&env, None);
+		tab.visible = true;
+		tab.files.show().unwrap();
+		tab.files.set_no_commits();
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(90, 10),
+		)
+		.unwrap();
+		terminal.draw(|f| tab.draw(f, f.area()).unwrap()).unwrap();
+		let click = |row| {
+			Event::Mouse(MouseEvent {
+				kind: MouseEventKind::Down(MouseButton::Left),
+				column: 4,
+				row,
+				modifiers: KeyModifiers::NONE,
+			})
+		};
+		tab.event(&click(2)).unwrap();
+		assert!(tab.files.revision().is_none());
+		assert!(tab.event(&click(1)).unwrap().is_consumed());
+		assert_eq!(
+			tab.files.revision().unwrap().id,
+			repo.head().unwrap().target().unwrap().into()
+		);
+	}
 
 	#[test]
 	fn unborn_head_shows_empty_state_and_can_retry_after_commit() {
