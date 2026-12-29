@@ -1,9 +1,8 @@
 use crate::{
 	app::Environment,
 	components::{
-		string_width_align, visibility_blocking, CommandBlocking,
-		CommandInfo, Component, DiffMode, DrawableComponent,
-		EventState, VerticalScroll,
+		visibility_blocking, CommandBlocking, CommandInfo, Component,
+		DiffMode, DrawableComponent, EventState, VerticalScroll,
 	},
 	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
@@ -23,6 +22,11 @@ use ratatui::{
 	Frame,
 };
 use std::cell::Cell;
+use unicode_width::UnicodeWidthStr;
+
+const POPUP_WIDTH: u16 = 48;
+const SECTION_COUNT: usize = 5;
+const LIST_HEIGHT: usize = AppOption::ORDER.len() + SECTION_COUNT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppOption {
@@ -63,55 +67,61 @@ impl AppOption {
 	fn description(self) -> &'static str {
 		match self {
 			Self::StatusShowUntracked => tr(
-				"Untracked files in Status: Gitconfig, No, Normal, or All.",
-				"未追踪文件显示策略：Gitconfig / No / Normal / All。",
+				"Choose which untracked files to show.",
+				"选择在变更列表中显示哪些未追踪文件。",
 			),
 			Self::DiffMode => tr(
-				"Switch between Unified and native Side-by-side diff.",
-				"在单栏 Unified 与原生双栏并排差异视图间切换。",
+				"Show changes inline or side by side.",
+				"选择单栏或双栏并排显示差异。",
 			),
 			Self::DiffIgnoreWhitespaces => tr(
 				"Ignore whitespace-only changes in diffs.",
 				"在差异预览中忽略纯空白字符变更。",
 			),
 			Self::DiffContextLines => tr(
-				"Unchanged context lines shown around each diff hunk.",
-				"每个差异块前后展示的上下文行数。",
+				"Lines shown before and after each change.",
+				"每个差异块前后显示的未改动行数。",
 			),
 			Self::DiffInterhunkLines => tr(
-				"Merge adjacent hunks separated by at most N lines.",
-				"合并间距不超过 N 行的相邻差异块。",
+				"Merge hunks up to this many lines apart.",
+				"相邻差异块的间距不超过此行数时合并。",
 			),
 			Self::ExternalDiffTool => tr(
-				"External viewer launched by [d] for full-file comparison.",
-				"按 [d] 启动的外部全文差异对比工具。",
+				"Press [d] to compare files in this tool.",
+				"按 [d] 用此工具对比完整文件。",
 			),
 			Self::AiCommitBackend => tr(
-				"Backend for [Ctrl+g] in Commit popup to draft messages.",
-				"提交弹窗内按 [Ctrl+g] 生成提交说明的 AI 后端。",
+				"Draft commit messages with [Ctrl+g].",
+				"在提交弹窗中按 [Ctrl+g] 生成提交说明。",
 			),
 			Self::ThemePreset => tr(
-				"Switch UI & syntax theme live without restart.",
-				"实时切换界面与语法主题（深色/浅色/高对比/自定义）。",
+				"Change UI and syntax colors immediately.",
+				"立即切换界面和语法高亮配色。",
 			),
 			Self::UiLanguage => tr(
-				"Switch UI display language between English and Chinese.",
-				"在 English 与简体中文之间即时切换界面语言。",
+				"Switch between English and Chinese.",
+				"在英语和简体中文之间切换。",
 			),
 			Self::MouseSupport => tr(
-				"Enable mouse scroll & click focus (no terminal select).",
-				"启用鼠标点击与滚轮聚焦（开启后终端划词需按 Shift）。",
+				"Hold Shift to select text when enabled.",
+				"启用点击和滚动后，按住 Shift 选取文字。",
 			),
 			Self::Split(SplitSlot::Detail) => tr(
-				"Left pane width in detail popups. Use [<] or [>] there.",
-				"详情弹窗左栏宽度，也可在弹窗中按 [<] 或 [>] 调整。",
+				"Resize with [<] or [>] in detail popups.",
+				"也可在详情弹窗中按 [<] 或 [>] 调整左栏。",
 			),
 			Self::Split(_) => tr(
-				"Left pane width. Use [<] or [>] in the tab to resize.",
-				"也可在对应页签按 [<] 或 [>] 调整左栏宽度。",
+				"Resize with [<] or [>] in that tab.",
+				"也可在对应页签按 [<] 或 [>] 调整左栏。",
 			),
 		}
 	}
+}
+
+struct OptionRow {
+	index: usize,
+	option: AppOption,
+	value_center: usize,
 }
 
 pub struct OptionsPopup {
@@ -123,7 +133,8 @@ pub struct OptionsPopup {
 	theme: SharedTheme,
 	scroll: VerticalScroll,
 	last_area: Cell<Rect>,
-	rows: std::cell::RefCell<Vec<(usize, AppOption)>>,
+	list_area: Cell<Rect>,
+	rows: std::cell::RefCell<Vec<OptionRow>>,
 }
 
 impl OptionsPopup {
@@ -138,6 +149,7 @@ impl OptionsPopup {
 			theme: env.theme.clone(),
 			scroll: VerticalScroll::new(),
 			last_area: Cell::new(Rect::default()),
+			list_area: Cell::new(Rect::default()),
 			rows: std::cell::RefCell::default(),
 		}
 	}
@@ -169,36 +181,64 @@ impl OptionsPopup {
 		])
 	}
 
-	fn get_text(&self, width: u16) -> Vec<Line<'_>> {
+	fn get_text(
+		&self,
+		width: u16,
+		height: usize,
+	) -> Vec<Line<'static>> {
 		let mut txt: Vec<Line> = Vec::with_capacity(32);
 
 		self.rows.borrow_mut().clear();
-		self.add_status(&mut txt, width);
+		self.add_status(&mut txt, width, height);
 
 		txt
 	}
 
 	#[allow(clippy::too_many_lines)]
-	fn add_status(&self, txt: &mut Vec<Line>, width: u16) {
-		self.add_header(txt, tr("Status", "变更状态"));
+	fn add_status(
+		&self,
+		txt: &mut Vec<Line>,
+		width: u16,
+		height: usize,
+	) {
+		let spaced = height >= LIST_HEIGHT + SECTION_COUNT - 1;
+		let header = |txt: &mut Vec<Line>, title: &'static str| {
+			if spaced && !txt.is_empty() {
+				txt.push(Line::default());
+			}
+			let width = usize::from(width);
+			let title =
+				ui::truncate_display(&format!("{title} "), width);
+			let rule = width - title.width();
+			txt.push(Line::from(vec![
+				Span::styled(title, self.theme.title(true)),
+				Span::styled(
+					"─".repeat(rule),
+					self.theme.text(false, false),
+				),
+			]));
+		};
+		header(txt, tr("Status", "变更状态"));
 		self.add_entry(
 			txt,
 			width,
 			tr("Show untracked", "未追踪文件"),
 			match self.options.borrow().status_show_untracked() {
 				None => tr("Gitconfig", "跟随 Git 配置"),
-				Some(ShowUntrackedFilesConfig::No) => tr("No", "隐藏"),
+				Some(ShowUntrackedFilesConfig::No) => {
+					tr("No", "隐藏")
+				}
 				Some(ShowUntrackedFilesConfig::Normal) => {
 					tr("Normal", "常规")
 				}
-				Some(ShowUntrackedFilesConfig::All) => tr("All", "全部"),
+				Some(ShowUntrackedFilesConfig::All) => {
+					tr("All", "全部")
+				}
 			},
 			AppOption::StatusShowUntracked,
 		);
-		txt.push(Line::default());
-
 		let diff = self.options.borrow().diff_options();
-		self.add_header(txt, tr("Diff", "差异对比"));
+		header(txt, tr("Diff", "差异对比"));
 		self.add_entry(
 			txt,
 			width,
@@ -243,9 +283,7 @@ impl OptionsPopup {
 			self.options.borrow().external_diff_tool().label(),
 			AppOption::ExternalDiffTool,
 		);
-		txt.push(Line::default());
-
-		self.add_header(txt, tr("Commit / AI", "提交 / AI"));
+		header(txt, tr("Commit / AI", "提交 / AI"));
 		self.add_entry(
 			txt,
 			width,
@@ -253,9 +291,7 @@ impl OptionsPopup {
 			self.options.borrow().ai_commit_backend().label(),
 			AppOption::AiCommitBackend,
 		);
-		txt.push(Line::default());
-
-		self.add_header(txt, tr("Interface", "界面与交互"));
+		header(txt, tr("Interface", "界面与交互"));
 		self.add_entry(
 			txt,
 			width,
@@ -281,8 +317,7 @@ impl OptionsPopup {
 			},
 			AppOption::MouseSupport,
 		);
-		txt.push(Line::default());
-		self.add_header(txt, tr("Left pane width", "左栏宽度占比"));
+		header(txt, tr("Left pane width", "左栏宽度占比"));
 		for option in AppOption::ORDER {
 			let AppOption::Split(slot) = option else {
 				continue;
@@ -305,24 +340,34 @@ impl OptionsPopup {
 				option,
 			);
 		}
-
-		txt.push(Line::default());
-		let desc = self.selection.description();
-		let wrap_w = usize::from(width).max(10);
-		for line in bwrap::wrap_maybrk!(desc, wrap_w).lines() {
-			txt.push(Line::from(Span::styled(
-				line.to_owned(),
-				self.theme.text(false, false),
-			)));
-		}
-		txt.push(self.tool_status_line());
 	}
 
-	fn add_header(&self, txt: &mut Vec<Line>, header: &'static str) {
-		txt.push(Line::from(vec![Span::styled(
-			header,
-			self.theme.title(true).add_modifier(Modifier::UNDERLINED),
-		)]));
+	fn footer(
+		&self,
+		width: u16,
+		height: usize,
+	) -> Vec<Line<'static>> {
+		let mut lines = Vec::new();
+		if height < 5 || width < 2 {
+			return lines;
+		}
+		let width = usize::from(width);
+		let muted = self.theme.text(false, false);
+		lines
+			.push(Line::from(Span::styled("─".repeat(width), muted)));
+		let desc = self.selection.description();
+		for line in
+			bwrap::wrap_maybrk!(desc, width).lines().take(height - 4)
+		{
+			lines.push(Line::from(line.to_owned()));
+		}
+		if height > LIST_HEIGHT + lines.len() {
+			let status = self.tool_status_line();
+			if status.width() <= width {
+				lines.push(status);
+			}
+		}
+		lines
 	}
 
 	fn add_entry(
@@ -333,50 +378,56 @@ impl OptionsPopup {
 		value: &str,
 		option: AppOption,
 	) {
-		self.rows.borrow_mut().push((txt.len(), option));
 		let selected = self.selection == option;
-		let half = usize::from(width / 2);
-		let right_width = usize::from(width).saturating_sub(half);
-		let formatted_value = if selected {
-			format!("◀ {value} ▶")
-		} else {
-			value.to_owned()
+		let width = usize::from(width);
+		let split = width / 2;
+		let prefix = if selected { "> " } else { "  " };
+		let mut row = ui::truncate_display(
+			&format!("{prefix}{entry}"),
+			split.saturating_sub(1),
+		);
+		row.push_str(&" ".repeat(split - row.width()));
+
+		// Keep room for the longest value ("Pi coding agent") before
+		// reserving arrow space on both selected and unselected rows.
+		let value_width = width - split;
+		let (left, right) = match value_width {
+			19.. => ("◀ ", " ▶"),
+			17.. => ("◀", "▶"),
+			_ => ("", ""),
 		};
-		let label_prefix = if selected { "> " } else { "  " };
-		let label = format!("{label_prefix}{entry}");
-		txt.push(Line::from(vec![
-			Span::styled(
-				string_width_align(&label, half),
-				if selected {
-					self.theme
-						.text(true, false)
-						.add_modifier(Modifier::BOLD)
-				} else {
-					self.theme.text(true, false)
-				},
-			),
-			Span::styled(
-				format!("{formatted_value:^right_width$}"),
-				self.theme.text(true, selected),
-			),
-		]));
+		let inset = left.width();
+		if selected {
+			row.push_str(left);
+		} else {
+			row.push_str(&" ".repeat(inset));
+		}
+		let value =
+			ui::truncate_display(value, value_width - 2 * inset);
+		self.rows.borrow_mut().push(OptionRow {
+			index: txt.len(),
+			option,
+			value_center: split + inset + value.width() / 2,
+		});
+		row.push_str(&value);
+		let mut style = self.theme.text(true, selected);
+		if selected {
+			row.push_str(right);
+			row.push_str(&" ".repeat(width - row.width()));
+			style = style.add_modifier(Modifier::BOLD);
+		}
+		txt.push(Line::from(Span::styled(row, style)));
 	}
 
 	fn click_entry(&mut self, index: usize, x: u16, width: u16) {
 		let rows = self.rows.borrow();
-		let Some(&(_, option)) =
-			rows.iter().find(|(row, _)| *row == index)
+		let Some(row) = rows.iter().find(|row| row.index == index)
 		else {
 			return;
 		};
-		self.selection = option;
-		// Clicking the label only selects. The two halves of the
-		// value column step backward and forward respectively.
-		let value_start = width / 2;
-		if x >= value_start {
-			self.switch_option(
-				x - value_start >= (width - value_start) / 2,
-			);
+		self.selection = row.option;
+		if x >= width / 2 {
+			self.switch_option(usize::from(x) >= row.value_center);
 		}
 	}
 
@@ -501,35 +552,40 @@ impl OptionsPopup {
 impl DrawableComponent for OptionsPopup {
 	fn draw(&self, f: &mut Frame, area: Rect) -> Result<()> {
 		if self.is_visible() {
-			let width = 62_u16.min(area.width.saturating_sub(2));
+			let width = POPUP_WIDTH.min(area.width.saturating_sub(2));
 			let inner_width = width.saturating_sub(4);
-			let lines = self.get_text(inner_width);
-			let height = u16::try_from(lines.len())
-				.unwrap_or(u16::MAX)
-				.saturating_add(2)
-				.min(area.height);
+			let inner_height =
+				usize::from(area.height.saturating_sub(2));
+			let footer = self.footer(inner_width, inner_height);
+			let available = inner_height - footer.len();
+			let lines = self.get_text(inner_width, available);
+			let list_height = lines.len().min(available);
+			let height =
+				u16::try_from(list_height + footer.len() + 2)?;
 			let popup_area =
 				ui::centered_rect_absolute(width, height, area);
 			self.last_area.set(popup_area);
 
-			let inner_height = usize::from(height.saturating_sub(2));
+			let mut list_area =
+				popup_area.inner(ratatui::layout::Margin::new(2, 1));
+			list_area.height = u16::try_from(list_height)?;
+			self.list_area.set(list_area);
 			let selected_line = self
 				.rows
 				.borrow()
 				.iter()
-				.find(|(_, option)| *option == self.selection)
-				.map_or(0, |(row, _)| *row);
-			self.scroll.update(
+				.find(|row| row.option == self.selection)
+				.map_or(0, |row| row.index);
+			let top = self.scroll.update(
 				selected_line,
 				lines.len(),
-				inner_height,
+				list_height,
 			);
-			let top = self.scroll.get_top();
-			let visible_lines: Vec<Line<'_>> = lines
-				.into_iter()
+			let visible_lines = lines
+				.iter()
 				.skip(top)
-				.take(inner_height)
-				.collect();
+				.take(list_height)
+				.chain(&footer);
 
 			ui::clear_popup_area(f, popup_area);
 			let block = Block::default()
@@ -545,9 +601,11 @@ impl DrawableComponent for OptionsPopup {
 				f.buffer_mut(),
 				popup_area,
 				block,
-				&visible_lines,
+				visible_lines,
 			);
-			self.scroll.draw(f, popup_area, &self.theme);
+			let mut scroll_area = popup_area;
+			scroll_area.height = list_area.height + 2;
+			self.scroll.draw(f, scroll_area, &self.theme);
 		}
 
 		Ok(())
@@ -626,9 +684,7 @@ impl Component for OptionsPopup {
 						self.hide();
 					}
 					MouseEventKind::Down(MouseButton::Left) => {
-						let inner = area.inner(
-							ratatui::layout::Margin::new(2, 1),
-						);
+						let inner = self.list_area.get();
 						if inner.contains(pos) {
 							let index = self.scroll.get_top()
 								+ usize::from(pos.y - inner.y);
@@ -671,9 +727,11 @@ impl Component for OptionsPopup {
 				} else if key_match(
 					key,
 					self.key_config.keys.move_right,
-				) || key_match(key, self.key_config.keys.enter)
-					|| (key.code == KeyCode::Char(' ')
-						&& key.modifiers.is_empty())
+				) || key_match(
+					key,
+					self.key_config.keys.enter,
+				) || (key.code == KeyCode::Char(' ')
+					&& key.modifiers.is_empty())
 				{
 					self.switch_option(true);
 				} else if key_match(
@@ -708,6 +766,88 @@ impl Component for OptionsPopup {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::i18n::UiLanguage;
+	use unicode_truncate::UnicodeTruncateStr;
+
+	#[test]
+	fn values_align_across_languages_and_selections() {
+		let env = Environment::test_env();
+		let mut popup = OptionsPopup::new(&env);
+		let width = POPUP_WIDTH - 4;
+		for lang in [UiLanguage::En, UiLanguage::Zh] {
+			env.options.borrow_mut().set_ui_language(lang);
+			for selection in AppOption::ORDER {
+				popup.selection = selection;
+				let lines = popup.get_text(width, 30);
+				for row in popup.rows.borrow().iter() {
+					let line = &lines[row.index];
+					assert!(line.width() <= usize::from(width));
+					let text = line.to_string();
+					assert!(!text.contains('…'));
+					let (label, _) =
+						text.unicode_truncate(usize::from(width / 2));
+					let field = &text[label.len()..];
+					let prefix = if selection == row.option {
+						"◀ "
+					} else {
+						"  "
+					};
+					let value = field
+						.strip_prefix(prefix)
+						.expect("aligned value");
+					assert!(!value.starts_with(' '), "{text}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn narrow_rows_fit_and_keep_long_values_readable() {
+		let env = Environment::test_env();
+		env.options.borrow_mut().set_ui_language(UiLanguage::Zh);
+		let mut popup = OptionsPopup::new(&env);
+		popup.selection = AppOption::ExternalDiffTool;
+		for width in 2..=POPUP_WIDTH - 4 {
+			let lines = popup.get_text(width, 10);
+			assert!(lines
+				.iter()
+				.all(|line| line.width() <= usize::from(width)));
+			if width >= 30 {
+				assert!(lines.iter().any(|line| line
+					.to_string()
+					.contains("Beyond Compare")));
+			}
+		}
+	}
+
+	#[test]
+	fn scrolled_help_is_visible_and_cannot_change_options(
+	) -> Result<()> {
+		let env = Environment::test_env();
+		let mut popup = OptionsPopup::new(&env);
+		popup.show()?;
+		popup.selection = AppOption::MouseSupport;
+		let mut terminal = ratatui::Terminal::new(
+			ratatui::backend::TestBackend::new(80, 10),
+		)?;
+		let frame = terminal.draw(|f| {
+			popup.draw(f, f.area()).expect("draw options");
+		})?;
+		let list = popup.list_area.get();
+		assert!(popup.scroll.get_top() > 0);
+		let y = list.bottom() + 1;
+		let help: String = (list.left()..list.right())
+			.map(|x| frame.buffer[(x, y)].symbol())
+			.collect();
+		assert_eq!(help.trim(), popup.selection.description());
+		popup.event(&crate::ui::mouse_event(
+			MouseEventKind::Down(MouseButton::Left),
+			list.right() - 1,
+			y,
+		))?;
+		assert_eq!(popup.selection, AppOption::MouseSupport);
+		Ok(())
+	}
 
 	#[test]
 	fn split_rows_follow_tab_order_and_adjust_independently() {
@@ -727,7 +867,7 @@ mod tests {
 			popup.move_selection(false);
 			assert_eq!(popup.selection, AppOption::Split(slot));
 			popup.switch_option(true);
-			let lines = popup.get_text(58);
+			let lines = popup.get_text(POPUP_WIDTH - 4, 30);
 			let selected = lines
 				.iter()
 				.map(ToString::to_string)
@@ -748,18 +888,20 @@ mod tests {
 	}
 
 	#[test]
-	fn mouse_hits_visible_option_labels_and_both_sides_of_values() {
+	fn mouse_hits_visible_option_labels_and_both_sides_of_values(
+	) -> Result<()> {
 		let env = Environment::test_env();
 		let mut popup = OptionsPopup::new(&env);
-		popup.show().unwrap();
+		popup.show()?;
 		popup.selection = AppOption::Split(SplitSlot::Detail);
 		let mut terminal = ratatui::Terminal::new(
 			ratatui::backend::TestBackend::new(80, 10),
-		)
-		.unwrap();
-		terminal.draw(|f| popup.draw(f, f.area()).unwrap()).unwrap();
-		let area = popup.last_area.get();
-		let row = area.bottom() - 3;
+		)?;
+		terminal.draw(|f| {
+			popup.draw(f, f.area()).expect("draw options");
+		})?;
+		let list = popup.list_area.get();
+		let row = list.bottom() - 2;
 		let ratio = env.options.borrow().split_ratio(SplitSlot::Lfs);
 		let click = |x| {
 			crate::ui::mouse_event(
@@ -768,22 +910,31 @@ mod tests {
 				row,
 			)
 		};
-		popup.event(&click(area.x + 4)).unwrap();
+		popup.event(&click(list.x + 2))?;
 		assert_eq!(popup.selection, AppOption::Split(SplitSlot::Lfs));
 		assert_eq!(
 			env.options.borrow().split_ratio(SplitSlot::Lfs),
 			ratio
 		);
-		popup.event(&click(area.right() - 5)).unwrap();
+		let frame = terminal.draw(|f| {
+			popup.draw(f, f.area()).expect("draw options");
+		})?;
+		let arrow = |symbol| {
+			(list.left()..list.right())
+				.find(|&x| frame.buffer[(x, row)].symbol() == symbol)
+				.expect("visible adjustment arrow")
+		};
+		popup.event(&click(arrow("▶")))?;
 		assert_eq!(
 			env.options.borrow().split_ratio(SplitSlot::Lfs),
 			ratio + 5
 		);
-		popup.event(&click(area.x + area.width / 2 + 1)).unwrap();
+		popup.event(&click(arrow("◀")))?;
 		assert_eq!(
 			env.options.borrow().split_ratio(SplitSlot::Lfs),
 			ratio
 		);
+		Ok(())
 	}
 
 	#[test]
@@ -794,7 +945,7 @@ mod tests {
 			.borrow_mut()
 			.set_external_diff_tool(ExternalDiffTool::BeyondCompare);
 		let mut popup = OptionsPopup::new(&env);
-		popup.show().unwrap();
+		popup.show().expect("open options");
 		popup.selection = AppOption::ExternalDiffTool;
 		let press = |popup: &mut OptionsPopup, code| {
 			popup
@@ -802,7 +953,7 @@ mod tests {
 					code,
 					KeyModifiers::NONE,
 				)))
-				.unwrap();
+				.expect("handle option key");
 		};
 		for (key, expected) in [
 			(KeyCode::Enter, ExternalDiffTool::Nvim),
@@ -834,7 +985,7 @@ mod tests {
 			.borrow_mut()
 			.set_ai_commit_backend(AiCommitBackend::Disabled);
 		let mut popup = OptionsPopup::new(&env);
-		popup.show().unwrap();
+		popup.show().expect("open options");
 		popup.selection = AppOption::AiCommitBackend;
 		let press = |popup: &mut OptionsPopup, code| {
 			popup
@@ -842,7 +993,7 @@ mod tests {
 					code,
 					KeyModifiers::NONE,
 				)))
-				.unwrap();
+				.expect("handle option key");
 		};
 		for (key, expected) in [
 			(KeyCode::Right, AiCommitBackend::Pi),
@@ -859,13 +1010,13 @@ mod tests {
 			);
 		}
 		let text: Vec<String> = popup
-			.get_text(58)
+			.get_text(POPUP_WIDTH - 4, 30)
 			.into_iter()
 			.map(|l| l.to_string())
 			.collect();
 		let ai_header_idx = text
 			.iter()
-			.position(|line| line.trim() == "Commit / AI")
+			.position(|line| line.starts_with("Commit / AI "))
 			.expect("Commit / AI header should exist");
 		assert!(text[ai_header_idx + 1].contains("AI Backend"));
 		press(&mut popup, KeyCode::Esc);
@@ -901,15 +1052,15 @@ mod tests {
 
 	#[test]
 	fn all_option_descriptions_fit_single_line() {
-		for option in AppOption::ORDER {
-			let desc = option.description();
-			let wrapped_lines =
-				bwrap::wrap_maybrk!(desc, 58).lines().count();
-			assert_eq!(
-				wrapped_lines, 1,
-				"option {option:?} description should fit on 1 line (len {}): {desc}",
-				desc.len()
-			);
+		for lang in [UiLanguage::En, UiLanguage::Zh] {
+			crate::i18n::set_current_language(lang);
+			for option in AppOption::ORDER {
+				let desc = option.description();
+				assert!(
+					desc.width() <= usize::from(POPUP_WIDTH - 4),
+					"{option:?}: {desc}"
+				);
+			}
 		}
 	}
 }
