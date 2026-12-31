@@ -170,16 +170,16 @@ impl Component for InspectCommitPopup {
 				.order(1),
 			);
 
+			let show_diff_actions = self.can_show_diff_actions();
 			out.push(CommandInfo::new(
 				strings::commands::diff_focus_right(&self.key_config),
-				self.can_focus_right(),
+				show_diff_actions,
 				!self.right_focused() || force_all,
 			));
 
 			out.push(CommandInfo::new(
 				strings::commands::external_diff(&self.key_config),
-				self.can_focus_right()
-					&& self.details.files().focused(),
+				show_diff_actions && self.details.files().focused(),
 				!self.right_focused() || force_all,
 			));
 
@@ -287,6 +287,7 @@ impl Component for InspectCommitPopup {
 				{
 					self.back();
 				} else if self.details.files().focused()
+					&& self.can_show_diff_actions()
 					&& key_match(
 						e,
 						self.key_config.keys.external_diff,
@@ -520,6 +521,11 @@ impl InspectCommitPopup {
 
 					self.set_right_pane(RightPane::Diff);
 					self.clear_preview();
+					self.diff.set_allow_external_diff(
+						DiffComponent::supports_diff_actions(
+							f.status,
+						),
+					);
 					let diff_params = DiffParams {
 						path: f.path.clone(),
 						diff_type: DiffType::Commit(commit_id),
@@ -619,6 +625,12 @@ impl InspectCommitPopup {
 
 	fn can_focus_right(&self) -> bool {
 		self.details.files().selection_file().is_some()
+	}
+
+	fn can_show_diff_actions(&self) -> bool {
+		self.details.files().selection_file_ref().is_some_and(
+			|file| DiffComponent::supports_diff_actions(file.status),
+		)
 	}
 
 	fn right_focused(&self) -> bool {
@@ -776,5 +788,161 @@ mod tests {
 		assert!(!uses_full_file_preview(StatusItemType::Renamed));
 		assert!(!uses_full_file_preview(StatusItemType::Typechange));
 		assert!(!uses_full_file_preview(StatusItemType::Conflicted));
+	}
+
+	#[test]
+	fn diff_actions_hidden_for_added_and_deleted_commit_files() {
+		use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+		use std::time::Duration;
+
+		let (dir, repo) = git2_testing::repo_init();
+		let sig = repo.signature().unwrap();
+
+		std::fs::write(dir.path().join("keep.txt"), "v1\n").unwrap();
+		std::fs::write(dir.path().join("gone.txt"), "old\n").unwrap();
+		let mut index = repo.index().unwrap();
+		index
+			.add_path(std::path::Path::new("keep.txt"))
+			.unwrap();
+		index
+			.add_path(std::path::Path::new("gone.txt"))
+			.unwrap();
+		let base_tree =
+			repo.find_tree(index.write_tree().unwrap()).unwrap();
+		let head = repo.head().unwrap().peel_to_commit().unwrap();
+		let base_id = repo
+			.commit(
+				Some("HEAD"),
+				&sig,
+				&sig,
+				"base",
+				&base_tree,
+				&[&head],
+			)
+			.unwrap();
+		let base_commit = repo.find_commit(base_id).unwrap();
+
+		std::fs::write(dir.path().join("keep.txt"), "v2\n").unwrap();
+		std::fs::write(dir.path().join("added.txt"), "new\n").unwrap();
+		std::fs::remove_file(dir.path().join("gone.txt")).unwrap();
+		let mut index = repo.index().unwrap();
+		index
+			.add_path(std::path::Path::new("keep.txt"))
+			.unwrap();
+		index
+			.add_path(std::path::Path::new("added.txt"))
+			.unwrap();
+		index
+			.remove_path(std::path::Path::new("gone.txt"))
+			.unwrap();
+		let next_tree =
+			repo.find_tree(index.write_tree().unwrap()).unwrap();
+		let commit_id: CommitId = repo
+			.commit(
+				Some("HEAD"),
+				&sig,
+				&sig,
+				"change",
+				&next_tree,
+				&[&base_commit],
+			)
+			.unwrap()
+			.into();
+
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (git_tx, git_rx) = crossbeam_channel::unbounded();
+		env.sender_git = git_tx;
+		let (app_tx, _app_rx) = crossbeam_channel::unbounded();
+		env.sender_app = app_tx;
+
+		let mut popup = InspectCommitPopup::new(&env);
+		popup.open(InspectCommitOpen::new(commit_id)).unwrap();
+		let note = git_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+		popup.update_git(note).unwrap();
+
+		let diff_right =
+			strings::commands::diff_focus_right(&env.key_config);
+		let ext_diff =
+			strings::commands::external_diff(&env.key_config);
+		let d_event = Event::Key(KeyEvent::new(
+			KeyCode::Char('d'),
+			KeyModifiers::NONE,
+		));
+
+		for (path, expect_actions) in [
+			("added.txt", false),
+			("gone.txt", false),
+			("keep.txt", true),
+		] {
+			popup.details.focus(true);
+			popup.set_right_focus(false);
+			popup.details.select_file(path);
+			popup.update_diff().unwrap();
+
+			assert!(popup.can_focus_right());
+			let mut commands = Vec::new();
+			popup.commands(&mut commands, false);
+			assert_eq!(
+				commands.iter().any(|c| c.text == diff_right
+					&& c.show_in_quickbar()),
+				expect_actions,
+				"{path} diff_right"
+			);
+			assert_eq!(
+				commands.iter().any(|c| c.text == ext_diff
+					&& c.show_in_quickbar()),
+				expect_actions,
+				"{path} ext_diff"
+			);
+
+			env.queue.clear();
+			let _ = popup.event(&d_event).unwrap();
+			assert_eq!(
+				matches!(
+					env.queue.pop(),
+					Some(InternalEvent::OpenExternalDiff(p, DiffType::Commit(id)))
+						if p == path && id == commit_id
+				),
+				expect_actions,
+				"{path} press d"
+			);
+
+			if path != "added.txt" {
+				while let Ok(ev) =
+					git_rx.recv_timeout(Duration::from_millis(50))
+				{
+					popup.update_git(ev).unwrap();
+				}
+				popup.diff.update(
+					path.into(),
+					false,
+					std::sync::Arc::new(asyncgit::FileDiff::default()),
+					DiffType::Commit(commit_id),
+				);
+				popup.focus_preview();
+
+				let mut focused_cmds = Vec::new();
+				popup.commands(&mut focused_cmds, false);
+				assert_eq!(
+					focused_cmds.iter().any(|c| c.text == ext_diff
+						&& c.show_in_quickbar()),
+					expect_actions,
+					"{path} focused diff ext_diff"
+				);
+
+				env.queue.clear();
+				let _ = popup.event(&d_event).unwrap();
+				assert_eq!(
+					matches!(
+						env.queue.pop(),
+						Some(InternalEvent::OpenExternalDiff(p, DiffType::Commit(id)))
+							if p == path && id == commit_id
+					),
+					expect_actions,
+					"{path} focused diff press d"
+				);
+			}
+		}
 	}
 }

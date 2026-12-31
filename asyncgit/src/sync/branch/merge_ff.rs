@@ -12,6 +12,15 @@ pub fn branch_merge_upstream_fastforward(
 	repo_path: &RepoPath,
 	branch: &str,
 ) -> Result<()> {
+	fast_forward_with_progress(repo_path, branch, || {})
+}
+
+/// Notify the caller when the fast-forward has succeeded and LFS can run.
+pub fn fast_forward_with_progress(
+	repo_path: &RepoPath,
+	branch: &str,
+	updating_lfs: impl FnOnce(),
+) -> Result<()> {
 	scope_time!("branch_merge_upstream");
 
 	let repo = repo(repo_path)?;
@@ -66,6 +75,7 @@ pub fn branch_merge_upstream_fastforward(
 			&head,
 			&head_commit,
 			&upstream_commit,
+			updating_lfs,
 		);
 	}
 

@@ -921,8 +921,18 @@ pub mod commands {
 			"Restore",
 			"缓存还原",
 			"r",
-			"restore cached LFS pointers without downloading",
-			"从本地缓存离线还原 LFS 文件",
+			"restore selected or marked LFS files from cache",
+			"从本地缓存还原当前或已标记的 LFS 文件",
+			group_general(),
+		)
+	}
+	pub fn lfs_restore_all() -> CommandText {
+		cmd(
+			"Restore All",
+			"全部还原",
+			"Alt+r",
+			"restore all LFS pointers from the local cache",
+			"从本地缓存还原全部 LFS 指针",
 			group_general(),
 		)
 	}

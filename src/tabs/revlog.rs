@@ -1083,6 +1083,10 @@ impl Component for Revlog {
 	fn show(&mut self) -> Result<()> {
 		self.visible = true;
 
+		// The final CommitFilter notification may have arrived while hidden.
+		// Apply the result before update() refreshes the selection and details.
+		self.update_search_state();
+
 		self.git_local_branches.spawn(AsyncBranchesJob::new(
 			self.repo.borrow().clone(),
 			true,
@@ -1194,6 +1198,52 @@ mod tests {
 		press(&mut log, env.key_config.keys.status_reset_item);
 		assert!(env.queue.pop().is_none());
 		assert!(sync::revert_head(&env.repo.borrow()).is_err());
+	}
+
+	#[test]
+	fn search_finished_while_hidden_is_resolved_on_return() {
+		for cancel in [false, true] {
+			let (_dir, env, receiver, head, _branch) = fixture();
+			let mut log = Revlog::new(&env);
+			log.visible = true;
+			log.update().unwrap();
+			finish_loading(&mut log);
+			let parent = log.list.copy_items()[1];
+
+			log.search(LogFilterSearchOptions {
+				search_pattern: "current branch".into(),
+				fields: SearchFields::MESSAGE_SUMMARY,
+				options: SearchOptions::FILTER_RESULTS,
+			});
+			if cancel {
+				press(&mut log, env.key_config.keys.exit_popup);
+			}
+			log.hide();
+
+			// Progress and completion share a notification. Wait for
+			// the worker to finish before returning to the log.
+			let deadline = Instant::now() + Duration::from_secs(10);
+			loop {
+				let event = receiver.recv_deadline(deadline).unwrap();
+				log.update_git(event).unwrap();
+				if event == AsyncGitNotification::CommitFilter
+					&& !matches!(
+						&log.search,
+						LogSearch::Searching(job, ..) if job.is_pending()
+					) {
+					break;
+				}
+			}
+
+			log.show().unwrap();
+			assert!(log.can_start_search());
+			assert_eq!(log.is_in_search_mode(), !cancel);
+			assert_eq!(log.selected_commit(), Some(head));
+			assert_eq!(
+				log.list.select_commit(parent).is_ok(),
+				cancel
+			);
+		}
 	}
 
 	#[test]

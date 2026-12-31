@@ -439,6 +439,100 @@ mod tests {
 	}
 
 	#[test]
+	fn refs_enter_finishes_after_lfs_branch_switch() {
+		if !std::process::Command::new("git")
+			.args(["lfs", "version"])
+			.output()
+			.is_ok_and(|output| output.status.success())
+		{
+			assert!(
+				std::env::var_os("GITUI_REQUIRE_LFS_TESTS").is_none()
+			);
+			return;
+		}
+		let _guard = I18N_TEST_LOCK
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner);
+		crate::i18n::set_current_language(
+			crate::i18n::UiLanguage::En,
+		);
+		let (dir, repo) = git2_testing::repo_init();
+		let path = RepoPath::from(dir.path().to_path_buf());
+		repo.config()
+			.unwrap()
+			.set_str("core.hooksPath", ".git/hooks")
+			.unwrap();
+		asyncgit::sync::lfs::initialize(&path).unwrap();
+		std::fs::write(
+			dir.path().join(".gitattributes"),
+			"*.bin filter=lfs -text\n",
+		)
+		.unwrap();
+		asyncgit::sync::stage_add_all(&path, "*", None).unwrap();
+		asyncgit::sync::commit(&path, "track assets").unwrap();
+		let head = repo.head().unwrap().peel_to_commit().unwrap();
+		repo.branch("dev", &head, false).unwrap();
+
+		let mut ui = Gitui::new(
+			CliArgs {
+				theme: PathBuf::from("theme.ron"),
+				select_file: None,
+				repo_path: path,
+				notify_watcher: false,
+				key_bindings_path: None,
+				key_symbols_path: None,
+			},
+			Theme::default(),
+			&KeyConfig::default(),
+			&crate::input::Input::new(),
+			Updater::Ticker,
+		)
+		.unwrap();
+		let mut terminal =
+			Terminal::new(TestBackend::new(120, 16)).unwrap();
+		let deadline = std::time::Instant::now()
+			+ std::time::Duration::from_secs(15);
+		let next = |ui: &mut Gitui| {
+			let note = ui.rx_app.recv_deadline(deadline).unwrap();
+			ui.update_async(AsyncNotification::App(note));
+			note
+		};
+		ui.input_event(KeyCode::Char('3'), KeyModifiers::NONE);
+		while next(&mut ui) != AsyncAppNotification::RefsData {}
+		ui.input_event(KeyCode::Enter, KeyModifiers::NONE);
+		ui.draw(&mut terminal).unwrap();
+		let pending = terminal.backend().to_string();
+		assert!(pending.contains("Checking out"));
+		assert!(!pending.contains("Checking out [Esc]"));
+
+		let mut switched = None;
+		loop {
+			match next(&mut ui) {
+				AsyncAppNotification::LfsHeadUpdated(id) => {
+					switched = Some(id);
+					assert_eq!(
+						repo.head().unwrap().shorthand().unwrap(),
+						"dev"
+					);
+					ui.draw(&mut terminal).unwrap();
+					let view = terminal.backend().to_string();
+					assert!(view.contains("Restoring LFS files"));
+					assert!(!view.contains("Checking out"));
+				}
+				AsyncAppNotification::RepoOperation(id) => {
+					assert_eq!(switched, Some(id));
+					break;
+				}
+				_ => {}
+			}
+		}
+		ui.draw(&mut terminal).unwrap();
+		let view = terminal.backend().to_string();
+		assert!(!view.contains("Checking out"));
+		assert!(!view.contains("Restoring LFS files"));
+	}
+
+	#[test]
 	fn key_five_alias_and_bilingual_switch_work_end_to_end() {
 		let _guard = I18N_TEST_LOCK
 			.lock()

@@ -128,6 +128,10 @@ impl ChangesComponent {
 		self.files.is_file_selected()
 	}
 
+	pub fn selection_file_ref(&self) -> Option<&StatusItem> {
+		self.files.selection_file_ref()
+	}
+
 	///
 	pub fn draw_popup(&self, f: &mut Frame) -> Result<()> {
 		self.files.draw_popup(f)

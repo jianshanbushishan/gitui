@@ -631,28 +631,20 @@ impl LfsTab {
 		}
 	}
 
-	fn trigger_download_selected(&self) {
-		let paths: Vec<String> = if !self.marked_paths.is_empty() {
+	fn trigger_selected(
+		&self,
+		operation: fn(Vec<String>) -> RepoOperation,
+	) {
+		let paths = if !self.marked_paths.is_empty() {
 			self.marked_paths.iter().cloned().collect()
 		} else if let Some(file) = self.selected_file() {
 			vec![file.path.clone()]
 		} else {
+			// An empty list means the entire repository to the backend.
 			return;
 		};
-		self.queue.push(InternalEvent::RepoOperation(
-			RepoOperation::DownloadLfs(paths),
-		));
-	}
-
-	fn trigger_restore(&self) {
-		let paths: Vec<String> = if self.marked_paths.is_empty() {
-			Vec::new()
-		} else {
-			self.marked_paths.iter().cloned().collect()
-		};
-		self.queue.push(InternalEvent::RepoOperation(
-			RepoOperation::RestoreLfs(paths),
-		));
+		self.queue
+			.push(InternalEvent::RepoOperation(operation(paths)));
 	}
 
 	fn handle_text_input(
@@ -1707,6 +1699,11 @@ impl Component for LfsTab {
 				));
 				out.push(CommandInfo::new(
 					strings::commands::lfs_restore(),
+					has_file || !self.marked_paths.is_empty(),
+					true,
+				));
+				out.push(CommandInfo::new(
+					strings::commands::lfs_restore_all(),
 					self.has_lfs_repo(),
 					true,
 				));
@@ -1926,7 +1923,9 @@ impl Component for LfsTab {
 					} else if k.code == KeyCode::Char('d')
 						&& k.modifiers.is_empty()
 					{
-						self.trigger_download_selected();
+						self.trigger_selected(
+							RepoOperation::DownloadLfs,
+						);
 						return Ok(EventState::Consumed);
 					} else if k.code == KeyCode::Char('D')
 						&& is_shift_or_plain(k.modifiers)
@@ -1940,7 +1939,20 @@ impl Component for LfsTab {
 					} else if k.code == KeyCode::Char('r')
 						&& k.modifiers.is_empty()
 					{
-						self.trigger_restore();
+						self.trigger_selected(
+							RepoOperation::RestoreLfs,
+						);
+						return Ok(EventState::Consumed);
+					} else if k.code == KeyCode::Char('r')
+						&& k.modifiers
+							== crossterm::event::KeyModifiers::ALT
+						&& self.has_lfs_repo()
+					{
+						self.queue.push(
+							InternalEvent::RepoOperation(
+								RepoOperation::RestoreLfs(Vec::new()),
+							),
+						);
 						return Ok(EventState::Consumed);
 					}
 				}
@@ -2162,7 +2174,7 @@ mod tests {
 		);
 		tab.toggle_mark_current();
 		tab.move_selection(ScrollType::Home);
-		tab.trigger_download_selected();
+		tab.trigger_selected(RepoOperation::DownloadLfs);
 		assert!(matches!(
 			env.queue.pop(),
 			Some(InternalEvent::RepoOperation(RepoOperation::DownloadLfs(paths)))
@@ -2336,6 +2348,43 @@ mod tests {
 		let rendered = terminal.backend().to_string();
 		assert!(rendered.contains("does not use Git LFS"));
 		assert!(rendered.contains("[⇧I]"));
+	}
+
+	#[test]
+	fn restore_requires_a_selection_or_explicit_restore_all() {
+		let env = Environment::test_env();
+		let mut tab = LfsTab::new(&env);
+		tab.visible = true;
+		tab.set_overview(Some(sample_overview().into()));
+		let restore = |mods| {
+			Event::Key(KeyEvent::new(KeyCode::Char('r'), mods))
+		};
+		tab.move_selection(ScrollType::End);
+		tab.event(&restore(KeyModifiers::NONE)).unwrap();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::RepoOperation(RepoOperation::RestoreLfs(paths)))
+				if paths == ["assets/audio/rain.wav"]
+		));
+		tab.toggle_mark_current();
+		tab.move_selection(ScrollType::Home);
+		tab.event(&restore(KeyModifiers::NONE)).unwrap();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::RepoOperation(RepoOperation::RestoreLfs(paths)))
+				if paths == ["assets/audio/rain.wav"]
+		));
+		tab.marked_paths.clear();
+		tab.file_filter = LfsFileFilter::Cached;
+		tab.update_filter();
+		tab.event(&restore(KeyModifiers::NONE)).unwrap();
+		assert!(env.queue.pop().is_none());
+		tab.event(&restore(KeyModifiers::ALT)).unwrap();
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::RepoOperation(RepoOperation::RestoreLfs(paths)))
+				if paths.is_empty()
+		));
 	}
 
 	#[test]

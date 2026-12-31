@@ -23,7 +23,7 @@ use crate::{
 use anyhow::Result;
 use asyncgit::{
 	sync::diff::DiffLinePosition, sync::PairedEdit, DiffLineType,
-	DiffType, FileDiff,
+	DiffType, FileDiff, StatusItemType,
 };
 use bytesize::ByteSize;
 use crossterm::event::{Event, KeyCode, KeyModifiers};
@@ -146,6 +146,7 @@ struct EditGuard {
 
 /// Native in-process diff viewer supporting Unified and Side-by-Side modes
 /// with syntax highlighting, cached word-diff, and exact line/hunk staging.
+#[allow(clippy::struct_excessive_bools)]
 pub struct DiffComponent {
 	diff: Option<Arc<FileDiff>>,
 	model: ModelSlot,
@@ -164,6 +165,7 @@ pub struct DiffComponent {
 	theme: SharedTheme,
 	key_config: SharedKeyConfig,
 	is_immutable: bool,
+	allow_external_diff: bool,
 	options: SharedOptions,
 	diff_mode: DiffMode,
 	/// Optional `(index, total)` position of the current file in the parent list.
@@ -200,6 +202,7 @@ impl DiffComponent {
 			theme: env.theme.clone(),
 			key_config: env.key_config.clone(),
 			is_immutable,
+			allow_external_diff: true,
 			options: env.options.clone(),
 			diff_mode,
 			file_position: None,
@@ -526,6 +529,19 @@ impl DiffComponent {
 
 	fn can_scroll(&self) -> bool {
 		self.lines_count() > 1
+	}
+
+	pub const fn supports_diff_actions(
+		status: StatusItemType,
+	) -> bool {
+		!matches!(
+			status,
+			StatusItemType::New | StatusItemType::Deleted
+		)
+	}
+
+	pub const fn set_allow_external_diff(&mut self, allow: bool) {
+		self.allow_external_diff = allow;
 	}
 
 	pub fn current(&self) -> (String, bool) {
@@ -1309,7 +1325,7 @@ impl Component for DiffComponent {
 
 		out.push(CommandInfo::new(
 			strings::commands::external_diff(&self.key_config),
-			!self.current.path.is_empty(),
+			self.allow_external_diff && !self.current.path.is_empty(),
 			self.focused(),
 		));
 		out.push(CommandInfo::new(
@@ -1366,7 +1382,8 @@ impl Component for DiffComponent {
 				{
 					return Ok(EventState::Consumed);
 				}
-				return if !self.current.path.is_empty()
+				return if self.allow_external_diff
+					&& !self.current.path.is_empty()
 					&& key_match(
 						e,
 						self.key_config.keys.external_diff,

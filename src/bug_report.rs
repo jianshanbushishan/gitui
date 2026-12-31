@@ -9,7 +9,7 @@ use bugreport::{
 
 pub fn generate_bugreport() {
 	bugreport!()
-		.info(SoftwareVersion::default())
+		.info(SoftwareVersion::custom(env!("GITUI_BUILD_NAME")))
 		.info(OperatingSystem::default())
 		.info(CompileTimeInformation::default())
 		.info(EnvironmentVariables::list(&[

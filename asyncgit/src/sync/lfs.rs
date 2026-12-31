@@ -166,15 +166,14 @@ pub(crate) fn git(
 }
 
 fn blob_pointer_in_odb(
-	repo: &Repository,
 	odb: &git2::Odb<'_>,
 	id: git2::Oid,
-) -> Option<LfsPointer> {
-	let (size, kind) = odb.read_header(id).ok()?;
+) -> Result<Option<LfsPointer>> {
+	let (size, kind) = odb.read_header(id)?;
 	if kind != ObjectType::Blob || size >= POINTER_LIMIT {
-		return None;
+		return Ok(None);
 	}
-	parse_pointer(repo.find_blob(id).ok()?.content())
+	Ok(parse_pointer(odb.read(id)?.data()))
 }
 
 fn blob_pointer(
@@ -182,7 +181,7 @@ fn blob_pointer(
 	id: git2::Oid,
 ) -> Option<LfsPointer> {
 	let odb = repo.odb().ok()?;
-	blob_pointer_in_odb(repo, &odb, id)
+	blob_pointer_in_odb(&odb, id).ok().flatten()
 }
 
 fn index_pointer(
@@ -548,7 +547,8 @@ pub(crate) fn ensure_push_hook(
 			let id = delta.new_file().id();
 			if !id.is_zero()
 				&& inspected.insert(id)
-				&& blob_pointer_in_odb(repo, &odb, id).is_some()
+				&& blob_pointer_in_odb(&odb, id)
+					.is_ok_and(|pointer| pointer.is_some())
 			{
 				return Err(refuse());
 			}
@@ -1079,7 +1079,55 @@ fn list_files(
 	Ok(list.files.unwrap_or_default())
 }
 
-pub(crate) fn checkout_local(
+pub(super) fn head_tree(
+	repo: &Repository,
+) -> Result<Option<git2::Tree<'_>>> {
+	match repo.head() {
+		Ok(head) => Ok(Some(head.peel_to_tree()?)),
+		Err(error)
+			if error.code() == git2::ErrorCode::UnbornBranch =>
+		{
+			Ok(None)
+		}
+		Err(error) => Err(error.into()),
+	}
+}
+
+/// A branch switch writes pointers only for incoming changes. A full LFS
+/// inventory here also expands unrelated pointers and can trigger many
+/// additional repository scans, one per checkout batch.
+pub(super) fn checkout_changed(
+	repo: &Repository,
+	before: Option<&git2::Tree<'_>>,
+) -> Result<()> {
+	let after = repo.head()?.peel_to_tree()?;
+	let diff = repo.diff_tree_to_tree(before, Some(&after), None)?;
+	let odb = repo.odb()?;
+	let mut paths = Vec::new();
+	for delta in diff.deltas() {
+		let file = delta.new_file();
+		if file.id() == delta.old_file().id()
+			|| !matches!(
+				file.mode(),
+				git2::FileMode::Blob | git2::FileMode::BlobExecutable
+			)
+			|| blob_pointer_in_odb(&odb, file.id())?.is_none()
+		{
+			continue;
+		}
+		if let Some(path) = file.path() {
+			paths.push(checked_path(path)?);
+		}
+	}
+	if paths.is_empty() {
+		return Ok(());
+	}
+	// Git can carry local edits across a switch. Only expand pointers
+	// that still match both the target tree and the refreshed index.
+	checkout_index_paths(repo, &paths, Some(&after), &lfs_env(repo)?)
+}
+
+fn checkout_local(
 	repo: &Repository,
 	path: Option<&Path>,
 ) -> Result<()> {
@@ -1339,6 +1387,7 @@ pub(super) fn pull_fast_forward(
 	branch: &git2::Reference<'_>,
 	before: &git2::Commit<'_>,
 	target: &git2::Commit<'_>,
+	updating_lfs: impl FnOnce(),
 ) -> Result<()> {
 	require_ready(repo)?;
 	if !pull_head_matches(repo, branch, before.id())? {
@@ -1370,6 +1419,7 @@ pub(super) fn pull_fast_forward(
 			"Git could not complete the fast-forward. Review the working tree for partially updated files before retrying.\n{error}"
 		)));
 	}
+	updating_lfs();
 	hydrate_pull_paths(repo, branch, before, target)
 		.map_err(|error| pull_restore_error(&error))
 }
@@ -1714,6 +1764,9 @@ fn download_inner(
 	if let Some(progress) = progress {
 		progress(DownloadProgress::Restoring);
 	}
+	if let Some(cancelled) = cancelled {
+		check_cancelled(cancelled)?;
+	}
 	if let Some(path) = path {
 		return checkout_index_paths(
 			&repo,
@@ -1844,9 +1897,7 @@ pub fn overview(repo_path: &RepoPath) -> Result<LfsOverview> {
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
 	if cancelled.load(Ordering::Relaxed) {
-		return Err(Error::Generic(
-			"Git LFS scan cancelled.".into(),
-		));
+		return Err(Error::LfsCancelled);
 	}
 	Ok(())
 }
@@ -2000,23 +2051,9 @@ fn indexed_paths(
 	if repo.is_bare() || index.has_conflicts() {
 		return Ok(None);
 	}
-	let tree = match repo.head() {
-		Ok(head) => Some(head.peel_to_tree()?),
-		Err(error)
-			if error.code() == git2::ErrorCode::UnbornBranch =>
-		{
-			None
-		}
-		Err(error) => return Err(error.into()),
-	};
+	let tree = head_tree(repo)?;
 	let odb = repo.odb()?;
-	let pointer = |id| -> Result<Option<LfsPointer>> {
-		let (size, kind) = odb.read_header(id)?;
-		if kind != ObjectType::Blob || size >= POINTER_LIMIT {
-			return Ok(None);
-		}
-		Ok(parse_pointer(odb.read(id)?.data()))
-	};
+	let pointer = |id| blob_pointer_in_odb(&odb, id);
 	let mut paths = Vec::new();
 	for entry in index.iter() {
 		check_cancelled(cancelled)?;
@@ -2087,7 +2124,9 @@ fn overview_paths(
 			}
 			if let Some(pointer) =
 				idx.get_path(Path::new(&file.name), 0).and_then(
-					|entry| blob_pointer_in_odb(repo, &odb, entry.id),
+					|entry| {
+						blob_pointer_in_odb(&odb, entry.id).ok().flatten()
+					},
 				) {
 				if !file.oid.as_deref().is_some_and(valid_oid) {
 					file.oid = Some(pointer.oid);
@@ -2659,6 +2698,7 @@ pub fn download_paths_with_progress_cancellable(
 		));
 	}
 	progress(DownloadProgress::Restoring);
+	check_cancelled(cancelled)?;
 	checkout_index_paths(&repo, &eligible_paths, Some(&tree), &env)
 }
 

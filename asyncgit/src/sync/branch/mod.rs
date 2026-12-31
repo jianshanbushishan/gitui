@@ -401,6 +401,28 @@ pub fn checkout_branch(
 	repo_path: &RepoPath,
 	branch_name: &str,
 ) -> Result<()> {
+	checkout_local(repo_path, branch_name, || {})
+}
+
+/// Switch to a local or tracking branch. For LFS checkouts, notify the
+/// caller after Git switches HEAD and before restoring cached content.
+pub fn checkout_branch_with_progress(
+	repo_path: &RepoPath,
+	branch: &BranchInfo,
+	restoring_lfs: impl FnOnce(),
+) -> Result<()> {
+	if branch.is_local() {
+		checkout_local(repo_path, &branch.name, restoring_lfs)
+	} else {
+		checkout_remote(repo_path, branch, restoring_lfs)
+	}
+}
+
+fn checkout_local(
+	repo_path: &RepoPath,
+	branch_name: &str,
+	restoring_lfs: impl FnOnce(),
+) -> Result<()> {
 	scope_time!("checkout_branch");
 
 	let repo = repo(repo_path)?;
@@ -413,6 +435,7 @@ pub fn checkout_branch(
 		return switch_lfs(
 			&repo,
 			["switch", "--no-guess", "--", branch_name],
+			restoring_lfs,
 		);
 	}
 
@@ -440,6 +463,15 @@ pub fn checkout_commit(
 	repo_path: &RepoPath,
 	commit_hash: CommitId,
 ) -> Result<()> {
+	checkout_commit_with_progress(repo_path, commit_hash, || {})
+}
+
+/// As with branch checkout, signal when HEAD has moved before restoring LFS.
+pub fn checkout_commit_with_progress(
+	repo_path: &RepoPath,
+	commit_hash: CommitId,
+	restoring_lfs: impl FnOnce(),
+) -> Result<()> {
 	scope_time!("checkout_commit");
 
 	let repo = repo(repo_path)?;
@@ -449,6 +481,7 @@ pub fn checkout_commit(
 		return switch_lfs(
 			&repo,
 			["switch", "--detach", "--", &target],
+			restoring_lfs,
 		);
 	}
 	let cur_ref = repo.head()?;
@@ -478,6 +511,14 @@ pub fn checkout_remote_branch(
 	repo_path: &RepoPath,
 	branch: &BranchInfo,
 ) -> Result<()> {
+	checkout_remote(repo_path, branch, || {})
+}
+
+fn checkout_remote(
+	repo_path: &RepoPath,
+	branch: &BranchInfo,
+	restoring_lfs: impl FnOnce(),
+) -> Result<()> {
 	scope_time!("checkout_remote_branch");
 
 	let repo = repo(repo_path)?;
@@ -488,6 +529,7 @@ pub fn checkout_remote_branch(
 		return switch_lfs(
 			&repo,
 			["switch", "--track", "--", &branch.reference],
+			restoring_lfs,
 		);
 	}
 	let cur_ref = repo.head()?;
@@ -538,10 +580,13 @@ fn ensure_clean_for_lfs_checkout(repo: &Repository) -> Result<()> {
 fn switch_lfs(
 	repo: &Repository,
 	args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
+	restoring_lfs: impl FnOnce(),
 ) -> Result<()> {
 	lfs::require_ready(repo)?;
+	let before = lfs::head_tree(repo)?;
 	lfs::git(repo, args, true)?;
-	lfs::checkout_local(repo, None).map_err(|error| {
+	restoring_lfs();
+	lfs::checkout_changed(repo, before.as_ref()).map_err(|error| {
 		Error::Generic(format!("Git checkout succeeded, but local LFS content could not be restored: {error}"))
 	})
 }

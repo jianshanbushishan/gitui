@@ -8,6 +8,10 @@ pub enum Error {
 	#[error("`{0}`")]
 	Generic(String),
 
+	/// A cancellable LFS command stopped before writing worktree files.
+	#[error("Git LFS operation cancelled.")]
+	LfsCancelled,
+
 	/// A fast-forward is unavailable or disabled; a merge is required.
 	#[error("git: {0}")]
 	FastForwardNotPossible(&'static str),

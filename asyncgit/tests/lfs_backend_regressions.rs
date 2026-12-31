@@ -1,6 +1,7 @@
 //! Regression coverage for literal paths and index-based LFS restoration.
 
 use asyncgit::sync::{
+	checkout_branch,
 	diff::{get_staged_line_stats, get_unstaged_line_stats},
 	reset_stage, reset_workdir, stage_add_all, stage_add_file,
 	status::get_status_split,
@@ -42,6 +43,53 @@ fn fixture() -> Option<(tempfile::TempDir, RepoPath)> {
 	git(root, &["lfs", "install", "--local"]);
 	let path = root.to_path_buf().into();
 	Some((temp, path))
+}
+
+#[test]
+fn branch_switch_only_restores_changed_lfs_pointers() {
+	let Some((temp, repo)) = fixture() else {
+		return;
+	};
+	let root = temp.path();
+	let changed = root.join("asset [1].bin");
+	let skipped = root.join("asset 1.bin");
+	fs::write(
+		root.join(".gitattributes"),
+		"*.bin filter=lfs -text\n",
+	)
+	.unwrap();
+	fs::write(&changed, b"first\0version").unwrap();
+	fs::write(&skipped, b"unchanged\0asset").unwrap();
+	git(root, &["add", "."]);
+	git(root, &["commit", "-m", "initial"]);
+	git(root, &["branch", "dev"]);
+	fs::write(&changed, b"second\0version").unwrap();
+	git(root, &["commit", "-am", "change one asset"]);
+
+	// A clean pointer deliberately left unexpanded on both branches.
+	let pointer = git(root, &["show", ":asset 1.bin"]);
+	fs::remove_file(&skipped).unwrap();
+	git(
+		root,
+		&[
+			"-c",
+			"filter.lfs.process=git-lfs filter-process --skip",
+			"checkout",
+			"HEAD",
+			"--",
+			"asset 1.bin",
+		],
+	);
+	assert_eq!(fs::read(&skipped).unwrap(), pointer);
+	assert!(git(root, &["status", "--porcelain"]).is_empty());
+	checkout_branch(&repo, "dev").unwrap();
+	assert_eq!(fs::read(&changed).unwrap(), b"first\0version");
+	assert_eq!(fs::read(&skipped).unwrap(), pointer);
+	assert!(git(root, &["status", "--porcelain"]).is_empty());
+
+	checkout_branch(&repo, "main").unwrap();
+	assert_eq!(fs::read(&changed).unwrap(), b"second\0version");
+	assert_eq!(fs::read(&skipped).unwrap(), pointer);
 }
 
 #[test]
@@ -236,7 +284,107 @@ fn discard_all_restores_changed_paths_without_touching_unchanged_pointers(
 }
 
 #[test]
-fn discard_all_preserves_ignored_files_in_the_way_of_tracked_paths() {
+fn discard_directory_only_restores_changed_files_in_literal_scope() {
+	let Some((temp, repo)) = fixture() else {
+		return;
+	};
+	let root = temp.path();
+	let selected = root.join("assets [1]");
+	let other = root.join("assets 1");
+	fs::create_dir(&selected).unwrap();
+	fs::create_dir(&other).unwrap();
+	fs::write(
+		root.join(".gitattributes"),
+		"*.bin filter=lfs -text\n",
+	)
+	.unwrap();
+	fs::write(selected.join(".gitignore"), "ignored/\n").unwrap();
+	fs::write(selected.join("skipped.bin"), b"cached\0asset")
+		.unwrap();
+	fs::write(selected.join("changed.bin"), b"original\0asset")
+		.unwrap();
+	fs::write(other.join("notes.txt"), "original").unwrap();
+	git(root, &["add", "."]);
+	git(root, &["commit", "-m", "initial"]);
+
+	let pointer = git(root, &["show", ":assets [1]/skipped.bin"]);
+	fs::remove_file(selected.join("skipped.bin")).unwrap();
+	git(
+		root,
+		&[
+			"-c",
+			"filter.lfs.process=git-lfs filter-process --skip",
+			"--literal-pathspecs",
+			"checkout",
+			"HEAD",
+			"--",
+			"assets [1]/skipped.bin",
+		],
+	);
+	assert_eq!(
+		fs::read(selected.join("skipped.bin")).unwrap(),
+		pointer
+	);
+	assert!(git(root, &["status", "--porcelain"]).is_empty());
+	fs::write(selected.join("changed.bin"), b"staged\0asset")
+		.unwrap();
+	stage_add_file(&repo, Path::new("assets [1]/changed.bin"))
+		.unwrap();
+	let staged = git(root, &["diff", "--cached", "--binary"]);
+	fs::write(selected.join("changed.bin"), b"local\0asset").unwrap();
+	fs::write(selected.join(".gitignore"), "private.txt\n").unwrap();
+	fs::write(selected.join("private.txt"), "ignored locally")
+		.unwrap();
+	fs::write(selected.join("temp.txt"), "discard").unwrap();
+	fs::write(other.join("notes.txt"), "local edits").unwrap();
+	fs::write(other.join("temp.txt"), "keep").unwrap();
+
+	reset_workdir(&repo, "assets [1]").unwrap();
+	assert_eq!(
+		fs::read(selected.join("skipped.bin")).unwrap(),
+		pointer
+	);
+	assert_eq!(
+		fs::read(selected.join("changed.bin")).unwrap(),
+		b"staged\0asset"
+	);
+	assert_eq!(git(root, &["diff", "--cached", "--binary"]), staged);
+	assert_eq!(
+		fs::read(selected.join(".gitignore")).unwrap(),
+		b"ignored/\n"
+	);
+	assert_eq!(
+		fs::read(selected.join("private.txt")).unwrap(),
+		b"ignored locally"
+	);
+	assert!(!selected.join("temp.txt").exists());
+	assert_eq!(
+		fs::read(other.join("notes.txt")).unwrap(),
+		b"local edits"
+	);
+	assert!(other.join("temp.txt").exists());
+}
+
+#[test]
+fn discard_untracked_file_only_cleans_the_literal_selection() {
+	let Some((temp, repo)) = fixture() else {
+		return;
+	};
+	let root = temp.path();
+	fs::write(
+		root.join(".gitattributes"),
+		"*.bin filter=lfs -text\n",
+	)
+	.unwrap();
+	fs::write(root.join("asset [1].bin"), "discard").unwrap();
+	fs::write(root.join("asset 1.bin"), "keep").unwrap();
+	reset_workdir(&repo, "asset [1].bin").unwrap();
+	assert!(!root.join("asset [1].bin").exists());
+	assert_eq!(fs::read(root.join("asset 1.bin")).unwrap(), b"keep");
+}
+
+#[test]
+fn discard_preserves_ignored_files_in_the_way_of_tracked_paths() {
 	let Some((temp, repo)) = fixture() else {
 		return;
 	};
@@ -255,12 +403,18 @@ fn discard_all_preserves_ignored_files_in_the_way_of_tracked_paths() {
 	fs::create_dir(root.join("asset.bin")).unwrap();
 	fs::write(root.join("asset.bin/ignored.log"), "local content")
 		.unwrap();
-	let error = reset_workdir(&repo, "*").unwrap_err().to_string();
-	assert!(error.contains("stopped to protect files"), "{error}");
-	assert_eq!(
-		fs::read(root.join("asset.bin/ignored.log")).unwrap(),
-		b"local content"
-	);
+	for path in ["asset.bin", "*"] {
+		let error =
+			reset_workdir(&repo, path).unwrap_err().to_string();
+		assert!(
+			error.contains("stopped to protect files"),
+			"{error}"
+		);
+		assert_eq!(
+			fs::read(root.join("asset.bin/ignored.log")).unwrap(),
+			b"local content"
+		);
+	}
 	assert!(git(root, &["diff", "--cached"]).is_empty());
 }
 

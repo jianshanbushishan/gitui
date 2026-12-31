@@ -5,6 +5,7 @@ use crate::components::{
 use crate::{
 	ai_commit,
 	app::Environment,
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	options::{AiCommitBackend, SharedOptions},
 	queue::{InternalEvent, NeedsUpdate, Queue},
@@ -354,26 +355,35 @@ impl CommitPopup {
 	}
 
 	pub fn update_async(&mut self, ev: AsyncNotification) {
-		if ev
-			== AsyncNotification::App(
-				AsyncAppNotification::CommitPrepared,
-			) {
-			self.finish_prepare();
+		let AsyncNotification::App(note) = ev else {
 			return;
+		};
+		match note {
+			AsyncAppNotification::CommitPrepared => {
+				self.finish_prepare();
+			}
+			AsyncAppNotification::CommitWritten
+				if self.commit_pending =>
+			{
+				self.input.set_title(
+					tr(
+						"Commit saved · Finishing post-commit…",
+						"提交已保存 · 正在完成 post-commit…",
+					)
+					.to_owned(),
+				);
+			}
+			AsyncAppNotification::CommitDone => {
+				self.finish_async_commit();
+			}
+			AsyncAppNotification::AiCommitMessage => {
+				self.finish_ai_message();
+			}
+			_ => {}
 		}
-		if ev
-			== AsyncNotification::App(
-				AsyncAppNotification::CommitDone,
-			) {
-			self.finish_async_commit();
-			return;
-		}
-		if ev
-			!= AsyncNotification::App(
-				AsyncAppNotification::AiCommitMessage,
-			) {
-			return;
-		}
+	}
+
+	fn finish_ai_message(&mut self) {
 		let finished = self
 			.ai_result
 			.lock()
@@ -570,7 +580,10 @@ impl CommitPopup {
 				self.options.borrow_mut().set_commit_draft(None);
 				if let Some(err) = post_hook_error {
 					self.queue.push(InternalEvent::ShowErrorMsg(
-						format!("post-commit hook error:\n{err}"),
+						format!("{}\n{err}", tr(
+							"Commit saved, but the post-commit hook failed.",
+							"提交已保存，但 post-commit 钩子执行失败。",
+						)),
 					));
 				} else {
 					self.queue.push(InternalEvent::ShowToast(
@@ -922,13 +935,16 @@ impl CommitPopup {
 			Mode::Revert => strings::commit_title_revert(),
 			Mode::Reword(_) => strings::commit_reword_title(),
 		};
-		self.input.set_title(format!("{base_title} · Committing…"));
+		self.input.set_title(format!(
+			"{base_title} · {}",
+			tr("Committing…", "正在提交…")
+		));
 
-		thread::Builder::new()
+		let worker = thread::Builder::new()
 			.name("gitui-commit".to_owned())
 			.spawn(move || {
 				let outcome = Self::run_commit_job(
-					&repo, mode, &merge_ids, verify, raw_msg,
+					&repo, mode, &merge_ids, verify, raw_msg, &sender,
 				);
 				if let std::result::Result::Ok(mut slot) =
 					result_slot.lock()
@@ -936,7 +952,12 @@ impl CommitPopup {
 					*slot = Some(outcome);
 				}
 				let _ = sender.send(AsyncAppNotification::CommitDone);
-			})?;
+			});
+		if let Err(error) = worker {
+			self.commit_pending = false;
+			self.restore_mode_title();
+			return Err(error.into());
+		}
 
 		Ok(())
 	}
@@ -947,6 +968,7 @@ impl CommitPopup {
 		merge_ids: &[CommitId],
 		verify: bool,
 		raw_msg: String,
+		sender: &Sender<AsyncAppNotification>,
 	) -> CommitJobOutcome {
 		if verify {
 			match sync::hooks_pre_commit(repo) {
@@ -1006,6 +1028,7 @@ impl CommitPopup {
 			Err(e) => return CommitJobOutcome::Error(e.to_string()),
 		};
 
+		let _ = sender.send(AsyncAppNotification::CommitWritten);
 		let post_hook_error = match sync::hooks_post_commit(repo) {
 			std::result::Result::Ok(HookResult::NotOk(e)) => {
 				log::error!("post-commit hook error: {e}");
@@ -1906,6 +1929,63 @@ mod ai_tests {
 		popup.update_async(AsyncNotification::App(
 			AsyncAppNotification::AiCommitMessage,
 		));
+	}
+
+	#[test]
+	fn post_commit_failure_reports_that_the_commit_was_saved() {
+		let (dir, repo, mut popup, _) = staged_popup();
+		let mut config = repo.config().unwrap();
+		config.set_str("user.name", "Test").unwrap();
+		config
+			.set_str("user.email", "test@example.invalid")
+			.unwrap();
+		config.set_bool("commit.gpgsign", false).unwrap();
+		config.set_str("core.hooksPath", ".git/hooks").unwrap();
+		let hook = dir.path().join(".git/hooks/post-commit");
+		std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+		std::fs::write(
+			&hook,
+			"#!/bin/sh\necho hook-rejected >&2\nexit 1\n",
+		)
+		.unwrap();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(
+				&hook,
+				std::fs::Permissions::from_mode(0o755),
+			)
+			.unwrap();
+		}
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		popup.ai_sender = sender;
+		popup.input.set_text("saved".into());
+		popup.commit().unwrap();
+		let next = || {
+			receiver.recv_timeout(Duration::from_secs(10)).unwrap()
+		};
+		let note = next();
+		assert_eq!(note, AsyncAppNotification::CommitWritten);
+		let head = repo.head().unwrap().peel_to_commit().unwrap();
+		assert_eq!(head.summary().unwrap(), Some("saved"));
+		popup.update_async(AsyncNotification::App(note));
+		assert!(popup.input.title().contains("post-commit"));
+		assert!(!popup.can_commit());
+		let done = next();
+		assert_eq!(done, AsyncAppNotification::CommitDone);
+		popup.update_async(AsyncNotification::App(done));
+		assert!(!popup.commit_pending);
+		while let Some(event) = popup.queue.pop() {
+			if let InternalEvent::ShowErrorMsg(message) = event {
+				assert!(message.contains("hook-rejected"));
+				assert!(
+					message.contains("Commit saved")
+						|| message.contains("提交已保存")
+				);
+				return;
+			}
+		}
+		panic!("missing post-commit failure message");
 	}
 
 	#[test]

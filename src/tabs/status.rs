@@ -958,6 +958,25 @@ impl Status {
 		}
 	}
 
+	fn focused_file_status(&self) -> Option<StatusItemType> {
+		match self.focus {
+			Focus::WorkDir => {
+				self.index_wd.selection_file_ref().map(|i| i.status)
+			}
+			Focus::Stage => {
+				self.index.selection_file_ref().map(|i| i.status)
+			}
+			Focus::Diff => None,
+		}
+	}
+
+	fn can_show_diff_actions(&self) -> bool {
+		self.can_focus_diff()
+			&& self
+				.focused_file_status()
+				.is_some_and(DiffComponent::supports_diff_actions)
+	}
+
 	fn is_focus_on_diff(&self) -> bool {
 		self.focus == Focus::Diff
 	}
@@ -1539,6 +1558,10 @@ impl Status {
 				self.sync_right_focus();
 			}
 
+			self.diff.set_allow_external_diff(
+				DiffComponent::supports_diff_actions(item.status),
+			);
+
 			if self.diff.current() == (path.clone(), is_stage) {
 				if let Some((params, last)) =
 					self.git_diff.last_arc()?
@@ -1756,10 +1779,11 @@ impl Status {
 			)
 			.order(strings::order::NAV),
 		);
+		let show_diff_actions = self.can_show_diff_actions();
 		out.push(
 			CommandInfo::new(
 				strings::commands::diff_focus_right(&self.key_config),
-				self.can_focus_diff(),
+				show_diff_actions,
 				(self.visible && !focus_on_diff) || force_all,
 			)
 			.order(strings::order::NAV),
@@ -1767,7 +1791,7 @@ impl Status {
 		out.push(
 			CommandInfo::new(
 				strings::commands::external_diff(&self.key_config),
-				self.can_focus_diff(),
+				show_diff_actions,
 				(self.visible && !focus_on_diff) || force_all,
 			)
 			.order(strings::order::NAV),
@@ -2744,6 +2768,148 @@ mod tests {
 		assert!(!uses_full_file_preview(StatusItemType::Typechange));
 		assert!(!uses_full_file_preview(StatusItemType::Conflicted));
 	}
+
+	#[test]
+	fn diff_actions_hidden_for_new_and_deleted_status_items() {
+		use crate::{
+			app::Environment, components::Component,
+			queue::InternalEvent,
+		};
+		use crossterm::event::{
+			Event, KeyCode, KeyEvent, KeyModifiers,
+		};
+
+		let (dir, _git) = git2_testing::repo_init();
+		let mut env = Environment::test_env();
+		*env.repo.get_mut() = dir.path().to_path_buf().into();
+		let (git_tx, _git_rx) = crossbeam_channel::unbounded();
+		env.sender_git = git_tx;
+		let (app_tx, _app_rx) = crossbeam_channel::unbounded();
+		env.sender_app = app_tx;
+		let mut status = Status::new(&env);
+		status.visible = true;
+
+		let diff_right =
+			crate::strings::commands::diff_focus_right(
+				&env.key_config,
+			);
+		let ext_diff = crate::strings::commands::external_diff(
+			&env.key_config,
+		);
+		let d_event = Event::Key(KeyEvent::new(
+			KeyCode::Char('d'),
+			KeyModifiers::NONE,
+		));
+
+		for (staged, target, kind) in [
+			(
+				false,
+				super::DiffTarget::WorkingDir,
+				asyncgit::DiffType::WorkDir,
+			),
+			(
+				true,
+				super::DiffTarget::Stage,
+				asyncgit::DiffType::Stage,
+			),
+		] {
+			for (item_status, expect_actions) in [
+				(StatusItemType::New, false),
+				(StatusItemType::Deleted, false),
+				(StatusItemType::Modified, true),
+				(StatusItemType::Renamed, true),
+				(StatusItemType::Typechange, true),
+				(StatusItemType::Conflicted, true),
+			] {
+				status.focus = if staged {
+					super::Focus::Stage
+				} else {
+					super::Focus::WorkDir
+				};
+				status.set_diff_target(target);
+				status.sync_right_focus();
+				let path = "item.rs";
+				let tree = if staged {
+					&mut status.index
+				} else {
+					&mut status.index_wd
+				};
+				tree.set_items(&[asyncgit::StatusItem {
+					path: path.into(),
+					status: item_status,
+				}])
+				.unwrap();
+
+				assert!(status.can_focus_diff());
+				let mut commands = Vec::new();
+				status.commands_nav(&mut commands, false);
+				assert_eq!(
+					commands.iter().any(|c| c.text == diff_right
+						&& c.show_in_quickbar()),
+					expect_actions,
+					"{item_status:?} staged={staged} diff_right"
+				);
+				assert_eq!(
+					commands.iter().any(|c| c.text == ext_diff
+						&& c.show_in_quickbar()),
+					expect_actions,
+					"{item_status:?} staged={staged} ext_diff"
+				);
+
+				env.queue.clear();
+				let _ = status.event(&d_event).unwrap();
+				assert_eq!(
+					matches!(
+						env.queue.pop(),
+						Some(InternalEvent::OpenExternalDiff(p, actual))
+							if p == path && actual == kind
+					),
+					expect_actions,
+					"{item_status:?} staged={staged} press d"
+				);
+
+				if item_status != StatusItemType::New {
+					status.diff.set_allow_external_diff(
+						crate::components::DiffComponent::supports_diff_actions(
+							item_status,
+						),
+					);
+					status.diff.update(
+						path.into(),
+						staged,
+						std::sync::Arc::new(
+							asyncgit::FileDiff::default(),
+						),
+						kind.clone(),
+					);
+					status.focus = super::Focus::Diff;
+					status.right_pane = RightPane::Diff;
+					status.sync_right_focus();
+
+					let mut focused_cmds = Vec::new();
+					status.commands(&mut focused_cmds, false);
+					assert_eq!(
+						focused_cmds.iter().any(|c| c.text == ext_diff
+							&& c.show_in_quickbar()),
+						expect_actions,
+						"{item_status:?} staged={staged} focused diff ext_diff"
+					);
+
+					env.queue.clear();
+					let _ = status.event(&d_event).unwrap();
+					assert_eq!(
+						matches!(
+							env.queue.pop(),
+							Some(InternalEvent::OpenExternalDiff(p, actual))
+								if p == path && actual == kind
+						),
+						expect_actions,
+						"{item_status:?} staged={staged} focused diff press d"
+					);
+				}
+			}
+		}
+	}
 }
 
 impl Component for Status {
@@ -3096,7 +3262,7 @@ impl Component for Status {
 						return Ok(EventState::Consumed);
 					}
 				}
-				if self.can_focus_diff()
+				if self.can_show_diff_actions()
 					&& key_match(
 						k,
 						self.key_config.keys.external_diff,

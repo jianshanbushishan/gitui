@@ -5,6 +5,7 @@ use crate::{
 		visibility_blocking, CommandBlocking, CommandInfo, Component,
 		CredComponent, DrawableComponent, EventState,
 	},
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, NeedsUpdate, Queue},
 	strings,
@@ -108,10 +109,7 @@ impl FetchPopup {
 
 	///
 	pub fn update_git(&mut self, ev: AsyncGitNotification) {
-		if self.pending
-			&& self.is_visible()
-			&& ev == AsyncGitNotification::Fetch
-		{
+		if self.pending && ev == AsyncGitNotification::Fetch {
 			self.update();
 		}
 	}
@@ -129,15 +127,17 @@ impl FetchPopup {
 				.and_then(|job| job.result());
 			if let Some(Err(error)) = fetch_result {
 				self.queue.push(InternalEvent::ShowErrorMsg(
-					format!("fetch failed:\n{error}"),
+					format!(
+						"{}\n{error}",
+						tr("Fetch failed", "抓取失败")
+					),
 				));
 			} else {
 				self.queue.push(InternalEvent::Update(
 					NeedsUpdate::BRANCHES,
 				));
 				self.queue.push(InternalEvent::ShowToast(
-					crate::i18n::tr("Fetch complete", "抓取完成")
-						.to_owned(),
+					tr("Fetch complete", "抓取完成").to_owned(),
 				));
 			}
 		}
@@ -159,20 +159,26 @@ impl DrawableComponent for FetchPopup {
 				FetchProgressStage::UpdatingRefs => "updating refs",
 				FetchProgressStage::Done => "done",
 			};
+			let key = self
+				.key_config
+				.get_hint(self.key_config.keys.exit_popup);
+			let action = if self.pending {
+				tr("Hide", "隐藏")
+			} else {
+				tr("Cancel", "取消")
+			};
 			let title = if progress.remote.is_empty() {
 				format!(
-					" {} · [Esc] {} ",
+					" {} · [{key}] {action} ",
 					strings::fetch_popup_msg(),
-					crate::i18n::tr("Cancel", "取消"),
 				)
 			} else {
 				format!(
-					" {} {} ({}/{}) · [Esc] {} ",
+					" {} {} ({}/{}) · [{key}] {action} ",
 					strings::fetch_popup_msg(),
 					progress.remote,
 					progress.current,
 					progress.total,
-					crate::i18n::tr("Cancel", "取消"),
 				)
 			};
 
@@ -233,7 +239,7 @@ impl Component for FetchPopup {
 				return self.input_cred.commands(out, force_all);
 			}
 			out.push(CommandInfo::new(
-				strings::commands::close_msg(&self.key_config),
+				strings::commands::close_popup(&self.key_config),
 				true,
 				self.visible,
 			));
@@ -261,15 +267,13 @@ impl Component for FetchPopup {
 					self.key_config.keys.exit_popup,
 				) {
 					if self.pending {
-						self.async_fetch.cancel();
-						self.pending = false;
+						let message = tr(
+							"Fetch continues in the background",
+							"抓取将在后台继续",
+						);
 						self.queue.push(
-							InternalEvent::ShowWarningToast(
-								crate::i18n::tr(
-									"Fetch cancelled",
-									"已取消抓取",
-								)
-								.to_owned(),
+							InternalEvent::ShowInfoToast(
+								message.to_owned(),
 							),
 						);
 					}
@@ -306,6 +310,49 @@ impl Component for FetchPopup {
 mod tests {
 	use super::*;
 	use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+	#[test]
+	fn hidden_fetch_still_reports_failure_once() {
+		let (dir, repo) = git2_testing::repo_init();
+		repo.remote(
+			"origin",
+			dir.path().join("missing").to_str().unwrap(),
+		)
+		.unwrap();
+		let mut env = Environment::test_env();
+		*env.repo.borrow_mut() = dir.path().to_path_buf().into();
+		let (sender, receiver) = crossbeam_channel::unbounded();
+		env.sender_git = sender;
+		let mut popup = FetchPopup::new(&env);
+		popup.show().unwrap();
+		popup.fetch_all(None);
+		popup
+			.event(&Event::Key(KeyEvent::new(
+				KeyCode::Esc,
+				KeyModifiers::empty(),
+			)))
+			.unwrap();
+		assert!(!popup.is_visible());
+		assert!(popup.any_work_pending());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowInfoToast(_))
+		));
+		popup.fetch().unwrap();
+		assert!(!popup.is_visible());
+		while popup.any_work_pending() {
+			let event = receiver
+				.recv_timeout(std::time::Duration::from_secs(10))
+				.unwrap();
+			popup.update_git(event);
+		}
+		popup.update_git(AsyncGitNotification::Fetch);
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowErrorMsg(_))
+		));
+		assert!(env.queue.pop().is_none());
+	}
 
 	#[test]
 	fn escape_from_credentials_cancels_fetch() {

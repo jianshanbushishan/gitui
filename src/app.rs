@@ -447,34 +447,18 @@ impl App {
 				return Ok(true);
 			}
 			if let Some(operation) = &self.repo_operation {
-				if !operation.is_cancelled() {
-					if let Event::Key(k) = &ev {
-						if key_match(k, self.key_config.keys.exit_popup) {
-							self.cancel_repo_operation();
-							self.update_commands();
-							return Ok(true);
-						}
-					}
+				if matches!(&ev, Event::Key(k) if key_match(k, self.key_config.keys.exit_popup))
+					&& operation.cancel()
+				{
+					self.update_commands();
+					self.requires_redraw.set(true);
+					return Ok(true);
 				}
 				if !self.can_browse_while_busy(&ev) {
 					if matches!(ev, Event::Key(_)) {
-						let msg = if operation.is_cancelled() {
-							format!(
-								"{}… ({})",
-								operation.label,
-								tr(
-									"finishing safely",
-									"正在安全结束"
-								),
-							)
-						} else {
-							format!(
-								"{}… ([Esc] {})",
-								operation.label,
-								tr("Cancel", "取消"),
-							)
-						};
-						self.toast.show_warning(msg);
+						self.toast.show_warning(
+							self.operation_hint(operation),
+						);
 					}
 					return Ok(true);
 				}
@@ -759,6 +743,12 @@ impl App {
 		ev: AsyncNotification,
 	) -> Result<bool> {
 		log::trace!("update_async: {ev:?}");
+		if let AsyncNotification::App(
+			AsyncAppNotification::LfsHeadUpdated(id),
+		) = ev
+		{
+			return Ok(self.lfs_head_updated(id));
+		}
 		if ev
 			== AsyncNotification::App(AsyncAppNotification::DiffReady)
 		{
@@ -772,6 +762,7 @@ impl App {
 			if let Some(operation) = &self.repo_operation {
 				operation.acknowledge_lfs_progress();
 			}
+			self.update_commands();
 			return Ok(true);
 		}
 		if ev
@@ -1326,23 +1317,34 @@ impl App {
 		))
 	}
 
+	fn operation_hint(&self, op: &PendingOperation) -> String {
+		if op.is_cancelled() {
+			return tr("Cancelling download…", "正在取消下载…")
+				.into();
+		}
+		if op.can_cancel() {
+			return format!(
+				"{}… · [{}] {}",
+				op.label,
+				self.key_config
+					.get_hint(self.key_config.keys.exit_popup),
+				tr("Cancel", "取消")
+			);
+		}
+		let label = if op.lfs_progress()
+			== Some(asyncgit::sync::lfs::DownloadProgress::Restoring)
+		{
+			tr("Restoring LFS files", "正在恢复 LFS 文件")
+		} else {
+			op.status_label().unwrap_or(op.label)
+		};
+		format!("{label}…")
+	}
+
 	fn update_commands(&self) {
 		let mut cmdbar = self.cmdbar.borrow_mut();
 		if let Some(op) = &self.repo_operation {
-			let hint = if op.is_cancelled() {
-				tr("finishing safely", "正在安全结束").to_owned()
-			} else {
-				format!(
-					"[{}] {}",
-					self.key_config
-						.get_hint(self.key_config.keys.exit_popup),
-					tr("Cancel", "取消")
-				)
-			};
-			cmdbar.set_loading_hint(Some(format!(
-				"{}… · {hint}",
-				op.label
-			)));
+			cmdbar.set_loading_hint(Some(self.operation_hint(op)));
 			cmdbar.set_cmds(Vec::new(), None);
 			return;
 		}
@@ -1436,6 +1438,22 @@ impl App {
 		ev: InternalEvent,
 	) -> Result<NeedsUpdate> {
 		let mut flags = NeedsUpdate::empty();
+		if matches!(
+			ev,
+			InternalEvent::Push(..)
+				| InternalEvent::Pull(_)
+				| InternalEvent::FetchRemotes
+				| InternalEvent::ConfirmedAction(Action::PushTags)
+		) && (self.remote_sync_pending()
+			|| self.push_tags_popup.any_work_pending()
+			|| self.repo_operation.is_some())
+		{
+			self.toast.show_warning(tr(
+				"Wait for the current operation to finish.",
+				"请等待当前操作完成。",
+			));
+			return Ok(NeedsUpdate::COMMANDS);
+		}
 		// A confirmation can outlive the clean snapshot that opened it.
 		if !self.status_tab.can_sync()
 			&& matches!(
@@ -2062,24 +2080,23 @@ impl App {
 		self.requires_redraw.set(true);
 	}
 
-	fn cancel_repo_operation(&mut self) {
-		if let Some(op) = &self.repo_operation {
-			if !op.is_cancelled() {
-				op.cancel();
-				self.toast.show_warning(format!(
-					"{}: {}",
-					op.label,
-					tr(
-						"cancelling (waiting for safe finish)",
-						"正在取消（等待安全结束）"
-					)
-				));
-				self.queue.push(InternalEvent::Update(
-					NeedsUpdate::COMMANDS,
-				));
-				self.requires_redraw.set(true);
-			}
+	fn lfs_head_updated(&mut self, id: u64) -> bool {
+		let Some(pending) =
+			self.repo_operation.as_mut().filter(|op| op.id == id)
+		else {
+			return false;
+		};
+		pending.phase = Some(if pending.is_pull {
+			tr("Updating LFS files", "正在更新 LFS 文件")
+		} else {
+			tr("Restoring LFS files", "正在恢复 LFS 文件")
+		});
+		if self.refs_tab.is_visible() {
+			self.refs_tab.update_branches();
 		}
+		self.status_tab.refresh_repo_context();
+		self.update_commands();
+		true
 	}
 
 	#[allow(clippy::too_many_lines)]
@@ -2102,12 +2119,29 @@ impl App {
 			self.requires_redraw.set(true);
 			return Ok(());
 		};
-		if operation.refresh_branch_compare {
+		if operation.is_pull {
 			self.status_tab.request_branch_compare();
 		}
 		let label = operation.label;
-		match operation.result() {
-			Ok(OperationOutcome::Cancelled) => {}
+		let refresh_lfs = operation.refresh_lfs;
+		let cancelled = operation.is_cancelled();
+		let outcome = operation.result();
+		// A failed or cancelled transfer can still have added cache objects
+		// or restored part of the selection. Never keep the old badge.
+		if refresh_lfs
+			&& !matches!(
+				outcome,
+				Ok(OperationOutcome::CheckoutOptions(_))
+			) {
+			self.lfs_tab.refresh_if_visible();
+		}
+		match outcome {
+			Ok(OperationOutcome::Cancelled) => {
+				if cancelled {
+					self.toast
+						.show(tr("Download cancelled", "已取消下载"));
+				}
+			}
 			Ok(OperationOutcome::Done) => {
 				self.toast.show(format!("{label} done"));
 			}
@@ -2136,7 +2170,7 @@ impl App {
 			Ok(OperationOutcome::CheckoutDone {
 				reopen_branches,
 			}) => {
-				self.toast.show(format!("{label} done"));
+				self.toast.show(tr("Branch switched", "已切换分支"));
 				if reopen_branches {
 					self.refs_tab.open_sub_tab(RefsSubTab::Local);
 					self.set_tab(2)?;
@@ -2148,7 +2182,6 @@ impl App {
 				));
 			}
 			Ok(OperationOutcome::LfsDone { title, message }) => {
-				self.lfs_tab.refresh_if_visible();
 				if message.contains('\n') {
 					self.msg_popup
 						.show_success(title, message.as_str())?;
@@ -2484,7 +2517,6 @@ impl App {
 		{
 			status_tab.push_str(" · ");
 			status_tab.push_str(label);
-			status_tab.push_str(" [Esc]");
 		}
 		let show_lfs = self.show_lfs_tab();
 		let mut tab_strings: Vec<String> = vec![

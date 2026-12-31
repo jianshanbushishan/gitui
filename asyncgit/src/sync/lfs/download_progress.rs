@@ -1,17 +1,12 @@
-use super::{git, tree_pointer};
-use crate::{error::Error, sync::git_cli};
+use super::{check_cancelled, scan_process, tree_pointer};
+use crate::sync::git_cli;
 use git2::{Repository, Tree};
 use std::{
 	collections::HashMap,
 	io::{BufRead, BufReader, Read},
 	path::{absolute, Path},
-	process::Stdio,
-	sync::{
-		atomic::{AtomicBool, Ordering},
-		mpsc,
-	},
-	thread,
-	time::Duration,
+	sync::atomic::AtomicBool,
+	time::{Duration, Instant},
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -44,103 +39,30 @@ pub(super) fn fetch(
 	progress: &mut dyn FnMut(DownloadProgress),
 	cancelled: Option<&AtomicBool>,
 ) -> crate::error::Result<()> {
-	let Ok(mut file) = tempfile::NamedTempFile::new() else {
-		return git(repo, args, false).map(|_| ());
-	};
-	let Ok(path) = absolute(file.path()) else {
-		return git(repo, args, false).map(|_| ());
-	};
+	// Even without a progress file, cancellation must stop Git and all
+	// descendants that inherit its pipes, including git-lfs.
 	let mut command = git_cli::command(repo);
-	command
-		.args(args)
-		.env("GIT_LFS_PROGRESS", path)
-		.stdin(Stdio::null())
-		.stdout(Stdio::piped())
-		.stderr(Stdio::piped());
-
-	let mut child = command.spawn().map_err(|error| {
-		Error::Generic(format!("Could not run Git: {error}"))
-	})?;
-	let child_stdout = child.stdout.take();
-	let child_stderr = child.stderr.take();
-
-	let (stdout_buf, stderr_buf, status) = thread::scope(|scope| {
-		// Drain stdout and stderr concurrently so Git never blocks on a full pipe.
-		let out_reader = thread::Builder::new()
-			.spawn_scoped(scope, move || {
-				let mut buf = Vec::new();
-				if let Some(mut s) = child_stdout {
-					let _ = s.read_to_end(&mut buf);
-				}
-				buf
-			})
-			.ok();
-		let err_reader = thread::Builder::new()
-			.spawn_scoped(scope, move || {
-				let mut buf = Vec::new();
-				if let Some(mut s) = child_stderr {
-					let _ = s.read_to_end(&mut buf);
-				}
-				buf
-			})
-			.ok();
-
-		let (done, wait) = mpsc::channel::<()>();
-		let mut monitor = ProgressMonitor::new(file.as_file_mut());
-		let exit_status = loop {
-			if cancelled
-				.is_some_and(|flag| flag.load(Ordering::Relaxed))
-			{
-				let _ = child.kill();
-				let _ = child.wait();
-				drop(done);
-				return (
-					out_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
-					err_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
-					None,
-				);
-			}
-			match child.try_wait() {
-				Ok(Some(status)) => {
-					drop(done);
-					break Some(status);
-				}
-				Ok(None) => {
-					monitor.report(repo, tree, progress);
-					let _ = wait.recv_timeout(POLL_INTERVAL);
-				}
-				Err(_) => {
-					drop(done);
-					break None;
-				}
-			}
-		};
-		monitor.report(repo, tree, progress);
-		(
-			out_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
-			err_reader.and_then(|h| h.join().ok()).unwrap_or_default(),
-			exit_status,
-		)
+	command.args(args);
+	let mut monitor = tempfile::NamedTempFile::new().ok().and_then(|file| {
+		command.env("GIT_LFS_PROGRESS", absolute(file.path()).ok()?);
+		Some(ProgressMonitor::new(file))
 	});
-
-	let Some(status) = status else {
-		if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
-		{
-			return Err(Error::Generic(
-				"Git LFS download cancelled.".into(),
-			));
+	let never_cancelled = AtomicBool::new(false);
+	let cancelled = cancelled.unwrap_or(&never_cancelled);
+	let mut last = Instant::now();
+	let output = scan_process::output(command, cancelled, || {
+		if last.elapsed() >= POLL_INTERVAL {
+			if let Some(monitor) = &mut monitor {
+				monitor.report(repo, tree, progress);
+			}
+			last = Instant::now();
 		}
-		return Err(Error::Generic(
-			"Git LFS process terminated unexpectedly.".into(),
-		));
-	};
-
-	let output = std::process::Output {
-		status,
-		stdout: stdout_buf,
-		stderr: stderr_buf,
-	};
-	git_cli::checked(output).map(|_| ())
+	})?;
+	if let Some(monitor) = &mut monitor {
+		monitor.report(repo, tree, progress);
+	}
+	git_cli::checked(output)?;
+	check_cancelled(cancelled)
 }
 
 struct ProgressMonitor<R> {
@@ -311,6 +233,48 @@ impl Transfers {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::{sync::atomic::Ordering, thread};
+
+	#[test]
+	fn cancelling_fetch_stops_the_transfer_holding_the_pipes() {
+		let (dir, _repo) = crate::sync::tests::repo_init().unwrap();
+		let started = dir.path().join("started");
+		let cancelled = AtomicBool::new(false);
+		thread::scope(|scope| {
+			let worker = scope.spawn(|| {
+				let repo = Repository::open(dir.path()).unwrap();
+				let tree =
+					repo.head().unwrap().peel_to_tree().unwrap();
+				fetch(
+					&repo,
+					&[
+						"-c",
+						"alias.transfer=!echo ready >started; sleep 8; echo done",
+						"transfer",
+					],
+					&tree,
+					&mut |_| {},
+					Some(&cancelled),
+				)
+			});
+			let deadline = Instant::now() + Duration::from_secs(5);
+			while !started.exists()
+				&& !worker.is_finished()
+				&& Instant::now() < deadline
+			{
+				thread::sleep(Duration::from_millis(10));
+			}
+			let now = Instant::now();
+			cancelled.store(true, Ordering::Relaxed);
+			let result = worker.join().unwrap();
+			assert!(started.exists(), "{result:?}");
+			assert!(matches!(
+				result,
+				Err(crate::Error::LfsCancelled)
+			));
+			assert!(now.elapsed() < Duration::from_secs(3));
+		});
+	}
 
 	#[test]
 	fn parse_only_valid_download_records() {

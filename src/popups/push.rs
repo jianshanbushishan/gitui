@@ -5,6 +5,7 @@ use crate::{
 		visibility_blocking, CommandBlocking, CommandInfo, Component,
 		CredComponent, DrawableComponent, EventState,
 	},
+	i18n::tr,
 	keys::{key_match, SharedKeyConfig},
 	queue::{InternalEvent, Queue},
 	strings,
@@ -59,7 +60,6 @@ pub struct PushPopup {
 	git_push: AsyncPush,
 	progress: Option<RemoteProgress>,
 	pending: bool,
-	cancelled: bool,
 	branch: String,
 	push_type: PushType,
 	queue: Queue,
@@ -78,7 +78,6 @@ impl PushPopup {
 			queue: env.queue.clone(),
 			modifier: PushComponentModifier::None,
 			pending: false,
-			cancelled: false,
 			visible: false,
 			branch: String::new(),
 			push_type: PushType::Branch,
@@ -166,10 +165,6 @@ impl PushPopup {
 			remote
 		};
 
-		self.pending = true;
-		self.cancelled = false;
-		self.progress = None;
-		self.start_time = Some(Instant::now());
 		self.git_push.request(PushRequest {
 			remote,
 			branch: self.branch.clone(),
@@ -178,6 +173,9 @@ impl PushPopup {
 			delete: self.modifier.delete(),
 			basic_credential: cred,
 		})?;
+		self.pending = true;
+		self.progress = None;
+		self.start_time = Some(Instant::now());
 		Ok(())
 	}
 
@@ -186,22 +184,8 @@ impl PushPopup {
 		&mut self,
 		ev: AsyncGitNotification,
 	) -> Result<()> {
-		if ev == AsyncGitNotification::Push
-			&& (self.is_visible() || self.pending)
-			&& !self.login.pending()
-			&& !self.input_cred.is_visible()
-		{
-			if self.cancelled {
-				self.pending = self.git_push.is_pending()?;
-				if !self.pending {
-					let _ = self.git_push.last_result();
-					self.start_time = None;
-				}
-				return Ok(());
-			}
-			if self.is_visible() {
-				self.update()?;
-			}
+		if self.pending && ev == AsyncGitNotification::Push {
+			self.update()?;
 		}
 
 		Ok(())
@@ -215,11 +199,14 @@ impl PushPopup {
 		if !self.pending {
 			if let Some(err) = self.git_push.last_result()? {
 				self.queue.push(InternalEvent::ShowErrorMsg(
-					format!("push failed:\n{err}"),
+					format!(
+						"{}\n{err}",
+						tr("Push failed", "推送失败")
+					),
 				));
 			} else {
 				self.queue.push(InternalEvent::ShowToast(
-					"Push complete".to_owned(),
+					tr("Push complete", "推送完成").to_owned(),
 				));
 			}
 			self.start_time = None;
@@ -404,13 +391,19 @@ impl DrawableComponent for PushPopup {
 			);
 
 			let title = format!(
-				" {} · [Esc] {} ",
+				" {} · [{}] {} ",
 				if self.modifier.force() {
 					strings::force_push_popup_msg()
 				} else {
 					strings::push_popup_msg()
 				},
-				crate::i18n::tr("Cancel", "取消"),
+				self.key_config
+					.get_hint(self.key_config.keys.exit_popup),
+				if self.pending {
+					tr("Hide", "隐藏")
+				} else {
+					tr("Cancel", "取消")
+				},
 			);
 			let block = Block::default()
 				.title(Span::styled(title, self.theme.title(true)))
@@ -468,7 +461,7 @@ impl Component for PushPopup {
 				return self.input_cred.commands(out, force_all);
 			}
 			out.push(CommandInfo::new(
-				strings::commands::close_msg(&self.key_config),
+				strings::commands::close_popup(&self.key_config),
 				true,
 				self.visible,
 			));
@@ -497,16 +490,13 @@ impl Component for PushPopup {
 					self.key_config.keys.exit_popup,
 				) {
 					if self.pending {
-						self.cancelled = true;
-						self.pending = false;
-						self.start_time = None;
+						let message = tr(
+							"Push continues in the background",
+							"推送将在后台继续",
+						);
 						self.queue.push(
-							InternalEvent::ShowWarningToast(
-								crate::i18n::tr(
-									"Push cancelled",
-									"已取消推送",
-								)
-								.to_owned(),
+							InternalEvent::ShowInfoToast(
+								message.to_owned(),
 							),
 						);
 					}
@@ -591,7 +581,7 @@ mod tests {
 	}
 
 	#[test]
-	fn escape_while_push_pending_cancels_and_notifies() {
+	fn hidden_push_stays_busy_until_one_completion() {
 		let env = Environment::test_env();
 		let mut popup = PushPopup::new(&env);
 		popup.show().unwrap();
@@ -605,12 +595,26 @@ mod tests {
 			.unwrap();
 
 		assert!(!popup.is_visible());
-		assert!(!popup.any_work_pending());
-		assert!(popup.cancelled);
+		assert!(popup.any_work_pending());
+		assert!(!popup.is_active());
 		assert!(matches!(
 			env.queue.pop(),
-			Some(InternalEvent::ShowWarningToast(_))
+			Some(InternalEvent::ShowInfoToast(_))
 		));
+		popup
+			.push("retry".into(), PushType::Branch, false, false)
+			.unwrap();
+		assert!(popup.branch.is_empty());
+		assert!(!popup.is_visible());
+
+		popup.update_git(AsyncGitNotification::Push).unwrap();
+		assert!(!popup.any_work_pending());
+		assert!(matches!(
+			env.queue.pop(),
+			Some(InternalEvent::ShowToast(_))
+		));
+		popup.update_git(AsyncGitNotification::Push).unwrap();
+		assert!(env.queue.pop().is_none());
 	}
 
 	#[test]

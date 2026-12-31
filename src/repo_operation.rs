@@ -195,6 +195,7 @@ impl RepoOperation {
 		self,
 		repo: &RepoPath,
 		progress: impl FnMut(lfs::DownloadProgress) + Send,
+		head_updated: impl FnOnce(),
 		cancelled: &AtomicBool,
 	) -> Result<OperationOutcome> {
 		let last_file_moved = match self {
@@ -315,20 +316,22 @@ impl RepoOperation {
 				if discard {
 					status::discard_status(repo)?;
 				}
-				let local = branch.is_local();
-				if local {
-					sync::checkout_branch(repo, &branch.name)?;
-				} else {
-					sync::branch::checkout_remote_branch(
-						repo, &branch,
-					)?;
-				}
+				sync::branch::checkout_branch_with_progress(
+					repo,
+					&branch,
+					head_updated,
+				)?;
 				return Ok(OperationOutcome::CheckoutDone {
-					reopen_branches: !local || !check_changes,
+					reopen_branches: !branch.is_local()
+						|| !check_changes,
 				});
 			}
 			Self::CheckoutCommit(commit) => {
-				sync::checkout_commit(repo, commit)?;
+				sync::branch::checkout_commit_with_progress(
+					repo,
+					commit,
+					head_updated,
+				)?;
 				false
 			}
 			Self::ResetRepo { id, kind } => {
@@ -343,7 +346,7 @@ impl RepoOperation {
 				});
 			}
 			Self::FinishPull(branch) => {
-				return finish_pull(repo, &branch)
+				return finish_pull(repo, &branch, head_updated)
 			}
 			Self::InitializeLfs => {
 				lfs::initialize(repo)?;
@@ -413,9 +416,13 @@ fn download_lfs(
 	progress: impl FnMut(lfs::DownloadProgress) + Send,
 	cancelled: &AtomicBool,
 ) -> Result<OperationOutcome> {
-	lfs::download_paths_with_progress_cancellable(
+	let result = lfs::download_paths_with_progress_cancellable(
 		repo, None, paths, progress, cancelled,
-	)?;
+	);
+	if matches!(result, Err(asyncgit::Error::LfsCancelled)) {
+		return Ok(OperationOutcome::Cancelled);
+	}
+	result?;
 	Ok(OperationOutcome::LfsDone {
 		title: "LFS download complete",
 		message: if paths.is_empty() {
@@ -440,6 +447,7 @@ fn after_integration(repo: &RepoPath) -> Result<OperationOutcome> {
 fn finish_pull(
 	repo: &RepoPath,
 	branch: &str,
+	head_updated: impl FnOnce(),
 ) -> Result<OperationOutcome> {
 	status::ensure_clean_for_sync(repo)?;
 	let incoming =
@@ -447,7 +455,11 @@ fn finish_pull(
 	if incoming == 0 {
 		return Ok(OperationOutcome::Done);
 	}
-	match sync::branch_merge_upstream_fastforward(repo, branch) {
+	match sync::branch::merge_ff::fast_forward_with_progress(
+		repo,
+		branch,
+		head_updated,
+	) {
 		Ok(()) => Ok(OperationOutcome::Done),
 		Err(asyncgit::Error::FastForwardNotPossible(_)) => {
 			Ok(OperationOutcome::PullMerge {
@@ -463,7 +475,9 @@ fn finish_pull(
 pub struct PendingOperation {
 	pub id: u64,
 	pub label: &'static str,
-	pub refresh_branch_compare: bool,
+	pub phase: Option<&'static str>,
+	pub is_pull: bool,
+	pub refresh_lfs: bool,
 	result: Receiver<Result<OperationOutcome>>,
 	lfs_progress: Option<Arc<Mutex<LfsProgress>>>,
 	cancelled: Arc<AtomicBool>,
@@ -482,10 +496,22 @@ impl PendingOperation {
 	) -> Result<Self> {
 		let id = NEXT_OPERATION_ID.fetch_add(1, Ordering::Relaxed);
 		let label = operation.label();
-		let refresh_branch_compare = matches!(
+		let is_pull = matches!(
 			operation,
 			RepoOperation::FinishPull(_)
 				| RepoOperation::IntegratePull { .. }
+		);
+		let refresh_lfs = matches!(
+			operation,
+			RepoOperation::CheckoutBranch { .. }
+				| RepoOperation::CheckoutCommit(_)
+				| RepoOperation::FinishPull(_)
+				| RepoOperation::InitializeLfs
+				| RepoOperation::DownloadLfs(_)
+				| RepoOperation::RestoreLfs(_)
+				| RepoOperation::TrackLfsPattern(_)
+				| RepoOperation::UntrackLfsPattern(_)
+				| RepoOperation::PruneLfs
 		);
 		let lfs_progress =
 			matches!(operation, RepoOperation::DownloadLfs(_)).then(
@@ -535,10 +561,15 @@ impl PendingOperation {
 				{
 					Ok(OperationOutcome::Cancelled)
 				} else {
-					let outcome = std::panic::catch_unwind(|| {
+					std::panic::catch_unwind(|| {
 						operation.run(
 							&repo,
 							update_progress,
+							|| {
+								let _ = notification.send(
+									AsyncAppNotification::LfsHeadUpdated(id),
+								);
+							},
 							&worker_cancelled,
 						)
 					})
@@ -546,12 +577,7 @@ impl PendingOperation {
 						Err(anyhow::anyhow!(
 							"Repository operation stopped unexpectedly"
 						))
-					});
-					if worker_cancelled.load(Ordering::Relaxed) {
-						Ok(OperationOutcome::Cancelled)
-					} else {
-						outcome
-					}
+					})
 				};
 				let _ = send.send(result);
 				let _ = notification
@@ -560,28 +586,41 @@ impl PendingOperation {
 		Ok(Self {
 			id,
 			label,
-			refresh_branch_compare,
+			phase: None,
+			is_pull,
+			refresh_lfs,
 			result,
 			lfs_progress,
 			cancelled,
 		})
 	}
 
-	/// Signal cooperative cancellation so UI unblocks immediately and any
-	/// late completion outcome is silently suppressed.
-	pub fn cancel(&self) {
-		self.cancelled.store(true, Ordering::Relaxed);
+	/// Only network downloads can be interrupted safely. Once restoration
+	/// starts, wait for the real result of the worktree write.
+	pub fn can_cancel(&self) -> bool {
+		!self.is_cancelled()
+			&& self.lfs_progress().is_some_and(|progress| {
+				progress != lfs::DownloadProgress::Restoring
+			})
+	}
+
+	pub fn cancel(&self) -> bool {
+		if self.can_cancel() {
+			self.cancelled.store(true, Ordering::Relaxed);
+			return true;
+		}
+		false
 	}
 
 	pub fn is_cancelled(&self) -> bool {
 		self.cancelled.load(Ordering::Relaxed)
 	}
 
-	pub const fn status_label(&self) -> Option<&'static str> {
+	pub fn status_label(&self) -> Option<&'static str> {
 		if self.lfs_progress.is_some() {
 			None
 		} else {
-			Some(self.label)
+			Some(self.phase.unwrap_or(self.label))
 		}
 	}
 
@@ -604,9 +643,6 @@ impl PendingOperation {
 	}
 
 	pub fn result(self) -> Result<OperationOutcome> {
-		if self.is_cancelled() {
-			return Ok(OperationOutcome::Cancelled);
-		}
 		self.result.try_recv()?
 	}
 }
@@ -705,22 +741,28 @@ mod tests {
 	}
 
 	#[test]
-	fn cancel_marks_pending_operation_cancelled() {
-		let (_tx, rx) = bounded(1);
+	fn late_cancel_preserves_the_worker_result() {
+		let (tx, rx) = bounded(1);
 		let op = PendingOperation {
 			id: 1,
 			label: "Downloading LFS objects",
-			refresh_branch_compare: false,
+			phase: None,
+			is_pull: false,
+			refresh_lfs: true,
 			result: rx,
-			lfs_progress: None,
+			lfs_progress: Some(Arc::new(Mutex::new(LfsProgress {
+				value: lfs::DownloadProgress::Fetching,
+				notification_pending: false,
+			}))),
 			cancelled: Arc::new(AtomicBool::new(false)),
 		};
 		assert!(!op.is_cancelled());
-		op.cancel();
+		tx.send(Err(anyhow::anyhow!("transfer failed"))).unwrap();
+		assert!(op.cancel());
 		assert!(op.is_cancelled());
-		assert!(matches!(
-			op.result().unwrap(),
-			OperationOutcome::Cancelled
-		));
+		assert_eq!(
+			op.result().err().unwrap().to_string(),
+			"transfer failed"
+		);
 	}
 }

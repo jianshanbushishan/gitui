@@ -1,4 +1,4 @@
-//! Only read-only commands belonging to an LFS scan use this process tree.
+//! Cancellable LFS scans and object fetches. Never interrupt a worktree write.
 
 use super::{check_cancelled, git_cli, Error, Result};
 use git2::Repository;
@@ -22,7 +22,7 @@ pub(super) fn git(
 	};
 	let mut cmd = git_cli::command(repo);
 	cmd.args(args);
-	git_cli::checked(output(cmd, cancelled)?)
+	git_cli::checked(output(cmd, cancelled, || {})?)
 }
 
 fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
@@ -31,9 +31,10 @@ fn read_pipe(mut pipe: impl Read) -> io::Result<Vec<u8>> {
 	Ok(data)
 }
 
-fn output(
+pub(super) fn output(
 	mut cmd: Command,
 	cancelled: &AtomicBool,
+	mut poll: impl FnMut(),
 ) -> Result<Output> {
 	check_cancelled(cancelled)?;
 	cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -68,10 +69,9 @@ fn output(
 		loop {
 			if cancelled.load(Ordering::Relaxed) {
 				child.kill()?;
-				return Err(Error::Generic(
-					"Git LFS scan cancelled.".into(),
-				));
+				return Err(Error::LfsCancelled);
 			}
+			poll();
 			if out.is_finished() && err.is_finished() {
 				if let Some(status) = child.try_wait()? {
 					let failed = |_| {
@@ -116,7 +116,8 @@ mod tests {
 		]);
 		let cancelled = AtomicBool::new(false);
 		thread::scope(|scope| {
-			let worker = scope.spawn(|| output(cmd, &cancelled));
+			let worker =
+				scope.spawn(|| output(cmd, &cancelled, || {}));
 			let deadline = Instant::now() + Duration::from_secs(5);
 			while !started.exists()
 				&& Instant::now() < deadline

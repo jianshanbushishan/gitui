@@ -226,7 +226,21 @@ fn pull_hydrates_added_and_changed_assets() {
 	fixture.push();
 	fixture.fetch();
 	fs::write(fixture.receiver.join(NOTES), local_notes).unwrap();
-	fixture.fast_forward().unwrap();
+	let mut notified = false;
+	sync::branch::merge_ff::fast_forward_with_progress(
+		&fixture.repo,
+		fixture.branch,
+		|| {
+			fixture.assert_at_upstream();
+			assert_eq!(
+				fixture.worktree(CHANGED),
+				fixture.index_pointer(CHANGED)
+			);
+			notified = true;
+		},
+	)
+	.unwrap();
+	assert!(notified);
 
 	fixture.assert_at_upstream();
 	assert_eq!(fixture.worktree(CHANGED), updated);

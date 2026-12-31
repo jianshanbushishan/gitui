@@ -156,6 +156,8 @@ pub enum AsyncAppNotification {
 	RebasePrepared,
 	/// An external AI commit-message command finished.
 	AiCommitMessage,
+	/// The commit is on disk. The post-commit hook can still be running.
+	CommitWritten,
 	/// A background commit (including git hooks) finished.
 	CommitDone,
 	///
@@ -170,6 +172,8 @@ pub enum AsyncAppNotification {
 	StatusFilePreview,
 	/// A repository write or LFS transfer finished (carries its monotonic operation ID).
 	RepoOperation(u64),
+	/// Checkout or fast-forward advanced HEAD before updating LFS files.
+	LfsHeadUpdated(u64),
 	/// The active LFS download's progress changed.
 	LfsDownloadProgress,
 	/// The Refs tab async data load finished.

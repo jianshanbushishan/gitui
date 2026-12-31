@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.0.1] - 2026-12-31
+
+### Changed
+* Added and deleted files in Local Changes and Git History no longer show the `Diff` (`→`) and `ExternalDiff` (`d`) command bar actions, and triggering external diff (`d`) on them is disabled while keeping right-pane preview focus available.
+
+## [1.0.0] - 2026-12-30
+
+### Changed
+* `gitui --version`, `--help`, and `--bugreport` now show the local build date, time, and UTC offset in place of the Git commit hash.
+
 ## [0.31.0] - 2026-11-24
 
 ### Added

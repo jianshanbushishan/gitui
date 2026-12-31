@@ -64,43 +64,7 @@ pub fn reset_workdir(repo_path: &RepoPath, path: &str) -> Result<()> {
 
 	let repo = repo(repo_path)?;
 	if lfs::is_repo(&repo)? {
-		if path == "*" {
-			return reset_all_lfs(&repo);
-		}
-		lfs::require_ready(&repo)?;
-		let tracked = lfs::git(
-			&repo,
-			["--literal-pathspecs", "ls-files", "-z", "--", path],
-			false,
-		)?;
-		if !tracked.is_empty() {
-			let tracked = String::from_utf8(tracked)?;
-			let paths = tracked
-				.split('\0')
-				.filter(|path| !path.is_empty())
-				.collect::<Vec<_>>();
-			// Restore from the index, including any staged version differing from HEAD.
-			lfs::git(
-				&repo,
-				[
-					"--literal-pathspecs",
-					"restore",
-					"--worktree",
-					"--",
-					path,
-				],
-				true,
-			)?;
-			// Discard must not trigger a network transfer. Expand only the
-			// selected index pointers whose objects are already local.
-			lfs::checkout_index_local(&repo, &paths)?;
-		}
-		lfs::git(
-			&repo,
-			["--literal-pathspecs", "clean", "-f", "-d", "--", path],
-			false,
-		)?;
-		return Ok(());
+		return reset_lfs_workdir(&repo, path_or_repo_root(path));
 	}
 
 	let mut checkout_opts = CheckoutBuilder::new();
@@ -114,18 +78,24 @@ pub fn reset_workdir(repo_path: &RepoPath, path: &str) -> Result<()> {
 	Ok(())
 }
 
-fn reset_all_lfs(repo: &git2::Repository) -> Result<()> {
-	// Compare with the index through Git's clean filters so a hydrated,
-	// unchanged LFS file is never replaced by its pointer during reset.
+fn reset_lfs_workdir(
+	repo: &git2::Repository,
+	path: &str,
+) -> Result<()> {
+	// Compare only the selection with the index through Git's clean filters.
+	// Unchanged files must stay hydrated or left as pointers as they were.
 	let status = lfs::git(
 		repo,
 		[
+			"--literal-pathspecs",
 			"status",
 			"--porcelain=v2",
 			"-z",
 			"--no-renames",
 			"--untracked-files=no",
 			"--ignore-submodules=all",
+			"--",
+			path,
 		],
 		false,
 	)?;
@@ -135,7 +105,7 @@ fn reset_all_lfs(repo: &git2::Repository) -> Result<()> {
 		.any(|change| change.status == StatusItemType::Conflicted)
 	{
 		return Err(Error::Generic(
-			"Reset All cannot restore unmerged files. Resolve or abort the conflict first.".into(),
+			"Cannot restore unmerged files. Resolve or abort the conflict first.".into(),
 		));
 	}
 	let paths = changes
@@ -148,7 +118,19 @@ fn reset_all_lfs(repo: &git2::Repository) -> Result<()> {
 	}
 	// Apply the current ignore rules before restoring tracked files. A
 	// reset of .gitignore must not expose previously ignored files to clean.
-	lfs::git(repo, ["clean", "-f", "-d", "-q", "--", "."], false)?;
+	lfs::git(
+		repo,
+		[
+			"--literal-pathspecs",
+			"clean",
+			"-f",
+			"-d",
+			"-q",
+			"--",
+			path,
+		],
+		false,
+	)?;
 	if paths.is_empty() {
 		return Ok(());
 	}
@@ -192,7 +174,7 @@ fn check_restore_obstructions(
 		let path = Path::new(name);
 		let blocked = |path: &Path| {
 			Error::Generic(format!(
-			"Untracked files were cleaned, but Reset All stopped to protect files at '{}'. Move them before restoring the tracked files.",
+			"Untracked files were cleaned, but reset stopped to protect files at '{}'. Move them before restoring the tracked files.",
 			path.display()
 		))
 		};

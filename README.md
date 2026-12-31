@@ -95,6 +95,7 @@ Everything in this section is added or changed on top of upstream gitui (the for
 - Press `f` to search the changed paths in **Changes**, branches, tags and remotes in **Refs**, or files in **Git LFS**. The list updates as you type. Press `Enter` to navigate the results or `Esc` to clear the search.
 - Press `u` to pull in **Changes**. In the local and remote branch lists, `Alt+f` opens the fuzzy branch finder.
 - Pushing (branches and tags) and stash apply ask for confirmation first.
+- During a branch push or fetch, `Esc` hides the progress dialog. GitUI reports the result when the operation finishes. During the fetch step of a pull, `Esc` lets the fetch finish and skips integration.
 
 #### Command Palette, layout & UI ergonomics
 
@@ -280,9 +281,13 @@ Install Git and Git LFS and configure the repository with `git lfs install --loc
 GitUI supports LFS status and pointer metadata, whole-file staging and restore,
 branch checkout, fast-forward pull, and branch/tag push via the repository's
 pre-push hook.
-Checkout uses locally cached objects. Press `Ctrl+L` to open Git LFS and
+Checkout restores added or changed LFS files from the local cache and leaves
+unchanged pointers alone. Press `Ctrl+L` to open Git LFS and
 download objects for the current commit or restore existing pointers from cache
 with a live progress modal (transfer gauge, object count, and downloaded bytes).
+On the LFS Files tab, `r` restores the marked files or the current file from
+cache. Use `Alt+r` to restore all cached pointers and `R` to refresh the list.
+`Esc` cancels a download until GitUI starts writing files to the working tree.
 GitUI scans the full LFS inventory and local cache only when the LFS tab is
 visible. Returning to the tab reuses the last scan in this session until an
 input changes. Press `R` there to force a new scan.
